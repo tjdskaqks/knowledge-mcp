@@ -24,16 +24,18 @@ public sealed class KnowledgeToolsTests : IDisposable
     public void Dispose()
     {
         _db.Dispose();
-        if (Directory.Exists(_tempDir))
+        if (!Directory.Exists(_tempDir))
         {
-            try
-            {
-                Directory.Delete(_tempDir, recursive: true);
-            }
-            catch (IOException)
-            {
-                // Ignore transient file lock in temp cleanup.
-            }
+            return;
+        }
+
+        try
+        {
+            Directory.Delete(_tempDir, recursive: true);
+        }
+        catch (IOException)
+        {
+            // Ignore transient file lock in temp cleanup.
         }
     }
 
@@ -156,5 +158,41 @@ public sealed class KnowledgeToolsTests : IDisposable
         Assert.Equal(
             ["add_note", "get_architecture_note", "get_item", "get_recent", "search_tech_radar"],
             toolNames);
+    }
+
+    [Fact]
+    public async Task SearchTechRadarAndGetRecent_InvalidKind_ThrowsDescriptiveArgumentException()
+    {
+        var searchEx = await Assert.ThrowsAsync<ArgumentException>(
+            () => _tools.SearchTechRadar("mcp", kind: "notes"));
+        Assert.Contains("trend, hn, release, skill, note", searchEx.Message, StringComparison.Ordinal);
+
+        var recentEx = await Assert.ThrowsAsync<ArgumentException>(
+            () => _tools.GetRecent(kind: "invalid"));
+        Assert.Contains("trend, hn, release, skill, note", recentEx.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task GetItem_BodyExceeding32000Chars_TruncatesWithNotice()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var hugeBody = new string('A', 40_000);
+        await _repository.UpsertAsync(new KnowledgeDocument(
+            Id: "rel:huge/changelog@v1",
+            Kind: "release",
+            Title: "Huge Changelog",
+            SourceUrl: "https://example.com/huge",
+            PublishedAt: now,
+            OneLineSummary: "Huge release notes",
+            Tags: "release",
+            BodyMd: hugeBody,
+            CollectedAt: now));
+
+        var result = await _tools.GetItem("rel:huge/changelog@v1");
+
+        Assert.True(result.Found);
+        Assert.NotNull(result.BodyMd);
+        Assert.Contains("[truncated", result.BodyMd, StringComparison.OrdinalIgnoreCase);
+        Assert.True(result.BodyMd.Length < 32_100, $"Expected truncated length < 32100, actual: {result.BodyMd.Length}");
     }
 }

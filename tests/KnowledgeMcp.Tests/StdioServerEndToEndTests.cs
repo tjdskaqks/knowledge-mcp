@@ -18,16 +18,18 @@ public sealed class StdioServerEndToEndTests : IDisposable
 
     public void Dispose()
     {
-        if (Directory.Exists(_tempDir))
+        if (!Directory.Exists(_tempDir))
         {
-            try
-            {
-                Directory.Delete(_tempDir, recursive: true);
-            }
-            catch (IOException)
-            {
-                // Ignore transient cleanup race on Windows.
-            }
+            return;
+        }
+
+        try
+        {
+            Directory.Delete(_tempDir, recursive: true);
+        }
+        catch (IOException)
+        {
+            // Ignore transient cleanup race on Windows.
         }
     }
 

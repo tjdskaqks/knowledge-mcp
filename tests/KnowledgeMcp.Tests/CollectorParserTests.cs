@@ -100,8 +100,8 @@ public sealed class CollectorParserTests
         var docs = await collector.CollectAsync();
 
         Assert.Equal(2, docs.Count);
-        Assert.Contains(docs, d => d.Id == "gh:acme/awesome-dotnet11" && d.Kind == "trend");
-        Assert.Single(docs, d => d.Id == "gh:org/mcp-agent-skill" && d.Kind == "skill");
+        Assert.Contains(docs, static d => d is { Id: "gh:acme/awesome-dotnet11", Kind: "trend" });
+        Assert.Single(docs, static d => d is { Id: "gh:org/mcp-agent-skill", Kind: "skill" });
     }
 
     [Fact]
@@ -136,12 +136,9 @@ public sealed class CollectorParserTests
                 return JsonResponse(releasesJson);
             }
 
-            if (path.Contains("modelcontextprotocol/specification", StringComparison.OrdinalIgnoreCase))
-            {
-                return new HttpResponseMessage(HttpStatusCode.NotFound);
-            }
-
-            return JsonResponse("[]");
+            return path.Contains("modelcontextprotocol/specification", StringComparison.OrdinalIgnoreCase)
+                ? new HttpResponseMessage(HttpStatusCode.NotFound)
+                : JsonResponse("[]");
         }));
 
         var collector = new GitHubReleaseCollector(http);
@@ -179,8 +176,7 @@ public sealed class CollectorParserTests
                 "단순 메모 첫 줄입니다.\n두 번째 줄입니다.",
                 Encoding.UTF8);
 
-            var importer = new MarkdownNoteImporter();
-            var docs = await importer.ImportDirectoryAsync(tempDir);
+            var docs = await MarkdownNoteImporter.ImportDirectoryAsync(tempDir);
 
             Assert.Equal(2, docs.Count);
 

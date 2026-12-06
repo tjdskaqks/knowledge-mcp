@@ -1,7 +1,6 @@
-using System.Net.Http.Json;
 using System.Text;
-using System.Text.Json;
 using System.Text.Json.Serialization;
+using KnowledgeMcp.Serialization;
 using KnowledgeMcp.Storage;
 
 namespace KnowledgeMcp.Collectors;
@@ -9,11 +8,6 @@ namespace KnowledgeMcp.Collectors;
 public sealed class HnAlgoliaCollector(HttpClient httpClient)
 {
     private const string Endpoint = "https://hn.algolia.com/api/v1/search?tags=front_page&hitsPerPage=30";
-
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        PropertyNameCaseInsensitive = true
-    };
 
     public async Task<IReadOnlyList<KnowledgeDocument>> CollectAsync(CancellationToken ct = default)
     {
@@ -23,7 +17,7 @@ public sealed class HnAlgoliaCollector(HttpClient httpClient)
         using var response = await httpClient.SendAsync(request, ct);
         response.EnsureSuccessStatusCode();
 
-        var payload = await response.Content.ReadFromJsonAsync<AlgoliaResponse>(JsonOptions, ct);
+        var payload = await response.Content.ReadFromJsonAsync(KnowledgeJsonContext.Default.AlgoliaResponse, ct);
         if (payload?.Hits is null || payload.Hits.Count == 0)
         {
             return [];
@@ -81,10 +75,10 @@ public sealed class HnAlgoliaCollector(HttpClient httpClient)
         return results;
     }
 
-    private sealed record AlgoliaResponse(
+    internal sealed record AlgoliaResponse(
         [property: JsonPropertyName("hits")] List<AlgoliaHit>? Hits);
 
-    private sealed record AlgoliaHit(
+    internal sealed record AlgoliaHit(
         [property: JsonPropertyName("objectID")] string? ObjectId,
         [property: JsonPropertyName("title")] string? Title,
         [property: JsonPropertyName("url")] string? Url,

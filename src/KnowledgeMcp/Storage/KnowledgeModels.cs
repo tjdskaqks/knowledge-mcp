@@ -25,6 +25,7 @@ public sealed record KnowledgeSummary(
 public static class TextFormatting
 {
     public const int MaxSummaryLength = 120;
+    private static readonly char[] MarkdownBulletChars = ['>', '-', '*', ' '];
 
     public static string NormalizeSummary(string? text, string fallback, int maxLength = MaxSummaryLength)
     {
@@ -46,38 +47,45 @@ public static class TextFormatting
 
     public static string ExtractSummaryFromMarkdown(string? markdown, string fallback, int maxLength = MaxSummaryLength)
     {
-        if (!string.IsNullOrWhiteSpace(markdown))
+        if (string.IsNullOrWhiteSpace(markdown))
         {
-            var inFrontmatter = false;
-            var lines = markdown.Split('\n');
-            for (var i = 0; i < lines.Length; i++)
+            return NormalizeSummary(fallback, fallback, maxLength);
+        }
+
+        var inFrontmatter = false;
+        var lineIndex = 0;
+
+        foreach (var rawLine in markdown.AsSpan().EnumerateLines())
+        {
+            var line = rawLine.Trim();
+            if (lineIndex == 0 && line.SequenceEqual("---".AsSpan()))
             {
-                var line = lines[i].Trim();
-                if (i == 0 && line == "---")
+                inFrontmatter = true;
+                lineIndex++;
+                continue;
+            }
+
+            lineIndex++;
+
+            if (inFrontmatter)
+            {
+                if (line.SequenceEqual("---".AsSpan()))
                 {
-                    inFrontmatter = true;
-                    continue;
+                    inFrontmatter = false;
                 }
 
-                if (inFrontmatter)
-                {
-                    if (line == "---")
-                    {
-                        inFrontmatter = false;
-                    }
-                    continue;
-                }
+                continue;
+            }
 
-                if (string.IsNullOrWhiteSpace(line) || line.StartsWith('#') || line.StartsWith("```", StringComparison.Ordinal))
-                {
-                    continue;
-                }
+            if (line.IsEmpty || line[0] == '#' || line.StartsWith("```".AsSpan(), StringComparison.Ordinal))
+            {
+                continue;
+            }
 
-                var cleaned = line.TrimStart('>', '-', '*', ' ');
-                if (!string.IsNullOrWhiteSpace(cleaned))
-                {
-                    return NormalizeSummary(cleaned, fallback, maxLength);
-                }
+            var cleaned = line.TrimStart(MarkdownBulletChars);
+            if (!cleaned.IsEmpty)
+            {
+                return NormalizeSummary(cleaned.ToString(), fallback, maxLength);
             }
         }
 
@@ -88,7 +96,7 @@ public static class TextFormatting
     {
         if (string.IsNullOrWhiteSpace(input))
         {
-            return ComputeShortHash(Guid.NewGuid().ToString("N"));
+            return Guid.NewGuid().ToString("N")[..12];
         }
 
         var sb = new StringBuilder(Math.Min(input.Length, maxLength));
@@ -131,11 +139,13 @@ public static class TextFormatting
         {
             if (char.IsWhiteSpace(ch))
             {
-                if (!previousWasSpace)
+                if (previousWasSpace)
                 {
-                    sb.Append(' ');
-                    previousWasSpace = true;
+                    continue;
                 }
+
+                sb.Append(' ');
+                previousWasSpace = true;
             }
             else
             {
@@ -150,6 +160,6 @@ public static class TextFormatting
     private static string ComputeShortHash(string value)
     {
         var hash = SHA256.HashData(Encoding.UTF8.GetBytes(value));
-        return Convert.ToHexString(hash.AsSpan(0, 6)).ToLowerInvariant();
+        return Convert.ToHexStringLower(hash.AsSpan(0, 6));
     }
 }

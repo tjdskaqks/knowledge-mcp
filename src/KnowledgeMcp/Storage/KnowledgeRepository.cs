@@ -8,6 +8,28 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
 {
     private const string IsoUtcFormat = "yyyy-MM-dd'T'HH:mm:ss.fff'Z'";
 
+    public static readonly IReadOnlySet<string> ValidKinds = new HashSet<string>(
+        ["trend", "hn", "release", "skill", "note"],
+        StringComparer.OrdinalIgnoreCase);
+
+    public static string? NormalizeAndValidateKind(string? kind)
+    {
+        if (string.IsNullOrWhiteSpace(kind))
+        {
+            return null;
+        }
+
+        var normalized = kind.Trim().ToLowerInvariant();
+        if (!ValidKinds.Contains(normalized))
+        {
+            throw new ArgumentException(
+                $"Invalid kind '{kind}'. Expected one of: trend, hn, release, skill, note.",
+                nameof(kind));
+        }
+
+        return normalized;
+    }
+
     public Task UpsertAsync(KnowledgeDocument doc, CancellationToken ct = default)
         => UpsertBatchAsync([doc], ct);
 
@@ -108,6 +130,7 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
         int limit = 5,
         CancellationToken ct = default)
     {
+        var validatedKind = NormalizeAndValidateKind(kind);
         limit = Math.Clamp(limit, 1, 10);
         if (string.IsNullOrWhiteSpace(query))
         {
@@ -139,9 +162,9 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
                 """);
 
             cmd.Parameters.AddWithValue("$fts", ftsExpr);
-            AppendKindFilter(sql, cmd, kind);
+            AppendKindFilter(sql, cmd, validatedKind);
             sql.Append("\nORDER BY bm25(knowledge_fts), d.published_at DESC\nLIMIT $limit;");
-            cmd.Parameters.AddWithValue("$limit", limit);
+            cmd.Parameters.Add("$limit", SqliteType.Integer).Value = limit;
             cmd.CommandText = sql.ToString();
         }
         else
@@ -173,9 +196,9 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
                 cmd.Parameters.AddWithValue(paramName, $"%{EscapeLike(shortTerms[i])}%");
             }
 
-            AppendKindFilter(sql, cmd, kind);
+            AppendKindFilter(sql, cmd, validatedKind);
             sql.Append("\nORDER BY CASE WHEN d.title LIKE $like0 ESCAPE '\\' THEN 0 ELSE 1 END, d.published_at DESC\nLIMIT $limit;");
-            cmd.Parameters.AddWithValue("$limit", limit);
+            cmd.Parameters.Add("$limit", SqliteType.Integer).Value = limit;
             cmd.CommandText = sql.ToString();
         }
 
@@ -188,6 +211,7 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
         int limit = 10,
         CancellationToken ct = default)
     {
+        var validatedKind = NormalizeAndValidateKind(kind);
         limit = Math.Clamp(limit, 1, 10);
         sinceDays = Math.Max(1, sinceDays);
         var threshold = FormatUtc(DateTimeOffset.UtcNow.AddDays(-sinceDays));
@@ -200,9 +224,9 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
             WHERE d.published_at >= $since
             """);
         cmd.Parameters.AddWithValue("$since", threshold);
-        AppendKindFilter(sql, cmd, kind);
+        AppendKindFilter(sql, cmd, validatedKind);
         sql.Append("\nORDER BY d.published_at DESC\nLIMIT $limit;");
-        cmd.Parameters.AddWithValue("$limit", limit);
+        cmd.Parameters.Add("$limit", SqliteType.Integer).Value = limit;
         cmd.CommandText = sql.ToString();
 
         return await ReadSummariesAsync(cmd, ct);
@@ -233,6 +257,9 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
         return counts;
     }
 
+    internal static string FormatUtc(DateTimeOffset dt)
+        => dt.ToUniversalTime().ToString(IsoUtcFormat, CultureInfo.InvariantCulture);
+
     private static async Task<IReadOnlyList<KnowledgeSummary>> ReadSummariesAsync(SqliteCommand cmd, CancellationToken ct)
     {
         var results = new List<KnowledgeSummary>();
@@ -252,13 +279,15 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
         return results;
     }
 
-    private static void AppendKindFilter(StringBuilder sql, SqliteCommand cmd, string? kind)
+    private static void AppendKindFilter(StringBuilder sql, SqliteCommand cmd, string? validatedKind)
     {
-        if (!string.IsNullOrWhiteSpace(kind))
+        if (string.IsNullOrWhiteSpace(validatedKind))
         {
-            sql.Append("\nAND d.kind = $kind");
-            cmd.Parameters.AddWithValue("$kind", kind.Trim().ToLowerInvariant());
+            return;
         }
+
+        sql.Append("\nAND d.kind = $kind");
+        cmd.Parameters.AddWithValue("$kind", validatedKind);
     }
 
     private static string BuildFtsPhraseExpression(string[] terms)
@@ -266,12 +295,9 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
 
     private static string EscapeLike(string value)
         => value
-            .Replace("\\", "\\\\", StringComparison.Ordinal)
-            .Replace("%", "\\%", StringComparison.Ordinal)
-            .Replace("_", "\\_", StringComparison.Ordinal);
-
-    private static string FormatUtc(DateTimeOffset dt)
-        => dt.ToUniversalTime().ToString(IsoUtcFormat, CultureInfo.InvariantCulture);
+            .Replace(@"\", @"\\", StringComparison.Ordinal)
+            .Replace("%", @"\%", StringComparison.Ordinal)
+            .Replace("_", @"\_", StringComparison.Ordinal);
 
     private static DateTimeOffset ParseUtc(string value)
         => DateTimeOffset.Parse(value, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal);

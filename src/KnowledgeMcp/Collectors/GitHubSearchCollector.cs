@@ -1,30 +1,25 @@
+using System.Globalization;
 using System.Net.Http.Headers;
-using System.Net.Http.Json;
 using System.Text;
-using System.Text.Json;
 using System.Text.Json.Serialization;
+using KnowledgeMcp.Serialization;
 using KnowledgeMcp.Storage;
 
 namespace KnowledgeMcp.Collectors;
 
 public sealed class GitHubSearchCollector(HttpClient httpClient)
 {
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        PropertyNameCaseInsensitive = true
-    };
-
     public async Task<IReadOnlyList<KnowledgeDocument>> CollectAsync(
         Action<string>? warn = null,
         CancellationToken ct = default)
     {
-        var sevenDaysAgo = DateTimeOffset.UtcNow.AddDays(-7).ToString("yyyy-MM-dd");
-        var queries = new (string Kind, string Url)[]
-        {
+        var sevenDaysAgo = DateTimeOffset.UtcNow.AddDays(-7).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        (string Kind, string Url)[] queries =
+        [
             ("trend", $"https://api.github.com/search/repositories?q={Uri.EscapeDataString($"created:>{sevenDaysAgo}")}&sort=stars&order=desc&per_page=15"),
             ("skill", $"https://api.github.com/search/repositories?q={Uri.EscapeDataString("topic:mcp")}&sort=updated&order=desc&per_page=15"),
             ("skill", $"https://api.github.com/search/repositories?q={Uri.EscapeDataString("topic:agent-skills")}&sort=updated&order=desc&per_page=15")
-        };
+        ];
 
         var byId = new Dictionary<string, KnowledgeDocument>(StringComparer.OrdinalIgnoreCase);
         var now = DateTimeOffset.UtcNow;
@@ -39,7 +34,7 @@ public sealed class GitHubSearchCollector(HttpClient httpClient)
                 continue;
             }
 
-            var payload = await response.Content.ReadFromJsonAsync<GitHubSearchResponse>(JsonOptions, ct);
+            var payload = await response.Content.ReadFromJsonAsync(KnowledgeJsonContext.Default.GitHubSearchResponse, ct);
             if (payload?.Items is null)
             {
                 continue;
@@ -111,7 +106,7 @@ public sealed class GitHubSearchCollector(HttpClient httpClient)
             }
         }
 
-        return byId.Values.ToList();
+        return [.. byId.Values];
     }
 
     internal static HttpRequestMessage CreateGitHubRequest(string url)
@@ -130,10 +125,10 @@ public sealed class GitHubSearchCollector(HttpClient httpClient)
         return request;
     }
 
-    private sealed record GitHubSearchResponse(
+    internal sealed record GitHubSearchResponse(
         [property: JsonPropertyName("items")] List<GitHubRepoItem>? Items);
 
-    private sealed record GitHubRepoItem(
+    internal sealed record GitHubRepoItem(
         [property: JsonPropertyName("full_name")] string? FullName,
         [property: JsonPropertyName("html_url")] string? HtmlUrl,
         [property: JsonPropertyName("description")] string? Description,

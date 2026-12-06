@@ -3,6 +3,7 @@ using System.Text.Encodings.Web;
 using System.Text.Json;
 using KnowledgeMcp.Collectors;
 using KnowledgeMcp.Mcp;
+using KnowledgeMcp.Serialization;
 using KnowledgeMcp.Storage;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -42,6 +43,7 @@ static async Task<int> RunServeAsync(string dbPath)
     {
         Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
     };
+    toolJsonOptions.TypeInfoResolverChain.Insert(0, KnowledgeJsonContext.Default);
 
     builder.Services.AddSingleton(db);
     builder.Services.AddSingleton(repository);
@@ -67,7 +69,7 @@ static async Task<int> RunCollectAsync(string dbPath)
     using var db = KnowledgeDb.Initialize(dbPath);
     var repository = new KnowledgeRepository(db);
 
-    using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(25) };
+    using var http = CreateCollectorHttpClient();
     var allDocs = new List<KnowledgeDocument>();
     var succeededSources = 0;
 
@@ -78,31 +80,31 @@ static async Task<int> RunCollectAsync(string dbPath)
         succeededSources++;
         Console.WriteLine($"[HN Algolia] collected {hnDocs.Count} items");
     }
-    catch (Exception ex)
+    catch (Exception ex) when (ex is not OperationCanceledException)
     {
         Console.Error.WriteLine($"[HN Algolia] failed: {ex.Message}");
     }
 
     try
     {
-        var ghDocs = await new GitHubSearchCollector(http).CollectAsync(msg => Console.Error.WriteLine($"[GitHub Search] {msg}"));
+        var ghDocs = await new GitHubSearchCollector(http).CollectAsync(static msg => Console.Error.WriteLine($"[GitHub Search] {msg}"));
         allDocs.AddRange(ghDocs);
         succeededSources++;
         Console.WriteLine($"[GitHub Search] collected {ghDocs.Count} items");
     }
-    catch (Exception ex)
+    catch (Exception ex) when (ex is not OperationCanceledException)
     {
         Console.Error.WriteLine($"[GitHub Search] failed: {ex.Message}");
     }
 
     try
     {
-        var releaseDocs = await new GitHubReleaseCollector(http).CollectAsync(msg => Console.Error.WriteLine($"[GitHub Releases] {msg}"));
+        var releaseDocs = await new GitHubReleaseCollector(http).CollectAsync(static msg => Console.Error.WriteLine($"[GitHub Releases] {msg}"));
         allDocs.AddRange(releaseDocs);
         succeededSources++;
         Console.WriteLine($"[GitHub Releases] collected {releaseDocs.Count} items");
     }
-    catch (Exception ex)
+    catch (Exception ex) when (ex is not OperationCanceledException)
     {
         Console.Error.WriteLine($"[GitHub Releases] failed: {ex.Message}");
     }
@@ -120,6 +122,18 @@ static async Task<int> RunCollectAsync(string dbPath)
     return succeededSources > 0 ? 0 : 1;
 }
 
+static HttpClient CreateCollectorHttpClient()
+{
+    var handler = new SocketsHttpHandler
+    {
+        PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+        PooledConnectionIdleTimeout = TimeSpan.FromSeconds(30)
+    };
+    var client = new HttpClient(handler, disposeHandler: true);
+    client.Timeout = TimeSpan.FromSeconds(25);
+    return client;
+}
+
 static async Task<int> RunImportNotesAsync(string dbPath, string? targetDirectory)
 {
     Console.OutputEncoding = Encoding.UTF8;
@@ -131,9 +145,8 @@ static async Task<int> RunImportNotesAsync(string dbPath, string? targetDirector
 
     using var db = KnowledgeDb.Initialize(dbPath);
     var repository = new KnowledgeRepository(db);
-    var importer = new MarkdownNoteImporter();
 
-    var notes = await importer.ImportDirectoryAsync(targetDirectory);
+    var notes = await MarkdownNoteImporter.ImportDirectoryAsync(targetDirectory);
     if (notes.Count > 0)
     {
         await repository.UpsertBatchAsync(notes);
@@ -174,31 +187,29 @@ static ParsedCli ParseArguments(string[] cliArgs)
     for (var i = 0; i < cliArgs.Length; i++)
     {
         var arg = cliArgs[i];
-        if (arg is "--help" or "-h")
+        switch (arg)
         {
-            showHelp = true;
-            continue;
-        }
+            case "--help" or "-h":
+                showHelp = true;
+                break;
+            case "--db" when i + 1 < cliArgs.Length:
+                dbPath = cliArgs[++i];
+                break;
+            default:
+                if (arg.StartsWith("--db=", StringComparison.Ordinal))
+                {
+                    dbPath = arg["--db=".Length..];
+                }
+                else if (command is null)
+                {
+                    command = arg.ToLowerInvariant();
+                }
+                else if (targetDir is null)
+                {
+                    targetDir = arg;
+                }
 
-        if (arg == "--db" && i + 1 < cliArgs.Length)
-        {
-            dbPath = cliArgs[++i];
-            continue;
-        }
-
-        if (arg.StartsWith("--db=", StringComparison.Ordinal))
-        {
-            dbPath = arg["--db=".Length..];
-            continue;
-        }
-
-        if (command is null)
-        {
-            command = arg.ToLowerInvariant();
-        }
-        else if (targetDir is null)
-        {
-            targetDir = arg;
+                break;
         }
     }
 

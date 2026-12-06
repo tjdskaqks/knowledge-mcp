@@ -25,6 +25,8 @@ public sealed record AddedNoteResult(
 [McpServerToolType]
 public sealed class KnowledgeTools(KnowledgeRepository repository)
 {
+    public const int MaxItemBodyLength = 32_000;
+
     [McpServerTool(Name = "search_tech_radar", ReadOnly = true)]
     [Description("로컬 IT/AI 지식 DB에서 키워드로 검색해 ID와 120자 이내 한 줄 요약 목록만 반환합니다(본문 제외). 상세 본문은 필요한 항목만 get_item으로 조회하세요.")]
     public Task<IReadOnlyList<KnowledgeSummary>> SearchTechRadar(
@@ -32,7 +34,10 @@ public sealed class KnowledgeTools(KnowledgeRepository repository)
         [Description("선택 필터: trend | hn | release | skill | note")] string? kind = null,
         [Description("최대 반환 개수 (기본 5, 최대 10)")] int limit = 5,
         CancellationToken ct = default)
-        => repository.SearchAsync(query, kind, Math.Clamp(limit, 1, 10), ct);
+    {
+        var validatedKind = KnowledgeRepository.NormalizeAndValidateKind(kind);
+        return repository.SearchAsync(query, validatedKind, Math.Clamp(limit, 1, 10), ct);
+    }
 
     [McpServerTool(Name = "get_item", ReadOnly = true)]
     [Description("search_tech_radar, get_recent, get_architecture_note로 찾은 특정 문서 ID의 전체 마크다운 본문, 태그, 출처 URL을 반환합니다.")]
@@ -46,15 +51,19 @@ public sealed class KnowledgeTools(KnowledgeRepository repository)
             return new KnowledgeItemResult(Found: false, Id: id, Message: $"Not found: {id}");
         }
 
+        var bodyMd = doc.BodyMd.Length <= MaxItemBodyLength
+            ? doc.BodyMd
+            : string.Concat(doc.BodyMd.AsSpan(0, MaxItemBodyLength), "\n\n...[truncated: exceeded 32,000 chars]");
+
         return new KnowledgeItemResult(
             Found: true,
             Id: doc.Id,
             Kind: doc.Kind,
             Title: doc.Title,
             SourceUrl: doc.SourceUrl,
-            PublishedAt: doc.PublishedAt.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'"),
+            PublishedAt: KnowledgeRepository.FormatUtc(doc.PublishedAt),
             Tags: doc.Tags,
-            BodyMd: doc.BodyMd);
+            BodyMd: bodyMd);
     }
 
     [McpServerTool(Name = "get_recent", ReadOnly = true)]
@@ -64,7 +73,10 @@ public sealed class KnowledgeTools(KnowledgeRepository repository)
         [Description("조회 기간(일, 기본 7)")] int since_days = 7,
         [Description("최대 반환 개수 (기본 10, 최대 10)")] int limit = 10,
         CancellationToken ct = default)
-        => repository.GetRecentAsync(kind, Math.Max(1, since_days), Math.Clamp(limit, 1, 10), ct);
+    {
+        var validatedKind = KnowledgeRepository.NormalizeAndValidateKind(kind);
+        return repository.GetRecentAsync(validatedKind, Math.Max(1, since_days), Math.Clamp(limit, 1, 10), ct);
+    }
 
     [McpServerTool(Name = "get_architecture_note", ReadOnly = true)]
     [Description("개인 아키텍처 결정(ADR) 및 트러블슈팅 노트(kind='note') 범위에서 주제별 요약 목록과 ID를 반환합니다.")]
@@ -106,7 +118,7 @@ public sealed class KnowledgeTools(KnowledgeRepository repository)
             PublishedAt: now,
             OneLineSummary: summary,
             Tags: normalizedTags,
-            BodyMd: body_md ?? string.Empty,
+            BodyMd: body_md,
             CollectedAt: now);
 
         await repository.UpsertAsync(doc, ct);
@@ -114,7 +126,7 @@ public sealed class KnowledgeTools(KnowledgeRepository repository)
         return new AddedNoteResult(
             Id: id,
             Title: normalizedTitle,
-            PublishedAt: now.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'"),
+            PublishedAt: KnowledgeRepository.FormatUtc(now),
             OneLineSummary: summary,
             Tags: normalizedTags);
     }

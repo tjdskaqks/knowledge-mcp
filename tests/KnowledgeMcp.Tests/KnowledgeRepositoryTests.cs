@@ -5,7 +5,6 @@ namespace KnowledgeMcp.Tests;
 public sealed class KnowledgeRepositoryTests : IDisposable
 {
     private readonly string _tempDir;
-    private readonly string _dbPath;
     private readonly KnowledgeDb _db;
     private readonly KnowledgeRepository _repository;
 
@@ -13,24 +12,26 @@ public sealed class KnowledgeRepositoryTests : IDisposable
     {
         _tempDir = Path.Combine(Path.GetTempPath(), $"knowledge-mcp-tests-{Guid.NewGuid():N}");
         Directory.CreateDirectory(_tempDir);
-        _dbPath = Path.Combine(_tempDir, "knowledge.sqlite");
-        _db = KnowledgeDb.Initialize(_dbPath);
+        var dbPath = Path.Combine(_tempDir, "knowledge.sqlite");
+        _db = KnowledgeDb.Initialize(dbPath);
         _repository = new KnowledgeRepository(_db);
     }
 
     public void Dispose()
     {
         _db.Dispose();
-        if (Directory.Exists(_tempDir))
+        if (!Directory.Exists(_tempDir))
         {
-            try
-            {
-                Directory.Delete(_tempDir, recursive: true);
-            }
-            catch (IOException)
-            {
-                // Ignore transient Windows file handle release timing in temp folder cleanup.
-            }
+            return;
+        }
+
+        try
+        {
+            Directory.Delete(_tempDir, recursive: true);
+        }
+        catch (IOException)
+        {
+            // Ignore transient Windows file handle release timing in temp folder cleanup.
         }
     }
 

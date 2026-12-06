@@ -3,9 +3,11 @@ using KnowledgeMcp.Storage;
 
 namespace KnowledgeMcp.Collectors;
 
-public sealed class MarkdownNoteImporter
+public static class MarkdownNoteImporter
 {
-    public async Task<IReadOnlyList<KnowledgeDocument>> ImportDirectoryAsync(
+    private static readonly char[] BracketChars = ['[', ']'];
+
+    public static async Task<IReadOnlyList<KnowledgeDocument>> ImportDirectoryAsync(
         string directoryPath,
         CancellationToken ct = default)
     {
@@ -28,7 +30,7 @@ public sealed class MarkdownNoteImporter
 
             var content = await File.ReadAllTextAsync(file, Encoding.UTF8, ct);
             var relative = Path.GetRelativePath(rootFull, file);
-            var relativeWithoutExt = Path.ChangeExtension(relative, null) ?? Path.GetFileNameWithoutExtension(file);
+            var relativeWithoutExt = Path.ChangeExtension(relative, null);
             var id = $"note:{TextFormatting.Slugify(relativeWithoutExt)}";
 
             var (frontmatterTags, title) = ParseMetadata(content, Path.GetFileNameWithoutExtension(file));
@@ -55,39 +57,44 @@ public sealed class MarkdownNoteImporter
         string? tags = null;
         string? title = null;
         var inFrontmatter = false;
-        var lines = markdown.Split('\n');
+        var lineIndex = 0;
 
-        for (var i = 0; i < lines.Length; i++)
+        foreach (var rawLine in markdown.AsSpan().EnumerateLines())
         {
-            var line = lines[i].Trim();
-            if (i == 0 && line == "---")
+            var line = rawLine.Trim();
+            if (lineIndex == 0 && line.SequenceEqual("---".AsSpan()))
             {
                 inFrontmatter = true;
+                lineIndex++;
                 continue;
             }
 
+            lineIndex++;
+
             if (inFrontmatter)
             {
-                if (line == "---")
+                if (line.SequenceEqual("---".AsSpan()))
                 {
                     inFrontmatter = false;
                     continue;
                 }
 
-                if (line.StartsWith("tags:", StringComparison.OrdinalIgnoreCase))
+                if (line.StartsWith("tags:".AsSpan(), StringComparison.OrdinalIgnoreCase))
                 {
-                    var raw = line[5..].Trim().Trim('[', ']');
-                    tags = TextFormatting.CollapseWhitespace(raw);
+                    var raw = line[5..].Trim().Trim(BracketChars);
+                    tags = TextFormatting.CollapseWhitespace(raw.ToString());
                 }
 
                 continue;
             }
 
-            if (line.StartsWith("# ", StringComparison.Ordinal))
+            if (!line.StartsWith("# ".AsSpan(), StringComparison.Ordinal))
             {
-                title = TextFormatting.CollapseWhitespace(line[2..]);
-                break;
+                continue;
             }
+
+            title = TextFormatting.CollapseWhitespace(line[2..].ToString());
+            break;
         }
 
         return (tags, string.IsNullOrWhiteSpace(title) ? fallbackTitle : title);

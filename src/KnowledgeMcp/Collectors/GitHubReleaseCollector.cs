@@ -1,7 +1,6 @@
-using System.Net.Http.Json;
 using System.Text;
-using System.Text.Json;
 using System.Text.Json.Serialization;
+using KnowledgeMcp.Serialization;
 using KnowledgeMcp.Storage;
 
 namespace KnowledgeMcp.Collectors;
@@ -15,11 +14,6 @@ public sealed class GitHubReleaseCollector(HttpClient httpClient, IReadOnlyList<
         "heygen-com/hyperframes",
         "remotion-dev/remotion"
     ];
-
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        PropertyNameCaseInsensitive = true
-    };
 
     private readonly IReadOnlyList<string> _repositories = repositories ?? DefaultRepositories;
 
@@ -42,7 +36,7 @@ public sealed class GitHubReleaseCollector(HttpClient httpClient, IReadOnlyList<
                 continue;
             }
 
-            var releases = await response.Content.ReadFromJsonAsync<List<GitHubReleaseItem>>(JsonOptions, ct);
+            var releases = await response.Content.ReadFromJsonAsync(KnowledgeJsonContext.Default.ListGitHubReleaseItem, ct);
             if (releases is null || releases.Count == 0)
             {
                 continue;
@@ -93,7 +87,7 @@ public sealed class GitHubReleaseCollector(HttpClient httpClient, IReadOnlyList<
         return results;
     }
 
-    private sealed record GitHubReleaseItem(
+    internal sealed record GitHubReleaseItem(
         [property: JsonPropertyName("tag_name")] string? TagName,
         [property: JsonPropertyName("name")] string? Name,
         [property: JsonPropertyName("html_url")] string? HtmlUrl,
