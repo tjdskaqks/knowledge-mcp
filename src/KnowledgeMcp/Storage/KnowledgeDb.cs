@@ -4,10 +4,14 @@ namespace KnowledgeMcp.Storage;
 
 public sealed class KnowledgeDb : IDisposable
 {
+    public const int EmbeddingDimensions = 384;
+
     public string DbPath { get; }
     public string ConnectionString { get; }
+    public string? VecExtensionPath { get; }
+    public bool VectorEnabled { get; private set; }
 
-    private KnowledgeDb(string dbPath)
+    private KnowledgeDb(string dbPath, string? vecExtensionPath)
     {
         DbPath = Path.GetFullPath(dbPath);
         var dir = Path.GetDirectoryName(DbPath);
@@ -16,6 +20,7 @@ public sealed class KnowledgeDb : IDisposable
             Directory.CreateDirectory(dir);
         }
 
+        VecExtensionPath = ResolveVecExtensionPath(vecExtensionPath);
         ConnectionString = new SqliteConnectionStringBuilder
         {
             DataSource = DbPath,
@@ -25,9 +30,9 @@ public sealed class KnowledgeDb : IDisposable
         }.ToString();
     }
 
-    public static KnowledgeDb Initialize(string dbPath)
+    public static KnowledgeDb Initialize(string dbPath, string? vecExtensionPath = null)
     {
-        var db = new KnowledgeDb(dbPath);
+        var db = new KnowledgeDb(dbPath, vecExtensionPath);
         db.Migrate();
         return db;
     }
@@ -39,6 +44,14 @@ public sealed class KnowledgeDb : IDisposable
         using var pragma = connection.CreateCommand();
         pragma.CommandText = "PRAGMA busy_timeout = 5000;";
         pragma.ExecuteNonQuery();
+
+        if (string.IsNullOrEmpty(VecExtensionPath))
+        {
+            return connection;
+        }
+
+        connection.EnableExtensions();
+        connection.LoadExtension(VecExtensionPath);
         return connection;
     }
 
@@ -93,6 +106,48 @@ public sealed class KnowledgeDb : IDisposable
             END;
             """;
         cmd.ExecuteNonQuery();
+
+        if (string.IsNullOrEmpty(VecExtensionPath))
+        {
+            VectorEnabled = false;
+            return;
+        }
+
+        using var vecCmd = connection.CreateCommand();
+        vecCmd.CommandText = $"""
+            CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_vec USING vec0(
+                doc_rowid INTEGER PRIMARY KEY,
+                embedding float[{EmbeddingDimensions}] distance_metric=cosine
+            );
+            """;
+        vecCmd.ExecuteNonQuery();
+        VectorEnabled = true;
+    }
+
+    private static string? ResolveVecExtensionPath(string? explicitPath)
+    {
+        if (!string.IsNullOrWhiteSpace(explicitPath) && File.Exists(explicitPath))
+        {
+            return Path.GetFullPath(explicitPath);
+        }
+
+        var envPath = Environment.GetEnvironmentVariable("KNOWLEDGE_MCP_VEC_DLL");
+        if (!string.IsNullOrWhiteSpace(envPath) && File.Exists(envPath))
+        {
+            return Path.GetFullPath(envPath);
+        }
+
+        var nextToExe = Path.Combine(AppContext.BaseDirectory, "vec0.dll");
+        if (File.Exists(nextToExe))
+        {
+            return nextToExe;
+        }
+
+        var prodPath = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            ".knowledge-mcp",
+            "vec0.dll");
+        return File.Exists(prodPath) ? prodPath : null;
     }
 
     public void Dispose()

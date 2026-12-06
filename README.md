@@ -5,7 +5,7 @@
 
 ## 주요 기능
 
-- **한국어 검색 최적화:** `external-content` FTS5(`tokenize='trigram'`) + 자동 동기화 트리거 3종 + 1~2글자(`낚시`, `캠핑`, `AI`, `C#`) 및 혼합 질의용 파라미터화 `LIKE` 폴백
+- **한국어 + 시맨틱 하이브리드 검색:** `external-content` FTS5(`tokenize='trigram'`) + 1~2글자 `LIKE` 폴백 + **`sqlite-vec` (`vec0.dll` v0.1.9)** + 로컬 ONNX **`multilingual-e5-small`** (384차원, API 비용 ₩0) **RRF(Reciprocal Rank Fusion)** 융합 검색
 - **토큰 절약 2단계 조회 + UTF-8 한글 직렬화:** 목록 조회 시 `one_line_summary`(최대 120자)와 메타데이터만 반환(`limit <= 10`), 본문(`body_md`)은 `get_item(id)`로 단건 조회. `UnsafeRelaxedJsonEscaping` 적용으로 `\uXXXX` 이스케이프 제거
 - **LLM 비용 ₩0 수집기 3종 + 마크다운 임포터:**
   - `HnAlgoliaCollector` (`kind='hn'`)
@@ -22,8 +22,11 @@ KnowledgeMcp.exe serve --db C:\Users\tjdsk\.knowledge-mcp\knowledge.sqlite
 # 최신 IT/AI 트렌드·스킬·릴리스 수집 (멱등 upsert)
 KnowledgeMcp.exe collect --db C:\Users\tjdsk\.knowledge-mcp\knowledge.sqlite
 
-# 로컬 마크다운 ADR/노트 폴더 일괄 적재 (재귀 스캔, 멱등 upsert)
+# 로컬 마크다운 ADR/노트 폴더 일괄 적재 (재귀 스캔, 멱등 upsert + 자동 벡터화)
 KnowledgeMcp.exe import-notes C:\Users\tjdsk\.knowledge-mcp\notes --db C:\Users\tjdsk\.knowledge-mcp\knowledge.sqlite
+
+# 벡터 미생성 문서 일괄 임베딩 백필 (--reindex로 전체 재색인 가능)
+KnowledgeMcp.exe embed --db C:\Users\tjdsk\.knowledge-mcp\knowledge.sqlite
 ```
 
 ## MCP Tools (5종)

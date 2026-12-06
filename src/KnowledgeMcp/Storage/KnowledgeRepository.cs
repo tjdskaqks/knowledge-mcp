@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Data.Sqlite;
 
@@ -7,10 +8,13 @@ namespace KnowledgeMcp.Storage;
 public sealed class KnowledgeRepository(KnowledgeDb db)
 {
     private const string IsoUtcFormat = "yyyy-MM-dd'T'HH:mm:ss.fff'Z'";
+    private const double RrfK = 60.0;
 
     public static readonly IReadOnlySet<string> ValidKinds = new HashSet<string>(
         ["trend", "hn", "release", "skill", "note"],
         StringComparer.OrdinalIgnoreCase);
+
+    public bool VectorEnabled => db.VectorEnabled;
 
     public static string? NormalizeAndValidateKind(string? kind)
     {
@@ -89,6 +93,114 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
         return count;
     }
 
+    public Task UpsertVectorAsync(string docId, ReadOnlyMemory<float> embedding, CancellationToken ct = default)
+        => UpsertVectorBatchAsync([(docId, embedding)], ct);
+
+    public async Task<int> UpsertVectorBatchAsync(
+        IEnumerable<(string DocId, ReadOnlyMemory<float> Embedding)> items,
+        CancellationToken ct = default)
+    {
+        if (!db.VectorEnabled)
+        {
+            return 0;
+        }
+
+        await using var connection = db.OpenConnection();
+        await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(ct);
+
+        await using var lookupCmd = connection.CreateCommand();
+        lookupCmd.Transaction = transaction;
+        lookupCmd.CommandText = "SELECT rowid FROM knowledge_docs WHERE id = $id LIMIT 1;";
+        var pLookupId = lookupCmd.Parameters.Add("$id", SqliteType.Text);
+
+        await using var deleteCmd = connection.CreateCommand();
+        deleteCmd.Transaction = transaction;
+        deleteCmd.CommandText = "DELETE FROM knowledge_vec WHERE doc_rowid = $rowid;";
+        var pDelRowId = deleteCmd.Parameters.Add("$rowid", SqliteType.Integer);
+
+        await using var insertCmd = connection.CreateCommand();
+        insertCmd.Transaction = transaction;
+        insertCmd.CommandText = "INSERT INTO knowledge_vec(doc_rowid, embedding) VALUES ($rowid, $vec);";
+        var pInsRowId = insertCmd.Parameters.Add("$rowid", SqliteType.Integer);
+        var pInsVec = insertCmd.Parameters.Add("$vec", SqliteType.Blob);
+
+        var count = 0;
+        foreach (var (docId, embedding) in items)
+        {
+            if (embedding.Length != KnowledgeDb.EmbeddingDimensions)
+            {
+                throw new ArgumentException(
+                    $"Expected embedding length {KnowledgeDb.EmbeddingDimensions}, got {embedding.Length}.",
+                    nameof(items));
+            }
+
+            pLookupId.Value = docId;
+            var scalar = await lookupCmd.ExecuteScalarAsync(ct);
+            if (scalar is null or DBNull)
+            {
+                continue;
+            }
+
+            var rowId = Convert.ToInt64(scalar, CultureInfo.InvariantCulture);
+            var blob = MemoryMarshal.AsBytes(embedding.Span).ToArray();
+
+            pDelRowId.Value = rowId;
+            await deleteCmd.ExecuteNonQueryAsync(ct);
+
+            pInsRowId.Value = rowId;
+            pInsVec.Value = blob;
+            await insertCmd.ExecuteNonQueryAsync(ct);
+            count++;
+        }
+
+        await transaction.CommitAsync(ct);
+        return count;
+    }
+
+    public async Task<IReadOnlyList<KnowledgeDocument>> GetDocumentsForEmbeddingAsync(
+        bool onlyMissing,
+        CancellationToken ct = default)
+    {
+        await using var connection = db.OpenConnection();
+        await using var cmd = connection.CreateCommand();
+        cmd.CommandText = onlyMissing && db.VectorEnabled
+            ? """
+              SELECT d.id, d.kind, d.title, d.source_url, d.published_at, d.one_line_summary, d.tags, d.body_md, d.collected_at
+              FROM knowledge_docs d
+              LEFT JOIN knowledge_vec v ON v.doc_rowid = d.rowid
+              WHERE v.doc_rowid IS NULL
+              ORDER BY d.published_at DESC;
+              """
+            : """
+              SELECT d.id, d.kind, d.title, d.source_url, d.published_at, d.one_line_summary, d.tags, d.body_md, d.collected_at
+              FROM knowledge_docs d
+              ORDER BY d.published_at DESC;
+              """;
+
+        var docs = new List<KnowledgeDocument>();
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            docs.Add(ReadDocument(reader));
+        }
+
+        return docs;
+    }
+
+    public async Task<int> VectorCountAsync(CancellationToken ct = default)
+    {
+        if (!db.VectorEnabled)
+        {
+            return 0;
+        }
+
+        await using var connection = db.OpenConnection();
+        await using var cmd = connection.CreateCommand();
+        cmd.CommandText = "SELECT COUNT(*) FROM knowledge_vec;";
+        var result = await cmd.ExecuteScalarAsync(ct);
+        return Convert.ToInt32(result, CultureInfo.InvariantCulture);
+    }
+
     public async Task<KnowledgeDocument?> GetByIdAsync(string id, CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(id))
@@ -107,31 +219,139 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
         cmd.Parameters.AddWithValue("$id", id.Trim());
 
         await using var reader = await cmd.ExecuteReaderAsync(ct);
-        if (!await reader.ReadAsync(ct))
-        {
-            return null;
-        }
-
-        return new KnowledgeDocument(
-            Id: reader.GetString(0),
-            Kind: reader.GetString(1),
-            Title: reader.GetString(2),
-            SourceUrl: reader.IsDBNull(3) ? null : reader.GetString(3),
-            PublishedAt: ParseUtc(reader.GetString(4)),
-            OneLineSummary: reader.GetString(5),
-            Tags: reader.GetString(6),
-            BodyMd: reader.GetString(7),
-            CollectedAt: ParseUtc(reader.GetString(8)));
+        return await reader.ReadAsync(ct) ? ReadDocument(reader) : null;
     }
 
-    public async Task<IReadOnlyList<KnowledgeSummary>> SearchAsync(
+    public Task<IReadOnlyList<KnowledgeSummary>> SearchAsync(
         string query,
+        string? kind = null,
+        int limit = 5,
+        CancellationToken ct = default)
+        => SearchLexicalInternalAsync(query, kind, Math.Clamp(limit, 1, 10), ct);
+
+    public async Task<IReadOnlyList<KnowledgeSummary>> SearchHybridAsync(
+        string query,
+        ReadOnlyMemory<float>? queryEmbedding,
         string? kind = null,
         int limit = 5,
         CancellationToken ct = default)
     {
         var validatedKind = NormalizeAndValidateKind(kind);
         limit = Math.Clamp(limit, 1, 10);
+        if (string.IsNullOrWhiteSpace(query))
+        {
+            return [];
+        }
+
+        var candidateCount = Math.Max(limit * 3, 20);
+        var lexical = await SearchLexicalInternalAsync(query, validatedKind, candidateCount, ct);
+
+        if (!db.VectorEnabled || queryEmbedding is not { Length: KnowledgeDb.EmbeddingDimensions } vec)
+        {
+            return lexical.Count <= limit ? lexical : [.. lexical.Take(limit)];
+        }
+
+        var semantic = await SearchVectorInternalAsync(vec, validatedKind, candidateCount, ct);
+        if (semantic.Count == 0)
+        {
+            return lexical.Count <= limit ? lexical : [.. lexical.Take(limit)];
+        }
+
+        var scores = new Dictionary<string, (KnowledgeSummary Summary, double Score)>(StringComparer.Ordinal);
+
+        for (var i = 0; i < lexical.Count; i++)
+        {
+            var item = lexical[i];
+            var rrf = 1.0 / (RrfK + i + 1);
+            scores[item.Id] = (item, rrf);
+        }
+
+        for (var i = 0; i < semantic.Count; i++)
+        {
+            var item = semantic[i];
+            var rrf = 1.0 / (RrfK + i + 1);
+            if (scores.TryGetValue(item.Id, out var existing))
+            {
+                scores[item.Id] = (existing.Summary, existing.Score + rrf);
+            }
+            else
+            {
+                scores[item.Id] = (item, rrf);
+            }
+        }
+
+        return
+        [
+            .. scores.Values
+                .OrderByDescending(static x => x.Score)
+                .ThenByDescending(static x => x.Summary.PublishedAt, StringComparer.Ordinal)
+                .Take(limit)
+                .Select(static x => x.Summary)
+        ];
+    }
+
+    public async Task<IReadOnlyList<KnowledgeSummary>> GetRecentAsync(
+        string? kind = null,
+        int sinceDays = 7,
+        int limit = 10,
+        CancellationToken ct = default)
+    {
+        var validatedKind = NormalizeAndValidateKind(kind);
+        limit = Math.Clamp(limit, 1, 10);
+        sinceDays = Math.Max(1, sinceDays);
+        var threshold = FormatUtc(DateTimeOffset.UtcNow.AddDays(-sinceDays));
+
+        await using var connection = db.OpenConnection();
+        await using var cmd = connection.CreateCommand();
+        var sql = new StringBuilder("""
+            SELECT d.id, d.kind, d.title, d.published_at, d.one_line_summary, d.tags
+            FROM knowledge_docs d
+            WHERE d.published_at >= $since
+            """);
+        cmd.Parameters.AddWithValue("$since", threshold);
+        AppendKindFilter(sql, cmd, validatedKind);
+        sql.Append("\nORDER BY d.published_at DESC\nLIMIT $limit;");
+        cmd.Parameters.Add("$limit", SqliteType.Integer).Value = limit;
+        cmd.CommandText = sql.ToString();
+
+        return await ReadSummariesAsync(cmd, ct);
+    }
+
+    public async Task<int> CountAsync(CancellationToken ct = default)
+    {
+        await using var connection = db.OpenConnection();
+        await using var cmd = connection.CreateCommand();
+        cmd.CommandText = "SELECT COUNT(*) FROM knowledge_docs;";
+        var result = await cmd.ExecuteScalarAsync(ct);
+        return Convert.ToInt32(result, CultureInfo.InvariantCulture);
+    }
+
+    public async Task<IReadOnlyDictionary<string, int>> CountByKindAsync(CancellationToken ct = default)
+    {
+        await using var connection = db.OpenConnection();
+        await using var cmd = connection.CreateCommand();
+        cmd.CommandText = "SELECT kind, COUNT(*) FROM knowledge_docs GROUP BY kind ORDER BY kind;";
+
+        var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            counts[reader.GetString(0)] = reader.GetInt32(1);
+        }
+
+        return counts;
+    }
+
+    internal static string FormatUtc(DateTimeOffset dt)
+        => dt.ToUniversalTime().ToString(IsoUtcFormat, CultureInfo.InvariantCulture);
+
+    private async Task<IReadOnlyList<KnowledgeSummary>> SearchLexicalInternalAsync(
+        string query,
+        string? kind,
+        int limit,
+        CancellationToken ct)
+    {
+        var validatedKind = NormalizeAndValidateKind(kind);
         if (string.IsNullOrWhiteSpace(query))
         {
             return [];
@@ -205,60 +425,50 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
         return await ReadSummariesAsync(cmd, ct);
     }
 
-    public async Task<IReadOnlyList<KnowledgeSummary>> GetRecentAsync(
-        string? kind = null,
-        int sinceDays = 7,
-        int limit = 10,
-        CancellationToken ct = default)
+    private async Task<IReadOnlyList<KnowledgeSummary>> SearchVectorInternalAsync(
+        ReadOnlyMemory<float> queryEmbedding,
+        string? validatedKind,
+        int limit,
+        CancellationToken ct)
     {
-        var validatedKind = NormalizeAndValidateKind(kind);
-        limit = Math.Clamp(limit, 1, 10);
-        sinceDays = Math.Max(1, sinceDays);
-        var threshold = FormatUtc(DateTimeOffset.UtcNow.AddDays(-sinceDays));
+        var fetchK = string.IsNullOrWhiteSpace(validatedKind) ? limit : Math.Max(limit * 4, 40);
+        var blob = MemoryMarshal.AsBytes(queryEmbedding.Span).ToArray();
 
         await using var connection = db.OpenConnection();
         await using var cmd = connection.CreateCommand();
         var sql = new StringBuilder("""
             SELECT d.id, d.kind, d.title, d.published_at, d.one_line_summary, d.tags
-            FROM knowledge_docs d
-            WHERE d.published_at >= $since
+            FROM (
+                SELECT doc_rowid, distance
+                FROM knowledge_vec
+                WHERE embedding MATCH $vec
+                  AND k = $k
+                ORDER BY distance
+            ) v
+            JOIN knowledge_docs d ON d.rowid = v.doc_rowid
+            WHERE v.distance < 0.85
             """);
-        cmd.Parameters.AddWithValue("$since", threshold);
+
+        cmd.Parameters.Add("$vec", SqliteType.Blob).Value = blob;
+        cmd.Parameters.Add("$k", SqliteType.Integer).Value = fetchK;
         AppendKindFilter(sql, cmd, validatedKind);
-        sql.Append("\nORDER BY d.published_at DESC\nLIMIT $limit;");
+        sql.Append("\nORDER BY v.distance ASC\nLIMIT $limit;");
         cmd.Parameters.Add("$limit", SqliteType.Integer).Value = limit;
         cmd.CommandText = sql.ToString();
 
         return await ReadSummariesAsync(cmd, ct);
     }
 
-    public async Task<int> CountAsync(CancellationToken ct = default)
-    {
-        await using var connection = db.OpenConnection();
-        await using var cmd = connection.CreateCommand();
-        cmd.CommandText = "SELECT COUNT(*) FROM knowledge_docs;";
-        var result = await cmd.ExecuteScalarAsync(ct);
-        return Convert.ToInt32(result, CultureInfo.InvariantCulture);
-    }
-
-    public async Task<IReadOnlyDictionary<string, int>> CountByKindAsync(CancellationToken ct = default)
-    {
-        await using var connection = db.OpenConnection();
-        await using var cmd = connection.CreateCommand();
-        cmd.CommandText = "SELECT kind, COUNT(*) FROM knowledge_docs GROUP BY kind ORDER BY kind;";
-
-        var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        await using var reader = await cmd.ExecuteReaderAsync(ct);
-        while (await reader.ReadAsync(ct))
-        {
-            counts[reader.GetString(0)] = reader.GetInt32(1);
-        }
-
-        return counts;
-    }
-
-    internal static string FormatUtc(DateTimeOffset dt)
-        => dt.ToUniversalTime().ToString(IsoUtcFormat, CultureInfo.InvariantCulture);
+    private static KnowledgeDocument ReadDocument(SqliteDataReader reader) => new(
+        Id: reader.GetString(0),
+        Kind: reader.GetString(1),
+        Title: reader.GetString(2),
+        SourceUrl: reader.IsDBNull(3) ? null : reader.GetString(3),
+        PublishedAt: ParseUtc(reader.GetString(4)),
+        OneLineSummary: reader.GetString(5),
+        Tags: reader.GetString(6),
+        BodyMd: reader.GetString(7),
+        CollectedAt: ParseUtc(reader.GetString(8)));
 
     private static async Task<IReadOnlyList<KnowledgeSummary>> ReadSummariesAsync(SqliteCommand cmd, CancellationToken ct)
     {

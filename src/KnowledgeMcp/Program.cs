@@ -2,6 +2,7 @@
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using KnowledgeMcp.Collectors;
+using KnowledgeMcp.Embeddings;
 using KnowledgeMcp.Mcp;
 using KnowledgeMcp.Serialization;
 using KnowledgeMcp.Storage;
@@ -24,6 +25,7 @@ return parsed.Command switch
     "serve" => await RunServeAsync(parsed.DbPath),
     "collect" => await RunCollectAsync(parsed.DbPath),
     "import-notes" => await RunImportNotesAsync(parsed.DbPath, parsed.TargetDirectory),
+    "embed" => await RunEmbedAsync(parsed.DbPath, parsed.Reindex),
     _ => UnknownCommand(parsed.Command)
 };
 
@@ -31,6 +33,7 @@ static async Task<int> RunServeAsync(string dbPath)
 {
     using var db = KnowledgeDb.Initialize(dbPath);
     var repository = new KnowledgeRepository(db);
+    using var embedder = TryCreateLocalEmbedder(db);
 
     var builder = Host.CreateEmptyApplicationBuilder(settings: null);
     builder.Logging.AddConsole(options =>
@@ -47,13 +50,18 @@ static async Task<int> RunServeAsync(string dbPath)
 
     builder.Services.AddSingleton(db);
     builder.Services.AddSingleton(repository);
+    if (embedder is not null)
+    {
+        builder.Services.AddSingleton<IEmbeddingProvider>(embedder);
+    }
+
     builder.Services
         .AddMcpServer(options =>
         {
             options.ServerInfo = new Implementation
             {
                 Name = "knowledge-mcp",
-                Version = "1.0.0"
+                Version = "1.1.0"
             };
         })
         .WithStdioServerTransport()
@@ -112,26 +120,16 @@ static async Task<int> RunCollectAsync(string dbPath)
     if (allDocs.Count > 0)
     {
         await repository.UpsertBatchAsync(allDocs);
+        await EmbedMissingVectorsAsync(db, repository);
     }
 
     var totalCount = await repository.CountAsync();
+    var vecCount = await repository.VectorCountAsync();
     var byKind = await repository.CountByKindAsync();
     var breakdown = string.Join(", ", byKind.Select(static kv => $"{kv.Key}={kv.Value}"));
 
-    Console.WriteLine($"[Summary] upserted={allDocs.Count}, db_total={totalCount} ({breakdown}), db={db.DbPath}");
+    Console.WriteLine($"[Summary] upserted={allDocs.Count}, db_total={totalCount}, vectors={vecCount} ({breakdown}), db={db.DbPath}");
     return succeededSources > 0 ? 0 : 1;
-}
-
-static HttpClient CreateCollectorHttpClient()
-{
-    var handler = new SocketsHttpHandler
-    {
-        PooledConnectionLifetime = TimeSpan.FromMinutes(2),
-        PooledConnectionIdleTimeout = TimeSpan.FromSeconds(30)
-    };
-    var client = new HttpClient(handler, disposeHandler: true);
-    client.Timeout = TimeSpan.FromSeconds(25);
-    return client;
 }
 
 static async Task<int> RunImportNotesAsync(string dbPath, string? targetDirectory)
@@ -150,11 +148,108 @@ static async Task<int> RunImportNotesAsync(string dbPath, string? targetDirector
     if (notes.Count > 0)
     {
         await repository.UpsertBatchAsync(notes);
+        await EmbedDocumentsAsync(db, repository, notes);
     }
 
     var totalCount = await repository.CountAsync();
-    Console.WriteLine($"[Import Notes] imported={notes.Count}, db_total={totalCount}, dir={Path.GetFullPath(targetDirectory)}, db={db.DbPath}");
+    var vecCount = await repository.VectorCountAsync();
+    Console.WriteLine($"[Import Notes] imported={notes.Count}, db_total={totalCount}, vectors={vecCount}, dir={Path.GetFullPath(targetDirectory)}, db={db.DbPath}");
     return 0;
+}
+
+static async Task<int> RunEmbedAsync(string dbPath, bool reindex)
+{
+    Console.OutputEncoding = Encoding.UTF8;
+    using var db = KnowledgeDb.Initialize(dbPath);
+    if (!db.VectorEnabled)
+    {
+        Console.Error.WriteLine("sqlite-vec extension (vec0.dll) not found. Place vec0.dll next to KnowledgeMcp.exe.");
+        return 1;
+    }
+
+    var modelDir = LocalOnnxEmbeddingProvider.ResolveDefaultModelDirectory();
+    if (!LocalOnnxEmbeddingProvider.IsModelAvailable(modelDir))
+    {
+        Console.Error.WriteLine($"ONNX embedding model not found in '{modelDir}'.");
+        return 1;
+    }
+
+    var repository = new KnowledgeRepository(db);
+    var targets = await repository.GetDocumentsForEmbeddingAsync(onlyMissing: !reindex);
+    var embedded = await EmbedDocumentsAsync(db, repository, targets);
+    var totalDocs = await repository.CountAsync();
+    var totalVectors = await repository.VectorCountAsync();
+
+    Console.WriteLine($"[Embed] embedded={embedded}, vectors={totalVectors}/{totalDocs}, reindex={reindex}, db={db.DbPath}");
+    return 0;
+}
+
+static async Task EmbedMissingVectorsAsync(KnowledgeDb db, KnowledgeRepository repository)
+{
+    if (!db.VectorEnabled)
+    {
+        return;
+    }
+
+    var missing = await repository.GetDocumentsForEmbeddingAsync(onlyMissing: true);
+    if (missing.Count == 0)
+    {
+        return;
+    }
+
+    await EmbedDocumentsAsync(db, repository, missing);
+}
+
+static async Task<int> EmbedDocumentsAsync(
+    KnowledgeDb db,
+    KnowledgeRepository repository,
+    IReadOnlyList<KnowledgeDocument> docs)
+{
+    if (docs.Count == 0)
+    {
+        return 0;
+    }
+
+    using var embedder = TryCreateLocalEmbedder(db);
+    if (embedder is null)
+    {
+        return 0;
+    }
+
+    var batch = new List<(string DocId, ReadOnlyMemory<float> Embedding)>(docs.Count);
+    foreach (var doc in docs)
+    {
+        var text = LocalOnnxEmbeddingProvider.BuildDocumentEmbeddingText(doc);
+        var vec = await embedder.EmbedPassageAsync(text);
+        batch.Add((doc.Id, vec));
+    }
+
+    return await repository.UpsertVectorBatchAsync(batch);
+}
+
+static LocalOnnxEmbeddingProvider? TryCreateLocalEmbedder(KnowledgeDb db)
+{
+    if (!db.VectorEnabled)
+    {
+        return null;
+    }
+
+    var modelDir = LocalOnnxEmbeddingProvider.ResolveDefaultModelDirectory();
+    return LocalOnnxEmbeddingProvider.IsModelAvailable(modelDir)
+        ? new LocalOnnxEmbeddingProvider(modelDir)
+        : null;
+}
+
+static HttpClient CreateCollectorHttpClient()
+{
+    var handler = new SocketsHttpHandler
+    {
+        PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+        PooledConnectionIdleTimeout = TimeSpan.FromSeconds(30)
+    };
+    var client = new HttpClient(handler, disposeHandler: true);
+    client.Timeout = TimeSpan.FromSeconds(25);
+    return client;
 }
 
 static int UnknownCommand(string? command)
@@ -171,6 +266,7 @@ static void PrintUsage()
           KnowledgeMcp serve [--db <path>]
           KnowledgeMcp collect [--db <path>]
           KnowledgeMcp import-notes <dir> [--db <path>]
+          KnowledgeMcp embed [--db <path>] [--reindex]
 
         Default DB path:
           %USERPROFILE%\.knowledge-mcp\knowledge.sqlite (or KNOWLEDGE_MCP_DB env var)
@@ -183,6 +279,7 @@ static ParsedCli ParseArguments(string[] cliArgs)
     string? dbPath = null;
     string? targetDir = null;
     var showHelp = false;
+    var reindex = false;
 
     for (var i = 0; i < cliArgs.Length; i++)
     {
@@ -191,6 +288,9 @@ static ParsedCli ParseArguments(string[] cliArgs)
         {
             case "--help" or "-h":
                 showHelp = true;
+                break;
+            case "--reindex":
+                reindex = true;
                 break;
             case "--db" when i + 1 < cliArgs.Length:
                 dbPath = cliArgs[++i];
@@ -234,7 +334,7 @@ static ParsedCli ParseArguments(string[] cliArgs)
             "knowledge.sqlite");
     }
 
-    return new ParsedCli(command, dbPath, targetDir, showHelp);
+    return new ParsedCli(command, dbPath, targetDir, showHelp, reindex);
 }
 
-internal sealed record ParsedCli(string? Command, string DbPath, string? TargetDirectory, bool ShowHelp);
+internal sealed record ParsedCli(string? Command, string DbPath, string? TargetDirectory, bool ShowHelp, bool Reindex);

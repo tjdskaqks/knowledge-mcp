@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using KnowledgeMcp.Embeddings;
 using KnowledgeMcp.Storage;
 using ModelContextProtocol.Server;
 
@@ -24,20 +25,28 @@ public sealed record AddedNoteResult(
     string Tags);
 
 [McpServerToolType]
-public sealed class KnowledgeTools(KnowledgeRepository repository)
+public sealed class KnowledgeTools(KnowledgeRepository repository, IEmbeddingProvider? embeddingProvider = null)
 {
     public const int MaxItemBodyLength = 32_000;
 
     [McpServerTool(Name = "search_tech_radar", ReadOnly = true)]
-    [Description("로컬 IT/AI 지식 DB에서 키워드로 검색해 ID와 120자 이내 한 줄 요약 목록만 반환합니다(본문 제외). 상세 본문은 필요한 항목만 get_item으로 조회하세요.")]
-    public Task<IReadOnlyList<KnowledgeSummary>> SearchTechRadar(
-        [Description("검색 키워드 (한국어 2글자 이상 또는 영문/패키지명 지원)")] string query,
+    [Description("로컬 IT/AI 지식 DB에서 FTS5 키워드 + sqlite-vec 시맨틱 하이브리드(RRF)로 검색해 ID와 120자 이내 한 줄 요약 목록만 반환합니다(본문 제외). 상세 본문은 필요한 항목만 get_item으로 조회하세요.")]
+    public async Task<IReadOnlyList<KnowledgeSummary>> SearchTechRadar(
+        [Description("검색 키워드 또는 의미 질의 (한국어/영문 모두 지원)")] string query,
         [Description("선택 필터: trend | hn | release | skill | note")] string? kind = null,
         [Description("최대 반환 개수 (기본 5, 최대 10)")] int limit = 5,
         CancellationToken ct = default)
     {
         var validatedKind = KnowledgeRepository.NormalizeAndValidateKind(kind);
-        return repository.SearchAsync(query, validatedKind, Math.Clamp(limit, 1, 10), ct);
+        var clamped = Math.Clamp(limit, 1, 10);
+
+        if (embeddingProvider is not null && repository.VectorEnabled && !string.IsNullOrWhiteSpace(query))
+        {
+            var queryVec = await embeddingProvider.EmbedQueryAsync(query, ct);
+            return await repository.SearchHybridAsync(query, queryVec, validatedKind, clamped, ct);
+        }
+
+        return await repository.SearchAsync(query, validatedKind, clamped, ct);
     }
 
     [McpServerTool(Name = "get_item", ReadOnly = true)]
@@ -101,20 +110,29 @@ public sealed class KnowledgeTools(KnowledgeRepository repository)
     }
 
     [McpServerTool(Name = "get_architecture_note", ReadOnly = true)]
-    [Description("개인 아키텍처 결정(ADR) 및 트러블슈팅 노트(kind='note') 범위에서 주제별 요약 목록과 ID를 반환합니다.")]
-    public Task<IReadOnlyList<KnowledgeSummary>> GetArchitectureNote(
+    [Description("개인 아키텍처 결정(ADR) 및 트러블슈팅 노트(kind='note') 범위에서 주제별 요약 목록과 ID를 하이브리드 검색으로 반환합니다.")]
+    public async Task<IReadOnlyList<KnowledgeSummary>> GetArchitectureNote(
         [Description("검색할 아키텍처 주제 또는 키워드 (비어 있으면 최근 노트 반환)")] string topic,
         [Description("최대 반환 개수 (기본 5, 최대 10)")] int limit = 5,
         CancellationToken ct = default)
     {
         var clamped = Math.Clamp(limit, 1, 10);
-        return string.IsNullOrWhiteSpace(topic)
-            ? repository.GetRecentAsync(kind: "note", sinceDays: 3650, limit: clamped, ct: ct)
-            : repository.SearchAsync(topic, kind: "note", limit: clamped, ct: ct);
+        if (string.IsNullOrWhiteSpace(topic))
+        {
+            return await repository.GetRecentAsync(kind: "note", sinceDays: 3650, limit: clamped, ct: ct);
+        }
+
+        if (embeddingProvider is not null && repository.VectorEnabled)
+        {
+            var queryVec = await embeddingProvider.EmbedQueryAsync(topic, ct);
+            return await repository.SearchHybridAsync(topic, queryVec, kind: "note", limit: clamped, ct: ct);
+        }
+
+        return await repository.SearchAsync(topic, kind: "note", limit: clamped, ct: ct);
     }
 
     [McpServerTool(Name = "add_note", Idempotent = true)]
-    [Description("개발 중 도출한 아키텍처 결정(ADR)이나 트러블슈팅 노트를 로컬 지식 DB(kind='note')에 즉시 영구 저장합니다.")]
+    [Description("개발 중 도출한 아키텍처 결정(ADR)이나 트러블슈팅 노트를 로컬 지식 DB(kind='note')에 즉시 영구 저장하고 벡터 색인을 갱신합니다.")]
     public async Task<AddedNoteResult> AddNote(
         [Description("노트 제목 (결정적 슬러그 ID 생성에 사용)")] string title,
         [Description("마크다운 본문 내용")] string body_md,
@@ -144,6 +162,13 @@ public sealed class KnowledgeTools(KnowledgeRepository repository)
             CollectedAt: now);
 
         await repository.UpsertAsync(doc, ct);
+
+        if (embeddingProvider is not null && repository.VectorEnabled)
+        {
+            var embeddingText = LocalOnnxEmbeddingProvider.BuildDocumentEmbeddingText(doc);
+            var vec = await embeddingProvider.EmbedPassageAsync(embeddingText, ct);
+            await repository.UpsertVectorAsync(id, vec, ct);
+        }
 
         return new AddedNoteResult(
             Id: id,
