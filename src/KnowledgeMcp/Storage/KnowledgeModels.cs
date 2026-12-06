@@ -24,7 +24,7 @@ public sealed record KnowledgeSummary(
 
 public static class TextFormatting
 {
-    public const int MaxSummaryLength = 120;
+    public const int MaxSummaryLength = 240;
     private static readonly char[] MarkdownBulletChars = ['>', '-', '*', ' '];
 
     public static string NormalizeSummary(string? text, string fallback, int maxLength = MaxSummaryLength)

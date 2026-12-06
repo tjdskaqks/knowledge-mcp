@@ -40,10 +40,10 @@ public sealed class KnowledgeToolsTests : IDisposable
     }
 
     [Fact]
-    public async Task SearchTechRadar_ClampsLimitToTen_TruncatesSummaryTo120_AndExcludesBodyMd()
+    public async Task SearchTechRadar_ClampsLimitToTen_TruncatesSummaryTo240_AndExcludesBodyMd()
     {
         var now = DateTimeOffset.UtcNow;
-        var longSummary = new string('가', 250);
+        var longSummary = new string('가', 350);
         var docs = Enumerable.Range(1, 15).Select(i => new KnowledgeDocument(
             Id: $"trend:item-{i:D2}",
             Kind: "trend",
@@ -62,7 +62,7 @@ public sealed class KnowledgeToolsTests : IDisposable
         Assert.Equal(10, results.Count);
         Assert.All(results, item =>
         {
-            Assert.True(item.OneLineSummary.Length <= 120, $"Summary length was {item.OneLineSummary.Length}");
+            Assert.True(item.OneLineSummary.Length <= 240, $"Summary length was {item.OneLineSummary.Length}");
             Assert.EndsWith("...", item.OneLineSummary, StringComparison.Ordinal);
         });
 
@@ -135,7 +135,7 @@ public sealed class KnowledgeToolsTests : IDisposable
             tags: "adr,sqlite,fts5");
 
         Assert.Equal("note:sqlite-fts5-한국어-결정", added.Id);
-        Assert.True(added.OneLineSummary.Length <= 120);
+        Assert.True(added.OneLineSummary.Length <= 240);
 
         var notes = await _tools.GetArchitectureNote("한국어");
 

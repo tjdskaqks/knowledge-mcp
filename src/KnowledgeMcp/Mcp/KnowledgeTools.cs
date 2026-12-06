@@ -30,7 +30,7 @@ public sealed class KnowledgeTools(KnowledgeRepository repository, IEmbeddingPro
     public const int MaxItemBodyLength = 32_000;
 
     [McpServerTool(Name = "search_tech_radar", ReadOnly = true)]
-    [Description("로컬 IT/AI 지식 DB에서 FTS5 키워드 + sqlite-vec 시맨틱 하이브리드(RRF)로 검색해 ID와 120자 이내 한 줄 요약 목록만 반환합니다(본문 제외). 상세 본문은 필요한 항목만 get_item으로 조회하세요.")]
+    [Description("로컬 IT/AI 지식 DB에서 FTS5 키워드 + sqlite-vec 시맨틱 하이브리드(RRF)로 검색해 ID와 240자 이내 한 줄 요약 목록만 반환합니다(본문 제외). 상세 본문은 필요한 항목만 get_item으로 조회하세요.")]
     public async Task<IReadOnlyList<KnowledgeSummary>> SearchTechRadar(
         [Description("검색 키워드 또는 의미 질의 (한국어/영문 모두 지원)")] string query,
         [Description("선택 필터: trend | hn | release | skill | note")] string? kind = null,

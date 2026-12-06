@@ -6,7 +6,7 @@
 ## 주요 기능
 
 - **한국어 + 시맨틱 하이브리드 검색:** `external-content` FTS5(`tokenize='trigram'`) + 1~2글자 `LIKE` 폴백 + **`sqlite-vec` (`vec0.dll` v0.1.9)** + 로컬 ONNX **`multilingual-e5-small`** (384차원, API 비용 ₩0) **RRF(Reciprocal Rank Fusion)** 융합 검색
-- **토큰 절약 2단계 조회 + UTF-8 한글 직렬화:** 목록 조회 시 `one_line_summary`(최대 120자)와 메타데이터만 반환(`limit <= 10`), 본문(`body_md`)은 `get_item(id)`로 단건 조회. `UnsafeRelaxedJsonEscaping` 적용으로 `\uXXXX` 이스케이프 제거
+- **토큰 절약 2단계 조회 + UTF-8 한글 직렬화:** 목록 조회 시 `one_line_summary`(최대 240자)와 메타데이터만 반환(`limit <= 10`), 본문(`body_md`)은 `get_item(id, section?)`으로 단건/섹션 발췌 조회. `UnsafeRelaxedJsonEscaping` 적용으로 `\uXXXX` 이스케이프 제거
 - **LLM 비용 ₩0 수집기 3종 + 마크다운 임포터:**
   - `HnAlgoliaCollector` (`kind='hn'`)
   - `GitHubSearchCollector` (`kind='trend'`, `kind='skill'`)
@@ -33,7 +33,7 @@ KnowledgeMcp.exe embed --db C:\Users\tjdsk\.knowledge-mcp\knowledge.sqlite
 
 | Tool | 파라미터 | 설명 |
 | :--- | :--- | :--- |
-| `search_tech_radar` | `query`, `kind?`, `limit=5` (최대 10) | 키워드 검색 후 ID와 120자 이내 한 줄 요약 목록 반환 |
+| `search_tech_radar` | `query`, `kind?`, `limit=5` (최대 10) | 키워드·시맨틱 하이브리드 검색 후 ID와 240자 이내 요약 목록 반환 |
 | `get_item` | `id`, `section?` | 특정 문서의 전체 마크다운 본문(`body_md`, 최대 32,000자), 헤딩 목차(`headings`), 태그, 출처 URL 반환 (`section` 지정 시 해당 `##`/`###` 섹션만 발췌) |
 | `get_recent` | `kind?`, `since_days=7`, `limit=10` | 최근 수집 항목 요약 목록 반환 |
 | `get_architecture_note` | `topic`, `limit=5` | `kind='note'` 범위의 개인 ADR/트러블슈팅 노트 요약 및 ID 반환 |
