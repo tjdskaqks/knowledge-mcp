@@ -59,7 +59,7 @@ public sealed class StdioServerEndToEndTests : IDisposable
             new Dictionary<string, object?>
             {
                 ["title"] = "로컬 Knowledge MCP STDIO 검증",
-                ["body_md"] = "# STDIO 검증\n\n표준 출력에는 JSON-RPC 프레임만 전송하고 로그는 stderr로 분리합니다.",
+                ["body_md"] = "# STDIO 검증\n\n## 핵심 원칙\n\n표준 출력에는 JSON-RPC 프레임만 전송하고 로그는 stderr로 분리합니다.\n\n## 부가 메모\n\n이 섹션은 발췌 시 제외되어야 합니다.",
                 ["tags"] = "adr,mcp,stdio"
             });
 
@@ -90,13 +90,18 @@ public sealed class StdioServerEndToEndTests : IDisposable
             "get_item",
             new Dictionary<string, object?>
             {
-                ["id"] = "note:로컬-knowledge-mcp-stdio-검증"
+                ["id"] = "note:로컬-knowledge-mcp-stdio-검증",
+                ["section"] = "핵심 원칙"
             });
 
         var itemText = ExtractText(itemResult);
         using var itemJson = JsonDocument.Parse(itemText);
         Assert.True(itemJson.RootElement.GetProperty("found").GetBoolean());
-        Assert.Contains("표준 출력에는 JSON-RPC 프레임만 전송", itemJson.RootElement.GetProperty("bodyMd").GetString());
+        var bodyMd = itemJson.RootElement.GetProperty("bodyMd").GetString();
+        Assert.Contains("표준 출력에는 JSON-RPC 프레임만 전송", bodyMd);
+        Assert.DoesNotContain("이 섹션은 발췌 시 제외", bodyMd);
+        var headings = itemJson.RootElement.GetProperty("headings").EnumerateArray().Select(static e => e.GetString() ?? string.Empty).ToArray();
+        Assert.Equal(["핵심 원칙", "부가 메모"], headings);
 
         var recentResult = await client.CallToolAsync(
             "get_recent",

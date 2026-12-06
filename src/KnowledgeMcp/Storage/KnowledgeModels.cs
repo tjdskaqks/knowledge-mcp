@@ -162,4 +162,130 @@ public static class TextFormatting
         var hash = SHA256.HashData(Encoding.UTF8.GetBytes(value));
         return Convert.ToHexStringLower(hash.AsSpan(0, 6));
     }
+
+    public static IReadOnlyList<string> ExtractHeadings(string? markdown)
+    {
+        if (string.IsNullOrWhiteSpace(markdown))
+        {
+            return [];
+        }
+
+        var headings = new List<string>();
+        var inCodeFence = false;
+
+        foreach (var rawLine in markdown.AsSpan().EnumerateLines())
+        {
+            var trimmed = rawLine.Trim();
+            if (IsCodeFence(trimmed))
+            {
+                inCodeFence = !inCodeFence;
+                continue;
+            }
+
+            if (inCodeFence || !TryParseHeading(trimmed, out var level, out var headingText) || level < 2)
+            {
+                continue;
+            }
+
+            headings.Add(headingText.ToString());
+        }
+
+        return headings;
+    }
+
+    public static string? ExtractSection(string? markdown, string sectionQuery)
+    {
+        if (string.IsNullOrWhiteSpace(markdown) || string.IsNullOrWhiteSpace(sectionQuery))
+        {
+            return null;
+        }
+
+        var query = sectionQuery.Trim().TrimStart('#').Trim();
+        if (query.Length == 0)
+        {
+            return null;
+        }
+
+        return ExtractSectionCore(markdown, query, exactMatch: true)
+            ?? ExtractSectionCore(markdown, query, exactMatch: false);
+    }
+
+    private static string? ExtractSectionCore(string markdown, string query, bool exactMatch)
+    {
+        var sb = new StringBuilder();
+        var inCodeFence = false;
+        var capturing = false;
+        var captureLevel = 0;
+
+        foreach (var rawLine in markdown.AsSpan().EnumerateLines())
+        {
+            var trimmed = rawLine.Trim();
+            if (IsCodeFence(trimmed))
+            {
+                inCodeFence = !inCodeFence;
+                if (capturing)
+                {
+                    sb.Append(rawLine).Append('\n');
+                }
+
+                continue;
+            }
+
+            if (!inCodeFence && TryParseHeading(trimmed, out var level, out var headingText))
+            {
+                if (capturing)
+                {
+                    if (level <= captureLevel)
+                    {
+                        break;
+                    }
+                }
+                else if (level >= 2 && MatchesHeading(headingText, query, exactMatch))
+                {
+                    capturing = true;
+                    captureLevel = level;
+                }
+            }
+
+            if (capturing)
+            {
+                sb.Append(rawLine).Append('\n');
+            }
+        }
+
+        return capturing ? sb.ToString().TrimEnd() : null;
+    }
+
+    private static bool IsCodeFence(ReadOnlySpan<char> trimmed)
+        => trimmed.StartsWith("```".AsSpan(), StringComparison.Ordinal)
+            || trimmed.StartsWith("~~~".AsSpan(), StringComparison.Ordinal);
+
+    private static bool TryParseHeading(ReadOnlySpan<char> trimmed, out int level, out ReadOnlySpan<char> text)
+    {
+        level = 0;
+        text = default;
+
+        if (trimmed.IsEmpty || trimmed[0] != '#')
+        {
+            return false;
+        }
+
+        while (level < trimmed.Length && level < 6 && trimmed[level] == '#')
+        {
+            level++;
+        }
+
+        if (level >= trimmed.Length || trimmed[level] != ' ')
+        {
+            return false;
+        }
+
+        text = trimmed[(level + 1)..].Trim().TrimEnd('#').Trim();
+        return !text.IsEmpty;
+    }
+
+    private static bool MatchesHeading(ReadOnlySpan<char> headingText, string query, bool exactMatch)
+        => exactMatch
+            ? headingText.Equals(query.AsSpan(), StringComparison.OrdinalIgnoreCase)
+            : headingText.Contains(query.AsSpan(), StringComparison.OrdinalIgnoreCase);
 }

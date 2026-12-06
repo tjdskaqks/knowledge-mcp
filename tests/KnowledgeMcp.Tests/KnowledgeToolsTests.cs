@@ -195,4 +195,99 @@ public sealed class KnowledgeToolsTests : IDisposable
         Assert.Contains("[truncated", result.BodyMd, StringComparison.OrdinalIgnoreCase);
         Assert.True(result.BodyMd.Length < 32_100, $"Expected truncated length < 32100, actual: {result.BodyMd.Length}");
     }
+
+    [Fact]
+    public async Task GetItem_WithNoSection_ReturnsHeadingsTableOfContents_IgnoringCodeFences()
+    {
+        var now = DateTimeOffset.UtcNow;
+        const string markdown = """
+            # Release v2.0
+
+            Intro paragraph.
+
+            ## Breaking Changes
+
+            Removed legacy `/v1/search`.
+
+            ```bash
+            ## not a real heading inside code fence
+            ```
+
+            ### Migration Steps
+
+            Switch to `/v1.1/search`.
+
+            ## Performance
+
+            Improved indexing throughput by 2x.
+            """;
+
+        await _repository.UpsertAsync(new KnowledgeDocument(
+            Id: "rel:sample@v2",
+            Kind: "release",
+            Title: "Release v2.0",
+            SourceUrl: "https://example.com/v2",
+            PublishedAt: now,
+            OneLineSummary: "Release v2.0 summary",
+            Tags: "release",
+            BodyMd: markdown,
+            CollectedAt: now));
+
+        var full = await _tools.GetItem("rel:sample@v2");
+
+        Assert.True(full.Found);
+        Assert.NotNull(full.Headings);
+        Assert.Equal(["Breaking Changes", "Migration Steps", "Performance"], full.Headings);
+        Assert.Contains("Improved indexing throughput", full.BodyMd);
+    }
+
+    [Fact]
+    public async Task GetItem_WithSection_ExtractsOnlyRequestedSectionAndHandlesMissingSection()
+    {
+        var now = DateTimeOffset.UtcNow;
+        const string markdown = """
+            # Release v2.0
+
+            ## Breaking Changes
+
+            Removed legacy `/v1/search`.
+
+            ### Migration Steps
+
+            Switch to `/v1.1/search`.
+
+            ## Performance
+
+            Improved indexing throughput by 2x.
+            """;
+
+        await _repository.UpsertAsync(new KnowledgeDocument(
+            Id: "rel:sample-sec@v2",
+            Kind: "release",
+            Title: "Release v2.0",
+            SourceUrl: "https://example.com/v2",
+            PublishedAt: now,
+            OneLineSummary: "Release v2.0 summary",
+            Tags: "release",
+            BodyMd: markdown,
+            CollectedAt: now));
+
+        var breaking = await _tools.GetItem("rel:sample-sec@v2", section: "breaking changes");
+        Assert.True(breaking.Found);
+        Assert.Contains("Removed legacy `/v1/search`.", breaking.BodyMd);
+        Assert.Contains("### Migration Steps", breaking.BodyMd);
+        Assert.DoesNotContain("Improved indexing throughput", breaking.BodyMd);
+        Assert.Equal(["Breaking Changes", "Migration Steps", "Performance"], breaking.Headings);
+
+        var perf = await _tools.GetItem("rel:sample-sec@v2", section: "Performance");
+        Assert.True(perf.Found);
+        Assert.Contains("Improved indexing throughput", perf.BodyMd);
+        Assert.DoesNotContain("Removed legacy", perf.BodyMd);
+
+        var missingSection = await _tools.GetItem("rel:sample-sec@v2", section: "NonExistent");
+        Assert.True(missingSection.Found);
+        Assert.Null(missingSection.BodyMd);
+        Assert.Contains("Section 'NonExistent' not found", missingSection.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(["Breaking Changes", "Migration Steps", "Performance"], missingSection.Headings);
+    }
 }

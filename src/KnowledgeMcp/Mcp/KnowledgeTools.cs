@@ -13,6 +13,7 @@ public sealed record KnowledgeItemResult(
     string? PublishedAt = null,
     string? Tags = null,
     string? BodyMd = null,
+    IReadOnlyList<string>? Headings = null,
     string? Message = null);
 
 public sealed record AddedNoteResult(
@@ -40,9 +41,10 @@ public sealed class KnowledgeTools(KnowledgeRepository repository)
     }
 
     [McpServerTool(Name = "get_item", ReadOnly = true)]
-    [Description("search_tech_radar, get_recent, get_architecture_note로 찾은 특정 문서 ID의 전체 마크다운 본문, 태그, 출처 URL을 반환합니다.")]
+    [Description("search_tech_radar, get_recent, get_architecture_note로 찾은 특정 문서 ID의 마크다운 본문, 헤딩 목차(headings), 태그, 출처 URL을 반환합니다. 긴 문서에서 특정 ## 섹션만 필요하면 section 파라미터를 지정하세요.")]
     public async Task<KnowledgeItemResult> GetItem(
         [Description("문서 ID (예: hn:123456, gh:owner/repo, rel:owner/repo@v1.0, note:slug)")] string id,
+        [Description("선택: 발췌할 마크다운 헤딩(##/###) 섹션명 (예: 'Breaking Changes'). 미지정 시 전체 본문 반환")] string? section = null,
         CancellationToken ct = default)
     {
         var doc = await repository.GetByIdAsync(id, ct);
@@ -51,9 +53,27 @@ public sealed class KnowledgeTools(KnowledgeRepository repository)
             return new KnowledgeItemResult(Found: false, Id: id, Message: $"Not found: {id}");
         }
 
-        var bodyMd = doc.BodyMd.Length <= MaxItemBodyLength
-            ? doc.BodyMd
-            : string.Concat(doc.BodyMd.AsSpan(0, MaxItemBodyLength), "\n\n...[truncated: exceeded 32,000 chars]");
+        var headings = TextFormatting.ExtractHeadings(doc.BodyMd);
+        string? rawBody;
+        string? message = null;
+
+        if (!string.IsNullOrWhiteSpace(section))
+        {
+            rawBody = TextFormatting.ExtractSection(doc.BodyMd, section);
+            if (rawBody is null)
+            {
+                var available = headings.Count > 0 ? string.Join(", ", headings) : "(none)";
+                message = $"Section '{section}' not found. Available headings: {available}";
+            }
+        }
+        else
+        {
+            rawBody = doc.BodyMd;
+        }
+
+        var bodyMd = rawBody is null || rawBody.Length <= MaxItemBodyLength
+            ? rawBody
+            : string.Concat(rawBody.AsSpan(0, MaxItemBodyLength), "\n\n...[truncated: exceeded 32,000 chars]");
 
         return new KnowledgeItemResult(
             Found: true,
@@ -63,7 +83,9 @@ public sealed class KnowledgeTools(KnowledgeRepository repository)
             SourceUrl: doc.SourceUrl,
             PublishedAt: KnowledgeRepository.FormatUtc(doc.PublishedAt),
             Tags: doc.Tags,
-            BodyMd: bodyMd);
+            BodyMd: bodyMd,
+            Headings: headings,
+            Message: message);
     }
 
     [McpServerTool(Name = "get_recent", ReadOnly = true)]

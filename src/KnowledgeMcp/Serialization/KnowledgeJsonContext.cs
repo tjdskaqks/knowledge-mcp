@@ -16,4 +16,6 @@ namespace KnowledgeMcp.Serialization;
 [JsonSerializable(typeof(KnowledgeSummary))]
 [JsonSerializable(typeof(KnowledgeItemResult))]
 [JsonSerializable(typeof(AddedNoteResult))]
+[JsonSerializable(typeof(IReadOnlyList<string>))]
+[JsonSerializable(typeof(List<string>))]
 internal partial class KnowledgeJsonContext : JsonSerializerContext;

@@ -31,7 +31,7 @@ KnowledgeMcp.exe import-notes C:\Users\tjdsk\.knowledge-mcp\notes --db C:\Users\
 | Tool | 파라미터 | 설명 |
 | :--- | :--- | :--- |
 | `search_tech_radar` | `query`, `kind?`, `limit=5` (최대 10) | 키워드 검색 후 ID와 120자 이내 한 줄 요약 목록 반환 |
-| `get_item` | `id` | 특정 문서의 전체 마크다운 본문(`body_md`), 태그, 출처 URL 반환 |
+| `get_item` | `id`, `section?` | 특정 문서의 전체 마크다운 본문(`body_md`, 최대 32,000자), 헤딩 목차(`headings`), 태그, 출처 URL 반환 (`section` 지정 시 해당 `##`/`###` 섹션만 발췌) |
 | `get_recent` | `kind?`, `since_days=7`, `limit=10` | 최근 수집 항목 요약 목록 반환 |
 | `get_architecture_note` | `topic`, `limit=5` | `kind='note'` 범위의 개인 ADR/트러블슈팅 노트 요약 및 ID 반환 |
 | `add_note` | `title`, `body_md`, `tags?` | 개발 중 얻은 의사결정·트러블슈팅을 즉시 DB에 영구 저장 |
