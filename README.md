@@ -1,0 +1,47 @@
+# KnowledgeMcp
+
+로컬 SQLite WAL + FTS5(`trigram` + 2글자 `LIKE` 폴백) 기반의 경량 `.NET 11` (C# 14) STDIO MCP 서버입니다.  
+매일 수집되는 Hacker News, GitHub 트렌딩/스킬 저장소, 주요 프레임워크 릴리스, 개인 아키텍처 노트(ADR)를 Gemini CLI 및 Antigravity에서 최소 토큰(2단계 조회)으로 실시간 검색·저장할 수 있습니다.
+
+## 주요 기능
+
+- **한국어 검색 최적화:** `external-content` FTS5(`tokenize='trigram'`) + 자동 동기화 트리거 3종 + 1~2글자(`낚시`, `캠핑`, `AI`, `C#`) 및 혼합 질의용 파라미터화 `LIKE` 폴백
+- **토큰 절약 2단계 조회 + UTF-8 한글 직렬화:** 목록 조회 시 `one_line_summary`(최대 120자)와 메타데이터만 반환(`limit <= 10`), 본문(`body_md`)은 `get_item(id)`로 단건 조회. `UnsafeRelaxedJsonEscaping` 적용으로 `\uXXXX` 이스케이프 제거
+- **LLM 비용 ₩0 수집기 3종 + 마크다운 임포터:**
+  - `HnAlgoliaCollector` (`kind='hn'`)
+  - `GitHubSearchCollector` (`kind='trend'`, `kind='skill'`)
+  - `GitHubReleaseCollector` (`kind='release'`: `modelcontextprotocol/specification`, `google-gemini/gemini-cli`, `heygen-com/hyperframes`, `remotion-dev/remotion`)
+  - `MarkdownNoteImporter` (`kind='note'`)
+
+## CLI 사용법
+
+```powershell
+# STDIO MCP 서버 실행 (기본 DB: %USERPROFILE%\.knowledge-mcp\knowledge.sqlite)
+KnowledgeMcp.exe serve --db C:\Users\tjdsk\.knowledge-mcp\knowledge.sqlite
+
+# 최신 IT/AI 트렌드·스킬·릴리스 수집 (멱등 upsert)
+KnowledgeMcp.exe collect --db C:\Users\tjdsk\.knowledge-mcp\knowledge.sqlite
+
+# 로컬 마크다운 ADR/노트 폴더 일괄 적재 (재귀 스캔, 멱등 upsert)
+KnowledgeMcp.exe import-notes C:\Users\tjdsk\.knowledge-mcp\notes --db C:\Users\tjdsk\.knowledge-mcp\knowledge.sqlite
+```
+
+## MCP Tools (5종)
+
+| Tool | 파라미터 | 설명 |
+| :--- | :--- | :--- |
+| `search_tech_radar` | `query`, `kind?`, `limit=5` (최대 10) | 키워드 검색 후 ID와 120자 이내 한 줄 요약 목록 반환 |
+| `get_item` | `id` | 특정 문서의 전체 마크다운 본문(`body_md`), 태그, 출처 URL 반환 |
+| `get_recent` | `kind?`, `since_days=7`, `limit=10` | 최근 수집 항목 요약 목록 반환 |
+| `get_architecture_note` | `topic`, `limit=5` | `kind='note'` 범위의 개인 ADR/트러블슈팅 노트 요약 및 ID 반환 |
+| `add_note` | `title`, `body_md`, `tags?` | 개발 중 얻은 의사결정·트러블슈팅을 즉시 DB에 영구 저장 |
+
+## 빌드 · 테스트 · 배포
+
+```powershell
+# 단위 + STDIO E2E 테스트
+dotnet test KnowledgeMcp.sln
+
+# Self-contained Single-file 배포 (e_sqlite3 네이티브 라이브러리 포함)
+dotnet publish src/KnowledgeMcp/KnowledgeMcp.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o C:\Users\tjdsk\.knowledge-mcp
+```
