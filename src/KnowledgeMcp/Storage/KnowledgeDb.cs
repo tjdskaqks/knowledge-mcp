@@ -124,6 +124,16 @@ public sealed class KnowledgeDb : IDisposable
         VectorEnabled = true;
     }
 
+    public static string GetNativeVecLibraryFileName()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return "vec0.dll";
+        }
+
+        return OperatingSystem.IsMacOS() ? "vec0.dylib" : "vec0.so";
+    }
+
     private static string? ResolveVecExtensionPath(string? explicitPath)
     {
         if (!string.IsNullOrWhiteSpace(explicitPath) && File.Exists(explicitPath))
@@ -137,7 +147,8 @@ public sealed class KnowledgeDb : IDisposable
             return Path.GetFullPath(envPath);
         }
 
-        var nextToExe = Path.Combine(AppContext.BaseDirectory, "vec0.dll");
+        var libName = GetNativeVecLibraryFileName();
+        var nextToExe = Path.Combine(AppContext.BaseDirectory, libName);
         if (File.Exists(nextToExe))
         {
             return nextToExe;
@@ -146,7 +157,7 @@ public sealed class KnowledgeDb : IDisposable
         var prodPath = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
             ".knowledge-mcp",
-            "vec0.dll");
+            libName);
         return File.Exists(prodPath) ? prodPath : null;
     }
 

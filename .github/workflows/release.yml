@@ -1,0 +1,112 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.0.0)'
+        required: true
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            rid: win-x64
+            vec_asset: sqlite-vec-0.1.9-loadable-windows-x86_64.tar.gz
+            vec_file: vec0.dll
+            archive_ext: zip
+          - os: macos-15
+            rid: osx-arm64
+            vec_asset: sqlite-vec-0.1.9-loadable-macos-aarch64.tar.gz
+            vec_file: vec0.dylib
+            archive_ext: tar.gz
+          - os: ubuntu-latest
+            rid: linux-x64
+            vec_asset: sqlite-vec-0.1.9-loadable-linux-x86_64.tar.gz
+            vec_file: vec0.so
+            archive_ext: tar.gz
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 11
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+
+      - name: Download sqlite-vec (${{ matrix.rid }})
+        shell: bash
+        run: |
+          mkdir -p staging
+          curl -fSL "https://github.com/asg017/sqlite-vec/releases/download/v0.1.9/${{ matrix.vec_asset }}" -o vec.tar.gz
+          tar -xzf vec.tar.gz -C staging
+          find staging -name "${{ matrix.vec_file }}" -exec cp {} ./${{ matrix.vec_file }} \;
+
+      - name: Publish single-file binary (${{ matrix.rid }})
+        shell: bash
+        run: |
+          dotnet publish src/KnowledgeMcp/KnowledgeMcp.csproj \
+            -c Release \
+            -r ${{ matrix.rid }} \
+            --self-contained true \
+            -p:PublishSingleFile=true \
+            -p:IncludeNativeLibrariesForSelfExtract=true \
+            -o publish/${{ matrix.rid }}
+          cp ./${{ matrix.vec_file }} publish/${{ matrix.rid }}/${{ matrix.vec_file }}
+          rm -f publish/${{ matrix.rid }}/*.pdb
+
+      - name: Ad-hoc sign macOS binary
+        if: matrix.rid == 'osx-arm64'
+        shell: bash
+        run: |
+          chmod +x publish/osx-arm64/KnowledgeMcp
+          codesign --force --sign - publish/osx-arm64/KnowledgeMcp
+
+      - name: Package release archive
+        shell: bash
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          mkdir -p artifacts
+          if [ "${{ matrix.archive_ext }}" = "zip" ]; then
+            pwsh -Command "Compress-Archive -Path 'publish/${{ matrix.rid }}/*' -DestinationPath 'artifacts/knowledge-mcp-${TAG}-${{ matrix.rid }}.zip' -Force"
+          else
+            chmod +x publish/${{ matrix.rid }}/KnowledgeMcp || true
+            tar -czf "artifacts/knowledge-mcp-${TAG}-${{ matrix.rid }}.tar.gz" -C "publish/${{ matrix.rid }}" .
+          fi
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: knowledge-mcp-${{ matrix.rid }}
+          path: artifacts/*
+
+  publish-release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: release-assets/*
