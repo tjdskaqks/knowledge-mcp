@@ -153,10 +153,19 @@ gemini mcp add -s user --trust knowledge "$env:USERPROFILE\.knowledge-mcp\Knowle
 ### 멀티 에이전트 공유 메모리 (`agent_memories` — 4종)
 | Tool 이름 | 입력 파라미터 | 설명 |
 | :--- | :--- | :--- |
-| `remember` | `fact`, `category`, `project?`, `supersede_id?`, `ttl_days?` | 핵심 기억 1건(최대 500자) 저장 + 자동 벡터 중복 병합/충돌 힌트 (`preference` \| `decision` \| `gotcha` \| `handoff` \| `todo`) |
+| `remember` | `fact`, `category`, `project?`, `supersede_id?`, `ttl_days?`, `slot?` | 핵심 기억 1건(최대 500자) 저장 + 자동 벡터 중복 병합/충돌 힌트 + `slot` 지정 시 `mem:{project}:{category}:{slot}` 원자적 덮어쓰기 (`preference` \| `decision` \| `gotcha` \| `handoff` \| `todo` \| `checkpoint`) |
 | `recall` | `query`, `project?`, `category?`, `limit=5` | FTS5 + `sqlite-vec` 하이브리드(RRF) 기억 검색 (`project` 지정 시 해당 프로젝트 + `global` 함께 조회) |
-| `get_project_context` | `project`, `limit_per_section=5` | 새 세션 시작용 원샷 브리핑(전역 선호 + 활성 인계/TODO + 프로젝트 결정/함정) |
-| `forget` | `id` | 완료·폐기된 기억을 테이블과 `vec0` 색인에서 즉시 삭제 |
+| `get_project_context` | `project`, `limit_per_section=5` | 새 세션 시작 및 `/compact` 직후 원샷 브리핑(`activeCheckpoints` 최상단 + 전역 선호 + 활성 인계/TODO + 프로젝트 결정/함정) |
+| `forget` | `id` | 완료·폐기된 기억·체크포인트를 테이블과 `vec0` 색인에서 즉시 삭제 |
+
+---
+
+## 자율 `/goal` 실행 가드레일 플러그인 (`plugins/solo-goal-harness`)
+
+장기 자율 실행(`/goal`) 시 발생하는 무샌드박스 파괴적 명령 위험, 무한 재시도·야간 토큰 폭주, 테스트 스킵(Verifier Theater), 단일 컨텍스트 $O(N^2)$ Context Rot을 결정론적으로 차단하기 위한 Antigravity 네이티브 플러그인이 저장소에 함께 포함되어 있습니다.
+
+- **설치 방법 (Windows / macOS Apple Silicon 공통)**: `plugins/solo-goal-harness` 폴더를 `~/.gemini/config/plugins/solo-goal-harness`로 복사하면 재시작 없이 즉시 로드됩니다.
+- **포함 구성**: `hooks.json`(`PreToolUse` 방화벽·안티스킵 게이트, `PostToolUse`/`PreInvocation` 서킷 브레이커, `Stop` 원장·테스트 검증 게이트), `scripts/goal_guard.py`(외부 의존성 0개 Python 3 훅 엔진 + `.agents/goal-ledger.json` CLI), `skills/goal-harness/SKILL.md`(서브에이전트 슬라이스 격리 및 `KnowledgeMcp` `slot="active-goal"` 체크포인팅 런북).
 
 ---
 
@@ -180,6 +189,12 @@ dotnet test KnowledgeMcp.sln
 ```
 
 ## 변경 이력 (Changelog)
+
+### `v1.2.0` — 자율 `/goal` 체크포인트 슬롯 & Solo Goal Harness 플러그인
+- **신규 MCP 툴 0개(Zero Tool Bloat) `/goal` 체크포인트 지원**: `remember`에 `checkpoint` 카테고리(기본 TTL 7일)와 `slot` 파라미터를 추가해 `mem:{project}:{category}:{slot}` ID로 이전 체크포인트를 단 1회 호출로 원자적 덮어쓰기(`status: "updated_slot"`)
+- **컴팩션·크로스 에이전트 원샷 복원**: `get_project_context` 최상단에 `activeCheckpoints` 섹션을 배치해 `/compact` 직후나 에이전트 전환 시 약 150토큰으로 현재 `/goal` 진행 상태 즉시 복원
+- **Poka-Yoke 검증 순서 및 어노테이션 하드닝**: `remember`에서 ONNX 임베딩 연산 **이전**에 길이(500자)·카테고리 검증 수행, 9개 전체 Tool에 `OpenWorld = false` 명시, `GitHubReleaseCollector` 기본 목록에 `modelcontextprotocol/csharp-sdk` 추가 (테스트 38/38 통과)
+- **`plugins/solo-goal-harness` 번들 추가**: Antigravity 네이티브 `hooks.json`(`PreToolUse` 파괴적 명령/테스트 스킵 차단, `PostToolUse`+`PreInvocation` 서킷 브레이커, `Stop` 원장·`verifyCommand` 검증 게이트) + `goal-harness` 서브에이전트 슬라이스 격리 스킬 제공
 
 ### `v1.1.0` — OpenMemory-Lite 멀티 에이전트 공유 메모리 통합
 - **멀티 에이전트 공유 메모리 Tool 4종 추가**: `remember`, `recall`, `get_project_context`, `forget` (총 9개 MCP Tool 제공)

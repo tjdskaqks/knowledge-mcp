@@ -159,6 +159,48 @@ public sealed class StdioServerEndToEndTests : IDisposable
                 ["id"] = memoryId!
             });
         Assert.Contains("\"deleted\":true", ExtractText(forgetResult));
+
+        var cp1 = await client.CallToolAsync(
+            "remember",
+            new Dictionary<string, object?>
+            {
+                ["fact"] = "Slice 1/2 완료, 다음은 Slice 2 구현",
+                ["category"] = "checkpoint",
+                ["project"] = "demo-app",
+                ["slot"] = "active-goal"
+            });
+        Assert.Contains("\"id\":\"mem:demo-app:checkpoint:active-goal\"", ExtractText(cp1));
+
+        var cp2 = await client.CallToolAsync(
+            "remember",
+            new Dictionary<string, object?>
+            {
+                ["fact"] = "Slice 2/2 완료, dotnet test 통과",
+                ["category"] = "checkpoint",
+                ["project"] = "demo-app",
+                ["slot"] = "active-goal"
+            });
+        var cp2Text = ExtractText(cp2);
+        Assert.Contains("\"status\":\"updated_slot\"", cp2Text);
+        Assert.Contains("\"id\":\"mem:demo-app:checkpoint:active-goal\"", cp2Text);
+
+        var cpContext = await client.CallToolAsync(
+            "get_project_context",
+            new Dictionary<string, object?>
+            {
+                ["project"] = "demo-app"
+            });
+        var cpContextText = ExtractText(cpContext);
+        Assert.Contains("\"activeCheckpoints\"", cpContextText);
+        Assert.Contains("Slice 2/2 완료", cpContextText);
+
+        var cpForget = await client.CallToolAsync(
+            "forget",
+            new Dictionary<string, object?>
+            {
+                ["id"] = "mem:demo-app:checkpoint:active-goal"
+            });
+        Assert.Contains("\"deleted\":true", ExtractText(cpForget));
     }
 
     private static string ExtractText(CallToolResult result)

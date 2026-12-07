@@ -1,7 +1,10 @@
+using System.Globalization;
+using System.Reflection;
 using KnowledgeMcp.Embeddings;
 using KnowledgeMcp.Mcp;
 using KnowledgeMcp.Memory;
 using KnowledgeMcp.Storage;
+using ModelContextProtocol.Server;
 
 namespace KnowledgeMcp.Tests;
 
@@ -41,19 +44,78 @@ public sealed class MemoryToolsTests : IDisposable
     }
 
     [Fact]
-    public async Task Remember_ValidatesCategoryAndMaxLength_PokaYoke()
+    public async Task Remember_ValidatesCategoryAndMaxLength_PokaYoke_BeforeEmbedding()
     {
-        var tools = new MemoryTools(_memoryRepository);
+        var embedCallCount = 0;
+        var embedder = new FakeEmbeddingProvider(_ =>
+        {
+            embedCallCount++;
+            return BasisVector(0);
+        });
+        var tools = new MemoryTools(_memoryRepository, embedder);
 
         var catEx = await Assert.ThrowsAsync<ArgumentException>(
             () => tools.Remember("항상 한국어로 답변한다.", category: "invalid_cat"));
-        Assert.Contains("preference, decision, gotcha, handoff, todo", catEx.Message, StringComparison.Ordinal);
+        Assert.Contains("preference, decision, gotcha, handoff, todo, checkpoint", catEx.Message, StringComparison.Ordinal);
 
         var hugeFact = new string('가', MemoryRepository.MaxFactLength + 1);
         var lenEx = await Assert.ThrowsAsync<ArgumentException>(
             () => tools.Remember(hugeFact, category: "decision"));
         Assert.Contains("500", lenEx.Message, StringComparison.Ordinal);
         Assert.Contains("add_note", lenEx.Message, StringComparison.Ordinal);
+        Assert.Equal(0, embedCallCount);
+    }
+
+    [Fact]
+    public async Task Remember_WithCheckpointCategoryAndSlot_UpsertsDeterministically_With7DayDefaultTtl()
+    {
+        var embedder = new FakeEmbeddingProvider(static _ => BasisVector(5));
+        var tools = new MemoryTools(_memoryRepository, embedder);
+
+        var before = DateTimeOffset.UtcNow;
+        var created = await tools.Remember(
+            "Slice 1/3 완료 (commit a1b2c3), 다음 Slice 2 진행",
+            "checkpoint",
+            project: "outdoor-pwa",
+            slot: "active-goal");
+
+        Assert.Equal("created", created.Status);
+        Assert.Equal("mem:outdoor-pwa:checkpoint:active-goal", created.Memory.Id);
+        Assert.NotNull(created.Memory.ExpiresAt);
+        var expiresAt = DateTimeOffset.Parse(created.Memory.ExpiresAt, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal);
+        var ttlDays = (expiresAt - before).TotalDays;
+        Assert.InRange(ttlDays, 6.9, 7.1);
+        Assert.Equal(1, await _memoryRepository.MemoryCountAsync());
+        Assert.Equal(1, await _memoryRepository.MemoryVectorCountAsync());
+
+        var updated = await tools.Remember(
+            "Slice 2/3 완료 (commit d4e5f6), 다음 Slice 3 진행",
+            "checkpoint",
+            project: "outdoor-pwa",
+            slot: "Active Goal");
+
+        Assert.Equal("updated_slot", updated.Status);
+        Assert.Equal("mem:outdoor-pwa:checkpoint:active-goal", updated.Memory.Id);
+        Assert.Equal(1, await _memoryRepository.MemoryCountAsync());
+        Assert.Equal(1, await _memoryRepository.MemoryVectorCountAsync());
+
+        var context = await tools.GetProjectContext("outdoor-pwa");
+        Assert.Single(context.ActiveCheckpoints);
+        Assert.Contains("Slice 2/3 완료", context.ActiveCheckpoints[0].Fact, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void AllMcpTools_DeclareOpenWorldFalse()
+    {
+        var toolAttrs = typeof(KnowledgeTools).GetMethods(BindingFlags.Public | BindingFlags.Instance)
+            .Concat(typeof(MemoryTools).GetMethods(BindingFlags.Public | BindingFlags.Instance))
+            .Select(static m => m.GetCustomAttribute<McpServerToolAttribute>())
+            .Where(static a => a is not null)
+            .Select(static a => a!)
+            .ToArray();
+
+        Assert.Equal(9, toolAttrs.Length);
+        Assert.All(toolAttrs, static attr => Assert.False(attr.OpenWorld));
     }
 
     [Fact]

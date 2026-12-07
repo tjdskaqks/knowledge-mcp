@@ -29,7 +29,7 @@ public sealed class KnowledgeTools(KnowledgeRepository repository, IEmbeddingPro
 {
     public const int MaxItemBodyLength = 32_000;
 
-    [McpServerTool(Name = "search_tech_radar", ReadOnly = true)]
+    [McpServerTool(Name = "search_tech_radar", ReadOnly = true, OpenWorld = false)]
     [Description("로컬 IT/AI 지식 DB에서 FTS5 키워드 + sqlite-vec 시맨틱 하이브리드(RRF)로 검색해 ID와 240자 이내 한 줄 요약 목록만 반환합니다(본문 제외). 상세 본문은 필요한 항목만 get_item으로 조회하세요.")]
     public async Task<IReadOnlyList<KnowledgeSummary>> SearchTechRadar(
         [Description("검색 키워드 또는 의미 질의 (한국어/영문 모두 지원)")] string query,
@@ -49,7 +49,7 @@ public sealed class KnowledgeTools(KnowledgeRepository repository, IEmbeddingPro
         return await repository.SearchAsync(query, validatedKind, clamped, ct);
     }
 
-    [McpServerTool(Name = "get_item", ReadOnly = true)]
+    [McpServerTool(Name = "get_item", ReadOnly = true, OpenWorld = false)]
     [Description("search_tech_radar, get_recent, get_architecture_note로 찾은 특정 문서 ID의 마크다운 본문, 헤딩 목차(headings), 태그, 출처 URL을 반환합니다. 긴 문서에서 특정 ## 섹션만 필요하면 section 파라미터를 지정하세요.")]
     public async Task<KnowledgeItemResult> GetItem(
         [Description("문서 ID (예: hn:123456, gh:owner/repo, rel:owner/repo@v1.0, note:slug)")] string id,
@@ -97,7 +97,7 @@ public sealed class KnowledgeTools(KnowledgeRepository repository, IEmbeddingPro
             Message: message);
     }
 
-    [McpServerTool(Name = "get_recent", ReadOnly = true)]
+    [McpServerTool(Name = "get_recent", ReadOnly = true, OpenWorld = false)]
     [Description("최근 수집된 IT/AI 트렌드, 릴리스, 스킬, 노트 항목의 요약 목록을 최신순으로 반환합니다(본문 제외).")]
     public Task<IReadOnlyList<KnowledgeSummary>> GetRecent(
         [Description("선택 필터: trend | hn | release | skill | note")] string? kind = null,
@@ -109,7 +109,7 @@ public sealed class KnowledgeTools(KnowledgeRepository repository, IEmbeddingPro
         return repository.GetRecentAsync(validatedKind, Math.Max(1, since_days), Math.Clamp(limit, 1, 10), ct);
     }
 
-    [McpServerTool(Name = "get_architecture_note", ReadOnly = true)]
+    [McpServerTool(Name = "get_architecture_note", ReadOnly = true, OpenWorld = false)]
     [Description("개인 아키텍처 결정(ADR) 및 트러블슈팅 노트(kind='note') 범위에서 주제별 요약 목록과 ID를 하이브리드 검색으로 반환합니다.")]
     public async Task<IReadOnlyList<KnowledgeSummary>> GetArchitectureNote(
         [Description("검색할 아키텍처 주제 또는 키워드 (비어 있으면 최근 노트 반환)")] string topic,
@@ -131,7 +131,7 @@ public sealed class KnowledgeTools(KnowledgeRepository repository, IEmbeddingPro
         return await repository.SearchAsync(topic, kind: "note", limit: clamped, ct: ct);
     }
 
-    [McpServerTool(Name = "add_note", Idempotent = true)]
+    [McpServerTool(Name = "add_note", Idempotent = true, Destructive = false, OpenWorld = false)]
     [Description("개발 중 도출한 아키텍처 결정(ADR)이나 트러블슈팅 노트를 로컬 지식 DB(kind='note')에 즉시 영구 저장하고 벡터 색인을 갱신합니다.")]
     public async Task<AddedNoteResult> AddNote(
         [Description("노트 제목 (결정적 슬러그 ID 생성에 사용)")] string title,

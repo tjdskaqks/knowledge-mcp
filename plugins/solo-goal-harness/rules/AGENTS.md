@@ -1,0 +1,1 @@
+When `/goal` is active or the user requests an unattended multi-step build, read and follow the `goal-harness` skill to initialize `.agents/goal-ledger.json`, isolate each vertical slice in a fresh `invoke_subagent` worker, and persist checkpoints via `knowledge` MCP (`category: "checkpoint"`, `slot: "active-goal"`).

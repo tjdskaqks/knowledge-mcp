@@ -10,6 +10,7 @@ public sealed class GitHubReleaseCollector(HttpClient httpClient, IReadOnlyList<
     public static readonly IReadOnlyList<string> DefaultRepositories =
     [
         "modelcontextprotocol/specification",
+        "modelcontextprotocol/csharp-sdk",
         "google-gemini/gemini-cli",
         "heygen-com/hyperframes",
         "remotion-dev/remotion"

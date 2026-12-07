@@ -11,6 +11,7 @@ public sealed class MemoryRepository(KnowledgeDb db)
 {
     public const int MaxFactLength = 500;
     public const int DefaultTransientTtlDays = 14;
+    public const int DefaultCheckpointTtlDays = 7;
     private const double MergeDistanceThreshold = 0.08;
     private const double ConflictDistanceThreshold = 0.22;
     private const double VectorRecallDistanceThreshold = 0.85;
@@ -18,17 +19,35 @@ public sealed class MemoryRepository(KnowledgeDb db)
 
     public static readonly FrozenSet<string> ValidCategories = new[]
     {
-        "preference", "decision", "gotcha", "handoff", "todo"
+        "preference", "decision", "gotcha", "handoff", "todo", "checkpoint"
     }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
 
     public bool VectorEnabled => db.VectorEnabled;
+
+    public static string NormalizeAndValidateFact(string fact)
+    {
+        var normalizedFact = TextFormatting.CollapseWhitespace(fact);
+        if (string.IsNullOrEmpty(normalizedFact))
+        {
+            throw new ArgumentException("fact must not be empty.", nameof(fact));
+        }
+
+        if (normalizedFact.Length > MaxFactLength)
+        {
+            throw new ArgumentException(
+                $"fact exceeds {MaxFactLength} characters ({normalizedFact.Length}). Pass a concise atomic memory to remember, or use add_note for long markdown documents.",
+                nameof(fact));
+        }
+
+        return normalizedFact;
+    }
 
     public static string NormalizeAndValidateCategory(string category)
     {
         if (string.IsNullOrWhiteSpace(category))
         {
             throw new ArgumentException(
-                "Category must not be empty. Expected one of: preference, decision, gotcha, handoff, todo.",
+                "Category must not be empty. Expected one of: preference, decision, gotcha, handoff, todo, checkpoint.",
                 nameof(category));
         }
 
@@ -36,7 +55,7 @@ public sealed class MemoryRepository(KnowledgeDb db)
         if (!ValidCategories.Contains(normalized))
         {
             throw new ArgumentException(
-                $"Invalid category '{category}'. Expected one of: preference, decision, gotcha, handoff, todo.",
+                $"Invalid category '{category}'. Expected one of: preference, decision, gotcha, handoff, todo, checkpoint.",
                 nameof(category));
         }
 
@@ -45,6 +64,9 @@ public sealed class MemoryRepository(KnowledgeDb db)
 
     public static string? NormalizeOptionalCategory(string? category)
         => string.IsNullOrWhiteSpace(category) ? null : NormalizeAndValidateCategory(category);
+
+    public static string? NormalizeSlot(string? slot)
+        => string.IsNullOrWhiteSpace(slot) ? null : TextFormatting.Slugify(slot.Trim(), maxLength: 36);
 
     public static string NormalizeProject(string? project)
     {
@@ -67,23 +89,13 @@ public sealed class MemoryRepository(KnowledgeDb db)
         string? supersedeId = null,
         int? ttlDays = null,
         DateTimeOffset? nowOverride = null,
+        string? slot = null,
         CancellationToken ct = default)
     {
-        var normalizedFact = TextFormatting.CollapseWhitespace(fact);
-        if (string.IsNullOrEmpty(normalizedFact))
-        {
-            throw new ArgumentException("fact must not be empty.", nameof(fact));
-        }
-
-        if (normalizedFact.Length > MaxFactLength)
-        {
-            throw new ArgumentException(
-                $"fact exceeds {MaxFactLength} characters ({normalizedFact.Length}). Pass a concise atomic memory to remember, or use add_note for long markdown documents.",
-                nameof(fact));
-        }
-
+        var normalizedFact = NormalizeAndValidateFact(fact);
         var normalizedCategory = NormalizeAndValidateCategory(category);
         var normalizedProject = NormalizeProject(project);
+        var normalizedSlot = NormalizeSlot(slot);
         var now = nowOverride ?? DateTimeOffset.UtcNow;
         var nowStr = KnowledgeRepository.FormatUtc(now);
         var expiresAtStr = ComputeExpiresAt(normalizedCategory, ttlDays, now);
@@ -101,6 +113,54 @@ public sealed class MemoryRepository(KnowledgeDb db)
             {
                 actualSupersededId = trimmedSupersede;
             }
+        }
+
+        if (normalizedSlot is not null)
+        {
+            var slotId = $"mem:{normalizedProject}:{normalizedCategory}:{normalizedSlot}";
+            var existingSlotRowId = await FindRowIdByIdAsync(connection, transaction, slotId, ct);
+            if (existingSlotRowId is not null)
+            {
+                await UpdateMemoryCoreAsync(
+                    connection,
+                    transaction,
+                    existingSlotRowId.Value,
+                    slotId,
+                    normalizedCategory,
+                    normalizedFact,
+                    nowStr,
+                    expiresAtStr,
+                    embedding,
+                    ct);
+
+                await transaction.CommitAsync(ct);
+                return new RememberResult(
+                    Status: "updated_slot",
+                    Memory: new MemoryItem(slotId, normalizedProject, normalizedCategory, normalizedFact, nowStr, expiresAtStr),
+                    SupersededId: actualSupersededId);
+            }
+
+            var insertedSlotRowId = await InsertMemoryCoreAsync(
+                connection,
+                transaction,
+                slotId,
+                normalizedProject,
+                normalizedCategory,
+                normalizedFact,
+                nowStr,
+                expiresAtStr,
+                ct);
+
+            if (db.VectorEnabled && embedding is { Length: KnowledgeDb.EmbeddingDimensions } slotVec)
+            {
+                await UpsertMemoryVectorCoreAsync(connection, transaction, insertedSlotRowId, slotVec, ct);
+            }
+
+            await transaction.CommitAsync(ct);
+            return new RememberResult(
+                Status: "created",
+                Memory: new MemoryItem(slotId, normalizedProject, normalizedCategory, normalizedFact, nowStr, expiresAtStr),
+                SupersededId: actualSupersededId);
         }
 
         var exactMatch = await FindExactFactAsync(connection, transaction, normalizedProject, normalizedFact, ct);
@@ -278,7 +338,15 @@ public sealed class MemoryRepository(KnowledgeDb db)
         await using var connection = db.OpenConnection();
         var globalPrefs = await QuerySectionAsync(
             connection,
-            "SELECT id, project, category, fact, updated_at, expires_at FROM agent_memories WHERE project = 'global' AND (expires_at IS NULL OR expires_at > $now) ORDER BY updated_at DESC LIMIT $limit;",
+            "SELECT id, project, category, fact, updated_at, expires_at FROM agent_memories WHERE project = 'global' AND category != 'checkpoint' AND (expires_at IS NULL OR expires_at > $now) ORDER BY updated_at DESC LIMIT $limit;",
+            normalizedProject,
+            nowStr,
+            limit,
+            ct);
+
+        var checkpoints = await QuerySectionAsync(
+            connection,
+            "SELECT id, project, category, fact, updated_at, expires_at FROM agent_memories WHERE project = $project AND category = 'checkpoint' AND (expires_at IS NULL OR expires_at > $now) ORDER BY updated_at DESC LIMIT $limit;",
             normalizedProject,
             nowStr,
             limit,
@@ -286,7 +354,7 @@ public sealed class MemoryRepository(KnowledgeDb db)
 
         if (string.Equals(normalizedProject, "global", StringComparison.Ordinal))
         {
-            return new ProjectContextResult("global", globalPrefs, [], []);
+            return new ProjectContextResult("global", checkpoints, globalPrefs, [], []);
         }
 
         var handoffs = await QuerySectionAsync(
@@ -305,7 +373,7 @@ public sealed class MemoryRepository(KnowledgeDb db)
             limit,
             ct);
 
-        return new ProjectContextResult(normalizedProject, globalPrefs, handoffs, decisions);
+        return new ProjectContextResult(normalizedProject, checkpoints, globalPrefs, handoffs, decisions);
     }
 
     public async Task<ForgetResult> ForgetAsync(string id, CancellationToken ct = default)
@@ -476,6 +544,21 @@ public sealed class MemoryRepository(KnowledgeDb db)
         delMem.CommandText = "DELETE FROM agent_memories WHERE id = $id;";
         delMem.Parameters.AddWithValue("$id", id);
         return await delMem.ExecuteNonQueryAsync(ct) > 0;
+    }
+
+    private static async Task<long?> FindRowIdByIdAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        string id,
+        CancellationToken ct)
+    {
+        await using var cmd = connection.CreateCommand();
+        cmd.Transaction = transaction;
+        cmd.CommandText = "SELECT rowid FROM agent_memories WHERE id = $id LIMIT 1;";
+        cmd.Parameters.AddWithValue("$id", id);
+
+        var scalar = await cmd.ExecuteScalarAsync(ct);
+        return scalar is null or DBNull ? null : Convert.ToInt64(scalar, CultureInfo.InvariantCulture);
     }
 
     private static async Task<(long RowId, string Id)?> FindExactFactAsync(
@@ -829,8 +912,11 @@ public sealed class MemoryRepository(KnowledgeDb db)
             return ttlDays.Value > 0 ? KnowledgeRepository.FormatUtc(now.AddDays(ttlDays.Value)) : null;
         }
 
-        return normalizedCategory is "handoff" or "todo"
-            ? KnowledgeRepository.FormatUtc(now.AddDays(DefaultTransientTtlDays))
-            : null;
+        return normalizedCategory switch
+        {
+            "checkpoint" => KnowledgeRepository.FormatUtc(now.AddDays(DefaultCheckpointTtlDays)),
+            "handoff" or "todo" => KnowledgeRepository.FormatUtc(now.AddDays(DefaultTransientTtlDays)),
+            _ => null
+        };
     }
 }

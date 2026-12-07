@@ -1,0 +1,17 @@
+{
+  "name": "solo-goal-harness",
+  "displayName": "Solo Goal Harness",
+  "version": "1.0.0",
+  "description": "Deterministic PreToolUse firewall, loop circuit breaker, Stop completion verifier, and subagent slice orchestrator for unattended /goal runs.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "tjdskaqks",
+    "url": "https://github.com/tjdskaqks/knowledge-mcp"
+  },
+  "repository": "https://github.com/tjdskaqks/knowledge-mcp",
+  "suggestedPrompts": [
+    "/goal Initialize goal-ledger slices and implement MVP with subagent TDD isolation",
+    "Check current .agents/goal-ledger.json status and active checkpoints",
+    "Resume active goal from knowledge MCP checkpoint"
+  ]
+}

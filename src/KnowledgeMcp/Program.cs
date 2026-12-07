@@ -64,7 +64,7 @@ static async Task<int> RunServeAsync(string dbPath)
             options.ServerInfo = new Implementation
             {
                 Name = "knowledge-mcp",
-                Version = "1.1.0"
+                Version = "1.2.0"
             };
         })
         .WithStdioServerTransport()

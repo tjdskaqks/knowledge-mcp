@@ -17,6 +17,7 @@ public sealed record RememberResult(
 
 public sealed record ProjectContextResult(
     string Project,
+    IReadOnlyList<MemoryItem> ActiveCheckpoints,
     IReadOnlyList<MemoryItem> GlobalPreferences,
     IReadOnlyList<MemoryItem> ActiveHandoffsAndTodos,
     IReadOnlyList<MemoryItem> ProjectDecisionsAndGotchas);

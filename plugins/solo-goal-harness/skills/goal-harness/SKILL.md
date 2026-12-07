@@ -1,0 +1,52 @@
+---
+name: goal-harness
+description: >-
+  Structured orchestrator runbook for unattended `/goal` execution. Use whenever
+  `/goal` is active or the user requests an overnight/long-running autonomous
+  build to initialize `.agents/goal-ledger.json`, isolate each slice in a fresh
+  subagent (preventing Context Rot), and persist `knowledge` MCP checkpoints.
+---
+
+# Goal Harness Orchestrator
+
+Run `/goal` as a lean orchestrator: keep the main context window clean, delegate each vertical slice to a fresh subagent, and let deterministic hooks verify every gate.
+
+## 1. Initialize (Once per Goal)
+
+1. Query `knowledge` MCP (`get_project_context(project)` and `get_architecture_note(topic)`) to restore active checkpoints, project decisions, and past gotchas.
+2. Break the objective into 2–7 verifiable vertical slices (`S1..Sn`).
+3. Create `.agents/goal-ledger.json` with a fast deterministic `verifyCommand` (`dotnet test`, `.\gradlew.bat test`, or `python -m unittest`):
+   ```bash
+   python "<plugin_root>/scripts/goal_guard.py" init \
+     --workspace "<repo_root>" \
+     --goal "<one-line objective>" \
+     --verify "<deterministic test command>" \
+     --slices "S1 title" "S2 title"
+   ```
+4. Persist the initial checkpoint in `knowledge` MCP:
+   `remember(fact="Goal started: <objective> (0/N slices). Verify: <cmd>", category="checkpoint", project="<project>", slot="active-goal")`.
+
+## 2. Isolate Each Slice (Prevent $O(N^2)$ Context Rot)
+
+Execute **one vertical slice per fresh subagent** so build logs, stack traces, and file exploration stay out of the main context window:
+
+1. Dispatch `invoke_subagent(TypeName="self", Role="Slice S<N> TDD Implementer", Prompt=...)` with concise **context pointers** (file paths, ADR IDs, slice acceptance criteria, exact test command).
+2. Instruct the subagent to select public seams autonomously, execute Red → Green → Rider MCP / CLI test verification, commit clean changes, record any non-obvious dead-end via `remember(category="gotcha", ...)`, and return a compact summary (commit SHA + test count + changed files).
+3. Stop calling tools while the subagent runs — Antigravity `/goal` natively waits at **0 token cost** until helpers report back.
+
+## 3. Checkpoint After Every Slice
+
+When a subagent reports verified green tests:
+
+1. Mark the slice passed in the ledger:
+   ```bash
+   python "<plugin_root>/scripts/goal_guard.py" pass-slice \
+     --workspace "<repo_root>" --id S<N> --commit "<sha>" --notes "<summary>"
+   ```
+2. Overwrite the single active checkpoint slot in `knowledge` MCP (1 call, zero duplicate rows):
+   `remember(fact="Slice <N>/<total> passed [<sha>]. Next: S<N+1>.", category="checkpoint", project="<project>", slot="active-goal")`.
+
+## 4. Deterministic Completion or Cancellation
+
+- **Completion**: Once all slices pass and `verifyCommand` is green, stop normally. The `Stop` hook verifies `.agents/goal-ledger.json`, checks for Git merge conflicts, executes `verifyCommand`, and marks the ledger `completed`. Emit `<!-- GOAL_COMPLETE -->` only after all checks are green, and clear the active checkpoint with `forget("mem:<project>:checkpoint:active-goal")` or update it with final handoff notes.
+- **Cancellation**: When the user asks to stop or cancel `/goal`, run `goal_guard.py cancel --workspace "<repo_root>"` before emitting `<!-- GOAL_CANCELLED -->`.
