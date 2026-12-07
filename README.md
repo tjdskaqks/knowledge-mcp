@@ -179,6 +179,25 @@ KnowledgeMcp embed [--db <path>] [--reindex]
 dotnet test KnowledgeMcp.sln
 ```
 
+## 변경 이력 (Changelog)
+
+### `v1.1.0` — OpenMemory-Lite 멀티 에이전트 공유 메모리 통합
+- **멀티 에이전트 공유 메모리 Tool 4종 추가**: `remember`, `recall`, `get_project_context`, `forget` (총 9개 MCP Tool 제공)
+- **물리적 테이블 분리**: `agent_memories` / `agent_memories_fts` / `agent_memories_vec`를 기술 레이더(`knowledge_docs`)와 분리하여 검색 결과 오염 방지
+- **₩0 로컬 ONNX 중복 병합 & 충돌 힌트**: 별도 LLM 추출 호출 없이 벡터 코사인 거리 기반으로 중복 기억 자동 병합(`distance < 0.08`) 및 유사/충돌 후보 힌트(`0.08 <= distance < 0.22`) 반환
+- **자동 TTL 정리 & 명시적 대체**: `handoff`/`todo` 카테고리 기본 14일 TTL(`expires_at`) 자동 만료 정리 및 `supersede_id`를 통한 기존 기억 교체 지원
+- **안전성·성능 개선**: `FrozenSet<string>` 기반 Poka-Yoke 입력 검증(`category` 화이트리스트, `fact` 500자 상한), `[JsonSerializable]` Source Generator 확장, `KnowledgeMcp embed`의 메모리 벡터 일괄 백필 지원
+- **문서화 & CI 최신화**: 한국어 `README.md`(Codex CLI `config.toml` · Antigravity · Claude Code · Gemini CLI 멀티 에이전트 공유 설정, 2줄 `AGENTS.md` 규칙, 로컬 ONNX 모델 추천 표) 및 GitHub Actions(`checkout@v7`, `setup-dotnet@v6`, `upload-artifact@v7`, `download-artifact@v8`, `action-gh-release@v3`) 업그레이드
+
+### `v1.0.0` — 초기 릴리스
+- **`.NET 11` 단일 바이너리 STDIO MCP 서버**: 지식·기술 레이더 Tool 5종(`search_tech_radar`, `get_item`, `get_recent`, `get_architecture_note`, `add_note`)
+- **로컬 ₩0 하이브리드 검색**: SQLite WAL + FTS5(`trigram` + 2글자 이하 `LIKE` 폴백) + `sqlite-vec` + 로컬 ONNX(`multilingual-e5-small`) RRF 결합 검색
+- **토큰 절약형 문서 조회**: 검색 요약 240자 상한, `get_item(id, section?)`의 마크다운 `##`/`###` 섹션 발췌(코드 블록 내부 무시) 및 `headings` 목차 반환
+- **수집기 3종 & 노트 임포트**: HN Algolia, GitHub Search, GitHub Releases 수집(`collect`) 및 로컬 마크다운 노트 재귀 임포트(`import-notes`)
+- **OS별 자동 릴리스 빌드**: `win-x64`, `osx-arm64`(Apple Silicon), `linux-x64` 바이너리 + `sqlite-vec` 네이티브 라이브러리 패키징
+
+---
+
 ## 라이선스
 
 [MIT](LICENSE)
