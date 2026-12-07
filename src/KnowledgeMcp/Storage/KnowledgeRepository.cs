@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -10,9 +11,10 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
     private const string IsoUtcFormat = "yyyy-MM-dd'T'HH:mm:ss.fff'Z'";
     private const double RrfK = 60.0;
 
-    public static readonly IReadOnlySet<string> ValidKinds = new HashSet<string>(
-        ["trend", "hn", "release", "skill", "note"],
-        StringComparer.OrdinalIgnoreCase);
+    public static readonly FrozenSet<string> ValidKinds = new[]
+    {
+        "trend", "hn", "release", "skill", "note"
+    }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
 
     public bool VectorEnabled => db.VectorEnabled;
 
@@ -500,10 +502,10 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
         cmd.Parameters.AddWithValue("$kind", validatedKind);
     }
 
-    private static string BuildFtsPhraseExpression(string[] terms)
+    internal static string BuildFtsPhraseExpression(string[] terms)
         => string.Join(" ", terms.Select(static t => $"\"{t.Replace("\"", "\"\"")}\""));
 
-    private static string EscapeLike(string value)
+    internal static string EscapeLike(string value)
         => value
             .Replace(@"\", @"\\", StringComparison.Ordinal)
             .Replace("%", @"\%", StringComparison.Ordinal)

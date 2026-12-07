@@ -3,6 +3,6 @@ root = true
 [*.cs]
 charset = utf-8
 
-# MCP tool parameter names intentionally match snake_case JSON Schema wire contract (since_days, body_md)
-[src/KnowledgeMcp/Mcp/KnowledgeTools.cs]
+# MCP tool parameter names intentionally match snake_case JSON Schema wire contract (since_days, body_md, supersede_id, ttl_days, limit_per_section)
+[src/KnowledgeMcp/Mcp/*Tools.cs]
 resharper_inconsistent_naming_highlighting = none

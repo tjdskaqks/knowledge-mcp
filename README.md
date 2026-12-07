@@ -1,29 +1,29 @@
 # KnowledgeMcp
 
-> **운영비 ₩0 · 단일 바이너리 로컬 Knowledge MCP 서버**  
-> **.NET 11 (C# 14)** + **SQLite WAL / FTS5 (`trigram` + 2글자 `LIKE` 폴백)** + **`sqlite-vec`** + **로컬 다국어 ONNX 임베딩(`multilingual-e5-small`)** 기반 하이브리드 RRF(Reciprocal Rank Fusion) 검색 서버입니다.
+> **운영비 ₩0 · 단일 바이너리 로컬 Knowledge + OpenMemory-Lite MCP 서버**  
+> **.NET 11 (C# 14)** + **SQLite WAL / FTS5 (`trigram` + 2글자 `LIKE` 폴백)** + **`sqlite-vec`** + **로컬 다국어 ONNX 임베딩(`multilingual-e5-small`)** 기반 하이브리드 RRF(Reciprocal Rank Fusion) 검색 및 **멀티 에이전트 공유 메모리** 서버입니다.
 
-**Antigravity**, **Gemini CLI**, **Claude Code / Desktop** 등 STDIO MCP 클라이언트에서 다음을 해결하기 위해 설계했습니다.
-- **개인 아키텍처 결정(ADR) · 트러블슈팅 노트**와 **매일 갱신되는 최신 IT/AI 기술 레이더**(Hacker News, GitHub 트렌드, MCP/스킬 저장소, 주요 프레임워크 릴리스)를 단일 SQLite 파일 하나로 통합 관리합니다.
-- **3단계 점진적 조회(Progressive Disclosure)**로 에이전트 토큰 소비를 최소화합니다: `search_tech_radar`(240자 요약, `limit <= 10`) → `headings` 목차 확인 → `get_item(id, section)`으로 필요한 `##` 섹션만 발췌.
-- **한국어 + 영문 + 코드 식별자**(`낚시`, `C#`, `google-gemini/gemini-cli`, 키워드가 겹치지 않는 한국어 의미 질의)를 Docker·외부 DB·유료 임베딩 API 키 없이 **완전 로컬(₩0)**로 검색합니다.
+**Antigravity**, **Codex CLI**, **Claude Code / Desktop**, **Gemini CLI** 등 여러 STDIO MCP 클라이언트가 **단일 SQLite WAL 파일(`knowledge.sqlite`)**을 동시에 공유하며 다음을 해결합니다.
+- **정제된 지식·ADR + 일일 기술 레이더 (`knowledge_docs`):** Hacker News, GitHub 트렌드, MCP/스킬 저장소, 주요 프레임워크 릴리스, 개인 ADR 노트를 3단계 점진적 조회(`240자 요약` → `headings` 목차 → `get_item(id, section)` 발췌)로 최소 토큰 소비.
+- **₩0 경량 멀티 에이전트 공유 메모리 (`agent_memories`, OpenMemory-Lite):** Python·Docker·외부 벡터 DB·요약용 추가 LLM API 호출 없이, 호스트 에이전트가 핵심 사실(`preference`, `decision`, `gotcha`, `handoff`, `todo`)을 저장하고 로컬 ONNX 벡터로 **자동 중복 병합(`distance < 0.08`)** 및 **정책 충돌 힌트(`0.08..0.22`)**, **단기 인계 자동 만료(TTL 14일)**까지 처리합니다.
+- **노이즈 오염 0% 물리적 테이블 분리:** `knowledge_docs`와 `agent_memories`가 물리적으로 분리된 FTS5/`vec0` 테이블을 사용하므로 작업 기억이 기술 레이더 검색 품질을 오염시키지 않습니다.
 
 ---
 
 ## 주요 기능
 
 - **키워드 + 시맨틱 하이브리드 검색 (RRF, $k=60$)**
-  - **키워드 검색:** SQLite `external-content` FTS5(`tokenize='trigram'`) + 자동 동기화 트리거 3종 + 특수문자 구문 이스케이프 + 1~2글자 질의(`AI`, `C#`, `낚시`, `캠핑`)용 파라미터화 `LIKE` 폴백.
-  - **시맨틱 검색:** 네이티브 `sqlite-vec`(`vec0.dll` / `vec0.dylib` / `vec0.so`, 384차원 코사인 KNN) + 지연 로드(Lazy Init) 로컬 양자화 ONNX 모델(`Microsoft.ML.OnnxRuntime` + `Microsoft.ML.Tokenizers`). `vec0` 확장이나 ONNX 모델이 없으면 FTS5 모드로 자동 폴백됩니다.
+  - **키워드:** SQLite `external-content` FTS5(`tokenize='trigram'`) + 자동 동기화 트리거 3종 + 특수문자 구문 이스케이프 + 1~2글자 질의(`AI`, `C#`, `낚시`, `캠핑`)용 파라미터화 `LIKE` 폴백.
+  - **시맨틱:** 네이티브 `sqlite-vec`(`vec0.dll` / `vec0.dylib` / `vec0.so`, 384차원 코사인 KNN) + 지연 로드(Lazy Init) 로컬 양자화 ONNX 모델(`Microsoft.ML.OnnxRuntime` + `Microsoft.ML.Tokenizers`). 확장/모델 부재 시 FTS5 모드로 자동 폴백.
+- **경량 OpenMemory 계층 (`remember` / `recall` / `get_project_context` / `forget`)**
+  - **비용 ₩0 자동 중복 병합 & 충돌 힌트:** 동일 프로젝트·카테고리 내 코사인 거리 `< 0.08` 기억은 자동 갱신 병합, `0.08 ~ 0.22` 유사 기억은 기존 목록과 `supersede_id` 안내 힌트 반환.
+  - **원샷 세션 브리핑 (`get_project_context`):** 새 세션 시작 시 1회 호출만으로 전역 사용자 선호(`global`) + 해당 프로젝트 활성 `handoff`/`todo` + 핵심 `decision`/`gotcha`를 즉시 복원.
+  - **자동 수명 관리:** `handoff`/`todo`는 기본 14일 TTL 후 `agent_memories`와 `agent_memories_vec`에서 자동 정리.
 - **토큰 절약 3단계 조회 & UTF-8 한글 직렬화**
-  - 목록 조회 툴은 메타데이터와 `one_line_summary`(최대 240자, 본문 제외)만 반환하며 `limit`을 `1..10`으로 제한합니다.
-  - `get_item(id, section?)`은 문서의 `headings` 목차를 함께 반환하고, `section` 지정 시 해당 `##`/`###` 섹션만 발췌합니다(전문 조회 시 32,000자 하드 캡).
-  - `UnsafeRelaxedJsonEscaping` 적용으로 한글이 `\uXXXX`로 이스케이프되지 않고 UTF-8 원문 그대로 직렬화되어 한글 토큰을 약 70% 절감합니다.
-- **LLM 비용 ₩0 수집기 3종 + 마크다운 노트 임포터**
-  - `HnAlgoliaCollector` (`kind='hn'`) — Hacker News 프론트페이지
-  - `GitHubSearchCollector` (`kind='trend'`, `kind='skill'`) — 최근 7일 인기 저장소 + `topic:mcp` / `topic:agent-skills`
-  - `GitHubReleaseCollector` (`kind='release'`) — 주요 프레임워크/도구 릴리스 노트
-  - `MarkdownNoteImporter` (`kind='note'`) — 로컬 `*.md` ADR 폴더 재귀 임포트(프론트매터 `tags:` 지원)
+  - 목록 툴은 240자 이내 요약 + `limit <= 10`만 반환, `get_item(id, section?)`은 헤딩 목차(`headings`)와 요청 섹션만 발췌(전문 32,000자 하드 캡).
+  - `UnsafeRelaxedJsonEscaping` 적용으로 한글 `\uXXXX` 이스케이프 제거(~70% 토큰 절감).
+- **LLM 비용 ₩0 수집기 3종 + 마크다운 ADR 임포터**
+  - `HnAlgoliaCollector` (`hn`), `GitHubSearchCollector` (`trend`, `skill`), `GitHubReleaseCollector` (`release`), `MarkdownNoteImporter` (`note`).
 
 ---
 
@@ -41,11 +41,11 @@
 
 ```bash
 mkdir -p ~/.knowledge-mcp/models/multilingual-e5-small
-tar -xzf knowledge-mcp-v1.0.0-osx-arm64.tar.gz -C ~/.knowledge-mcp
+tar -xzf knowledge-mcp-v1.1.0-osx-arm64.tar.gz -C ~/.knowledge-mcp
 chmod +x ~/.knowledge-mcp/KnowledgeMcp
 xattr -dr com.apple.quarantine ~/.knowledge-mcp
 
-# (선택 · 시맨틱 하이브리드 검색용) 로컬 multilingual-e5-small ONNX 모델 다운로드 (~123 MB)
+# (선택 · 시맨틱 하이브리드 검색 & 벡터 중복 병합용) 로컬 multilingual-e5-small ONNX 다운로드 (~123 MB)
 curl -L -o ~/.knowledge-mcp/models/multilingual-e5-small/model_quantized.onnx \
   https://huggingface.co/Xenova/multilingual-e5-small/resolve/main/onnx/model_quantized.onnx
 curl -L -o ~/.knowledge-mcp/models/multilingual-e5-small/sentencepiece.bpe.model \
@@ -58,9 +58,9 @@ curl -L -o ~/.knowledge-mcp/models/multilingual-e5-small/sentencepiece.bpe.model
 ### Windows (PowerShell)
 
 ```powershell
-Expand-Archive knowledge-mcp-v1.0.0-win-x64.zip -DestinationPath "$env:USERPROFILE\.knowledge-mcp" -Force
+Expand-Archive knowledge-mcp-v1.1.0-win-x64.zip -DestinationPath "$env:USERPROFILE\.knowledge-mcp" -Force
 
-# (선택 · 시맨틱 하이브리드 검색용) 로컬 multilingual-e5-small ONNX 모델 다운로드 (~123 MB)
+# (선택 · 시맨틱 하이브리드 검색 & 벡터 중복 병합용) 로컬 multilingual-e5-small ONNX 다운로드 (~123 MB)
 $modelDir = "$env:USERPROFILE\.knowledge-mcp\models\multilingual-e5-small"
 New-Item -ItemType Directory -Force -Path $modelDir | Out-Null
 Invoke-WebRequest -Uri "https://huggingface.co/Xenova/multilingual-e5-small/resolve/main/onnx/model_quantized.onnx" -OutFile "$modelDir\model_quantized.onnx"
@@ -68,6 +68,60 @@ Invoke-WebRequest -Uri "https://huggingface.co/Xenova/multilingual-e5-small/reso
 
 # 초기 데이터 수집 및 벡터 색인 생성
 & "$env:USERPROFILE\.knowledge-mcp\KnowledgeMcp.exe" collect --db "$env:USERPROFILE\.knowledge-mcp\knowledge.sqlite"
+```
+
+---
+
+## 멀티 에이전트 MCP 연동 설정
+
+SQLite WAL 모드 덕분에 **Antigravity · Codex CLI · Claude Code · Gemini CLI**가 동시에 같은 `knowledge.sqlite`를 공유할 수 있습니다.
+
+### 1. OpenAI Codex CLI (`~/.codex/config.toml`)
+
+```toml
+# macOS / Linux
+[mcp_servers.knowledge]
+command = "/Users/<you>/.knowledge-mcp/KnowledgeMcp"
+args = ["serve", "--db", "/Users/<you>/.knowledge-mcp/knowledge.sqlite"]
+```
+
+```toml
+# Windows
+[mcp_servers.knowledge]
+command = "C:\\Users\\<you>\\.knowledge-mcp\\KnowledgeMcp.exe"
+args = ["serve", "--db", "C:\\Users\\<you>\\.knowledge-mcp\\knowledge.sqlite"]
+```
+
+### 2. Antigravity / Claude Desktop (`mcp_config.json`)
+
+```json
+{
+  "mcpServers": {
+    "knowledge": {
+      "command": "/Users/<you>/.knowledge-mcp/KnowledgeMcp",
+      "args": ["serve", "--db", "/Users/<you>/.knowledge-mcp/knowledge.sqlite"]
+    }
+  }
+}
+```
+
+### 3. Gemini CLI
+
+```bash
+# macOS / Linux
+gemini mcp add -s user --trust knowledge "$HOME/.knowledge-mcp/KnowledgeMcp" -- serve --db "$HOME/.knowledge-mcp/knowledge.sqlite"
+```
+
+```powershell
+# Windows
+gemini mcp add -s user --trust knowledge "$env:USERPROFILE\.knowledge-mcp\KnowledgeMcp.exe" -- serve --db "$env:USERPROFILE\.knowledge-mcp\knowledge.sqlite"
+```
+
+### 멀티 에이전트 자동 기억 공유를 위한 2줄 지침 (`AGENTS.md` / `CLAUDE.md` / `user_rules`)
+
+```markdown
+1. 새 세션에서 프로젝트 작업을 시작할 때 `knowledge` MCP의 `get_project_context(project="현재프로젝트명")`을 먼저 호출해 전역 선호와 직전 인계 사항을 확인한다.
+2. 작업 중 확인된 사용자 선호(`preference`), 핵심 결정(`decision`), 실무 함정(`gotcha`), 다음 세션 인계(`handoff`)는 `remember`로 1~2문장 이내로 기록한다.
 ```
 
 ---
@@ -81,56 +135,35 @@ Invoke-WebRequest -Uri "https://huggingface.co/Xenova/multilingual-e5-small/reso
 | **`multilingual-e5-small`** *(기본 내장)* | 2024 / 118M (~123 MB, 384차원) | 중상 (FTS5 보조용 충분) | **매우 낮음** (100건 ~12초) | 일반 노트북 CPU · 100~500건 규모 개인 지식 DB |
 | **`EmbeddingGemma-300M`** *(Google)* | **2025~2026** / ~300M (~200~300 MB) | **상** (다국어·코드 균형) | 낮음~중간 | Matryoshka(768→384/256차원) 지원 · 경량 차세대 업그레이드 1순위 |
 | **`Qwen3-Embedding-0.6B`** | **2025~2026** / ~600M (~500 MB+, RAM ~1.2 GB) | **최상** (한국어 RAG 1티어) | 중간 (Apple Silicon M4 Pro 쾌적) | 32K 긴 컨텍스트 · 문서 수천 건 이상 고품질 한국어 시맨틱 검색 |
-| **`BGE-M3`** | 2024 / 568M (~1.1 GB) | 상 | 높음 | Dense+Sparse+ColBERT 복합 파이프라인 필요 시 (단일 벡터 용도엔 과함) |
+| **`BGE-M3`** | 2024 / 568M (~1.1 GB) | 상 | 높음 | Dense+Sparse+ColBERT 복합 파이프라인 필요 시 |
 
 ---
 
-## MCP 클라이언트 연동 설정
+## MCP Tools (총 9종)
 
-### Antigravity / Claude Desktop (`mcp_config.json`)
+### 지식 & 기술 레이더 (`knowledge_docs` — 5종)
+| Tool 이름 | 입력 파라미터 | 설명 |
+| :--- | :--- | :--- |
+| `search_tech_radar` | `query`, `kind?`, `limit=5` (최대 10) | FTS5 + `sqlite-vec` 하이브리드 RRF 검색 후 ID와 240자 이내 요약 목록 반환(본문 제외) |
+| `get_item` | `id`, `section?` | 문서 본문(최대 32,000자), 헤딩 목차(`headings`), 태그, URL 반환 (`section` 지정 시 해당 `##`/`###` 섹션만 발췌) |
+| `get_recent` | `kind?`, `since_days=7`, `limit=10` | 최근 수집·저장된 항목 요약 목록을 최신순 반환 |
+| `get_architecture_note` | `topic`, `limit=5` | `kind='note'` 범위의 개인 ADR/트러블슈팅 노트 하이브리드 검색 |
+| `add_note` | `title`, `body_md`, `tags?` | 긴 마크다운 ADR/트러블슈팅 노트를 결정적 슬러그 ID로 저장하고 벡터 색인 갱신 |
 
-**macOS / Linux:**
-```json
-{
-  "mcpServers": {
-    "knowledge": {
-      "command": "/Users/<you>/.knowledge-mcp/KnowledgeMcp",
-      "args": ["serve", "--db", "/Users/<you>/.knowledge-mcp/knowledge.sqlite"]
-    }
-  }
-}
-```
-
-**Windows:**
-```json
-{
-  "mcpServers": {
-    "knowledge": {
-      "command": "C:\\Users\\<you>\\.knowledge-mcp\\KnowledgeMcp.exe",
-      "args": ["serve", "--db", "C:\\Users\\<you>\\.knowledge-mcp\\knowledge.sqlite"]
-    }
-  }
-}
-```
-
-### Gemini CLI
-
-```bash
-# macOS / Linux
-gemini mcp add -s user --trust knowledge "$HOME/.knowledge-mcp/KnowledgeMcp" -- serve --db "$HOME/.knowledge-mcp/knowledge.sqlite"
-```
-
-```powershell
-# Windows
-gemini mcp add -s user --trust knowledge "$env:USERPROFILE\.knowledge-mcp\KnowledgeMcp.exe" -- serve --db "$env:USERPROFILE\.knowledge-mcp\knowledge.sqlite"
-```
+### 멀티 에이전트 공유 메모리 (`agent_memories` — 4종)
+| Tool 이름 | 입력 파라미터 | 설명 |
+| :--- | :--- | :--- |
+| `remember` | `fact`, `category`, `project?`, `supersede_id?`, `ttl_days?` | 핵심 기억 1건(최대 500자) 저장 + 자동 벡터 중복 병합/충돌 힌트 (`preference` \| `decision` \| `gotcha` \| `handoff` \| `todo`) |
+| `recall` | `query`, `project?`, `category?`, `limit=5` | FTS5 + `sqlite-vec` 하이브리드(RRF) 기억 검색 (`project` 지정 시 해당 프로젝트 + `global` 함께 조회) |
+| `get_project_context` | `project`, `limit_per_section=5` | 새 세션 시작용 원샷 브리핑(전역 선호 + 활성 인계/TODO + 프로젝트 결정/함정) |
+| `forget` | `id` | 완료·폐기된 기억을 테이블과 `vec0` 색인에서 즉시 삭제 |
 
 ---
 
-## CLI 명령어
+## CLI 명령어 및 소스 빌드
 
 ```bash
-# STDIO MCP 서버 실행 (기본 DB: ~/.knowledge-mcp/knowledge.sqlite 또는 KNOWLEDGE_MCP_DB 환경변수)
+# STDIO MCP 서버 실행 (기본 DB: ~/.knowledge-mcp/knowledge.sqlite 또는 KNOWLEDGE_MCP_DB)
 KnowledgeMcp serve [--db <path>]
 
 # HN + GitHub 트렌드/스킬 + 릴리스 수집 (멱등 upsert + 신규 문서 자동 벡터화)
@@ -139,40 +172,11 @@ KnowledgeMcp collect [--db <path>]
 # 로컬 마크다운 ADR/노트 폴더 재귀 임포트 (멱등 upsert + 자동 벡터화)
 KnowledgeMcp import-notes <dir> [--db <path>]
 
-# 벡터가 없는 문서 일괄 임베딩 백필 (--reindex 옵션으로 전체 재색인)
+# 벡터가 없는 문서·메모리 일괄 임베딩 백필 (--reindex 옵션으로 전체 재색인)
 KnowledgeMcp embed [--db <path>] [--reindex]
-```
 
-> **사내 망 / MCP 제한 환경 팁:** 외부 API 수집(`collect`)이 막힌 환경에서는 사내 마크다운 ADR/문서 폴더만 `import-notes`로 적재해 로컬 전용 지식 베이스로 활용할 수 있습니다.
-
----
-
-## MCP Tools (5종)
-
-| Tool 이름 | 입력 파라미터 | 설명 |
-| :--- | :--- | :--- |
-| `search_tech_radar` | `query`, `kind?`, `limit=5` (최대 10) | FTS5 + `sqlite-vec` 하이브리드 RRF 검색 후 ID와 240자 이내 요약 목록 반환(본문 제외) |
-| `get_item` | `id`, `section?` | 문서 본문(최대 32,000자), 헤딩 목차(`headings`), 태그, 출처 URL 반환 (`section` 지정 시 해당 `##`/`###` 섹션만 발췌) |
-| `get_recent` | `kind?`, `since_days=7`, `limit=10` | 최근 수집·저장된 항목 요약 목록을 최신순 반환 |
-| `get_architecture_note` | `topic`, `limit=5` | `kind='note'` 범위의 개인 ADR/트러블슈팅 노트 하이브리드 검색 (`topic`이 비어 있으면 최근 노트 반환) |
-| `add_note` | `title`, `body_md`, `tags?` | 의사결정·트러블슈팅 노트를 결정적 슬러그 ID로 저장하고 벡터 색인을 즉시 갱신 |
-
-허용되는 `kind` 값: `trend`, `hn`, `release`, `skill`, `note` (그 외 오타 입력 시 허용 목록 안내 예외 반환).
-
----
-
-## 소스에서 직접 빌드
-
-[.NET 11 SDK](https://dotnet.microsoft.com/download)가 필요합니다.
-
-```bash
-# 전체 단위 · sqlite-vec · ONNX · STDIO E2E 테스트 실행
+# 전체 단위 · sqlite-vec · ONNX · 9개 Tool STDIO E2E 테스트 (requires .NET 11 SDK)
 dotnet test KnowledgeMcp.sln
-
-# OS별 Self-contained Single-file 배포 빌드
-dotnet publish src/KnowledgeMcp/KnowledgeMcp.csproj -c Release -r osx-arm64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o ./dist/osx-arm64
-dotnet publish src/KnowledgeMcp/KnowledgeMcp.csproj -c Release -r win-x64   --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o ./dist/win-x64
-dotnet publish src/KnowledgeMcp/KnowledgeMcp.csproj -c Release -r linux-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o ./dist/linux-x64
 ```
 
 ## 라이선스

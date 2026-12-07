@@ -51,7 +51,17 @@ public sealed class StdioServerEndToEndTests : IDisposable
         var tools = await client.ListToolsAsync();
         var toolNames = tools.Select(static t => t.Name).OrderBy(static n => n, StringComparer.Ordinal).ToArray();
         Assert.Equal(
-            ["add_note", "get_architecture_note", "get_item", "get_recent", "search_tech_radar"],
+            [
+                "add_note",
+                "forget",
+                "get_architecture_note",
+                "get_item",
+                "get_project_context",
+                "get_recent",
+                "recall",
+                "remember",
+                "search_tech_radar"
+            ],
             toolNames);
 
         var addResult = await client.CallToolAsync(
@@ -111,6 +121,44 @@ public sealed class StdioServerEndToEndTests : IDisposable
                 ["limit"] = 5
             });
         Assert.Contains("note:로컬-knowledge-mcp-stdio-검증", ExtractText(recentResult));
+
+        var rememberResult = await client.CallToolAsync(
+            "remember",
+            new Dictionary<string, object?>
+            {
+                ["fact"] = "멀티 에이전트 간 작업 인계는 get_project_context로 조회한다.",
+                ["category"] = "handoff",
+                ["project"] = "demo-app"
+            });
+        var rememberText = ExtractText(rememberResult);
+        using var rememberJson = JsonDocument.Parse(rememberText);
+        var memoryId = rememberJson.RootElement.GetProperty("memory").GetProperty("id").GetString();
+        Assert.False(string.IsNullOrWhiteSpace(memoryId));
+
+        var contextResult = await client.CallToolAsync(
+            "get_project_context",
+            new Dictionary<string, object?>
+            {
+                ["project"] = "demo-app"
+            });
+        Assert.Contains("get_project_context로 조회한다", ExtractText(contextResult));
+
+        var recallResult = await client.CallToolAsync(
+            "recall",
+            new Dictionary<string, object?>
+            {
+                ["query"] = "작업 인계",
+                ["project"] = "demo-app"
+            });
+        Assert.Contains(memoryId!, ExtractText(recallResult));
+
+        var forgetResult = await client.CallToolAsync(
+            "forget",
+            new Dictionary<string, object?>
+            {
+                ["id"] = memoryId!
+            });
+        Assert.Contains("\"deleted\":true", ExtractText(forgetResult));
     }
 
     private static string ExtractText(CallToolResult result)

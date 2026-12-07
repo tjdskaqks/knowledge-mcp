@@ -1,0 +1,836 @@
+using System.Collections.Frozen;
+using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Text;
+using KnowledgeMcp.Storage;
+using Microsoft.Data.Sqlite;
+
+namespace KnowledgeMcp.Memory;
+
+public sealed class MemoryRepository(KnowledgeDb db)
+{
+    public const int MaxFactLength = 500;
+    public const int DefaultTransientTtlDays = 14;
+    private const double MergeDistanceThreshold = 0.08;
+    private const double ConflictDistanceThreshold = 0.22;
+    private const double VectorRecallDistanceThreshold = 0.85;
+    private const double RrfK = 60.0;
+
+    public static readonly FrozenSet<string> ValidCategories = new[]
+    {
+        "preference", "decision", "gotcha", "handoff", "todo"
+    }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
+
+    public bool VectorEnabled => db.VectorEnabled;
+
+    public static string NormalizeAndValidateCategory(string category)
+    {
+        if (string.IsNullOrWhiteSpace(category))
+        {
+            throw new ArgumentException(
+                "Category must not be empty. Expected one of: preference, decision, gotcha, handoff, todo.",
+                nameof(category));
+        }
+
+        var normalized = category.Trim().ToLowerInvariant();
+        if (!ValidCategories.Contains(normalized))
+        {
+            throw new ArgumentException(
+                $"Invalid category '{category}'. Expected one of: preference, decision, gotcha, handoff, todo.",
+                nameof(category));
+        }
+
+        return normalized;
+    }
+
+    public static string? NormalizeOptionalCategory(string? category)
+        => string.IsNullOrWhiteSpace(category) ? null : NormalizeAndValidateCategory(category);
+
+    public static string NormalizeProject(string? project)
+    {
+        if (string.IsNullOrWhiteSpace(project))
+        {
+            return "global";
+        }
+
+        var trimmed = project.Trim();
+        return string.Equals(trimmed, "global", StringComparison.OrdinalIgnoreCase)
+            ? "global"
+            : TextFormatting.Slugify(trimmed, maxLength: 48);
+    }
+
+    public async Task<RememberResult> RememberAsync(
+        string fact,
+        string category,
+        string? project = null,
+        ReadOnlyMemory<float>? embedding = null,
+        string? supersedeId = null,
+        int? ttlDays = null,
+        DateTimeOffset? nowOverride = null,
+        CancellationToken ct = default)
+    {
+        var normalizedFact = TextFormatting.CollapseWhitespace(fact);
+        if (string.IsNullOrEmpty(normalizedFact))
+        {
+            throw new ArgumentException("fact must not be empty.", nameof(fact));
+        }
+
+        if (normalizedFact.Length > MaxFactLength)
+        {
+            throw new ArgumentException(
+                $"fact exceeds {MaxFactLength} characters ({normalizedFact.Length}). Pass a concise atomic memory to remember, or use add_note for long markdown documents.",
+                nameof(fact));
+        }
+
+        var normalizedCategory = NormalizeAndValidateCategory(category);
+        var normalizedProject = NormalizeProject(project);
+        var now = nowOverride ?? DateTimeOffset.UtcNow;
+        var nowStr = KnowledgeRepository.FormatUtc(now);
+        var expiresAtStr = ComputeExpiresAt(normalizedCategory, ttlDays, now);
+
+        await using var connection = db.OpenConnection();
+        await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(ct);
+
+        await PruneExpiredCoreAsync(connection, transaction, nowStr, ct);
+
+        string? actualSupersededId = null;
+        if (!string.IsNullOrWhiteSpace(supersedeId))
+        {
+            var trimmedSupersede = supersedeId.Trim();
+            if (await DeleteMemoryCoreAsync(connection, transaction, trimmedSupersede, ct))
+            {
+                actualSupersededId = trimmedSupersede;
+            }
+        }
+
+        var exactMatch = await FindExactFactAsync(connection, transaction, normalizedProject, normalizedFact, ct);
+        if (exactMatch is not null)
+        {
+            await UpdateMemoryCoreAsync(
+                connection,
+                transaction,
+                exactMatch.Value.RowId,
+                exactMatch.Value.Id,
+                normalizedCategory,
+                normalizedFact,
+                nowStr,
+                expiresAtStr,
+                embedding,
+                ct);
+
+            await transaction.CommitAsync(ct);
+            return new RememberResult(
+                Status: "merged_duplicate",
+                Memory: new MemoryItem(exactMatch.Value.Id, normalizedProject, normalizedCategory, normalizedFact, nowStr, expiresAtStr),
+                SupersededId: actualSupersededId);
+        }
+
+        List<MemoryItem>? similarExisting = null;
+        if (db.VectorEnabled && embedding is { Length: KnowledgeDb.EmbeddingDimensions } vec)
+        {
+            var neighbors = await FindVectorNeighborsAsync(connection, transaction, vec, normalizedProject, ConflictDistanceThreshold, limit: 5, ct);
+            if (neighbors.Count > 0)
+            {
+                var closest = neighbors[0];
+                if (closest.Distance < MergeDistanceThreshold
+                    && string.Equals(closest.Item.Project, normalizedProject, StringComparison.Ordinal)
+                    && string.Equals(closest.Item.Category, normalizedCategory, StringComparison.Ordinal))
+                {
+                    await UpdateMemoryCoreAsync(
+                        connection,
+                        transaction,
+                        closest.RowId,
+                        closest.Item.Id,
+                        normalizedCategory,
+                        normalizedFact,
+                        nowStr,
+                        expiresAtStr,
+                        vec,
+                        ct);
+
+                    await transaction.CommitAsync(ct);
+                    return new RememberResult(
+                        Status: "merged_duplicate",
+                        Memory: new MemoryItem(closest.Item.Id, normalizedProject, normalizedCategory, normalizedFact, nowStr, expiresAtStr),
+                        SupersededId: actualSupersededId);
+                }
+
+                similarExisting = [.. neighbors.Select(static n => n.Item)];
+            }
+        }
+
+        var newId = $"mem:{Guid.NewGuid().ToString("N")[..12]}";
+        var insertedRowId = await InsertMemoryCoreAsync(
+            connection,
+            transaction,
+            newId,
+            normalizedProject,
+            normalizedCategory,
+            normalizedFact,
+            nowStr,
+            expiresAtStr,
+            ct);
+
+        if (db.VectorEnabled && embedding is { Length: KnowledgeDb.EmbeddingDimensions } insertVec)
+        {
+            await UpsertMemoryVectorCoreAsync(connection, transaction, insertedRowId, insertVec, ct);
+        }
+
+        await transaction.CommitAsync(ct);
+
+        var hint = similarExisting is { Count: > 0 }
+            ? "유사한 기존 기억이 존재합니다. 정책이나 상태가 변경되었다면 supersede_id로 교체하거나 forget으로 구버전을 정리하세요."
+            : null;
+
+        return new RememberResult(
+            Status: "created",
+            Memory: new MemoryItem(newId, normalizedProject, normalizedCategory, normalizedFact, nowStr, expiresAtStr),
+            SupersededId: actualSupersededId,
+            SimilarExisting: similarExisting,
+            Hint: hint);
+    }
+
+    public async Task<IReadOnlyList<MemoryItem>> RecallAsync(
+        string query,
+        ReadOnlyMemory<float>? queryEmbedding,
+        string? project = null,
+        string? category = null,
+        int limit = 5,
+        CancellationToken ct = default)
+    {
+        var validatedCategory = NormalizeOptionalCategory(category);
+        limit = Math.Clamp(limit, 1, 10);
+        if (string.IsNullOrWhiteSpace(query))
+        {
+            return [];
+        }
+
+        var scopeProject = ResolveRecallProjectFilter(project);
+        var nowStr = KnowledgeRepository.FormatUtc(DateTimeOffset.UtcNow);
+
+        await PruneExpiredAsync(nowStr, ct);
+
+        var candidateCount = Math.Max(limit * 3, 20);
+        var lexical = await SearchMemoriesLexicalAsync(query, scopeProject, validatedCategory, nowStr, candidateCount, ct);
+
+        if (!db.VectorEnabled || queryEmbedding is not { Length: KnowledgeDb.EmbeddingDimensions } vec)
+        {
+            return lexical.Count <= limit ? lexical : [.. lexical.Take(limit)];
+        }
+
+        var semantic = await SearchMemoriesVectorAsync(vec, scopeProject, validatedCategory, nowStr, candidateCount, ct);
+        if (semantic.Count == 0)
+        {
+            return lexical.Count <= limit ? lexical : [.. lexical.Take(limit)];
+        }
+
+        var scores = new Dictionary<string, (MemoryItem Item, double Score)>(StringComparer.Ordinal);
+        for (var i = 0; i < lexical.Count; i++)
+        {
+            var item = lexical[i];
+            scores[item.Id] = (item, 1.0 / (RrfK + i + 1));
+        }
+
+        for (var i = 0; i < semantic.Count; i++)
+        {
+            var item = semantic[i];
+            var rrf = 1.0 / (RrfK + i + 1);
+            scores[item.Id] = scores.TryGetValue(item.Id, out var existing)
+                ? (existing.Item, existing.Score + rrf)
+                : (item, rrf);
+        }
+
+        if (scopeProject is not null and not "global")
+        {
+            foreach (var key in scores.Keys.ToArray())
+            {
+                var entry = scores[key];
+                if (!string.Equals(entry.Item.Project, scopeProject, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                scores[key] = (entry.Item, entry.Score + 0.002);
+            }
+        }
+
+        return
+        [
+            .. scores.Values
+                .OrderByDescending(static x => x.Score)
+                .ThenByDescending(static x => x.Item.UpdatedAt, StringComparer.Ordinal)
+                .Take(limit)
+                .Select(static x => x.Item)
+        ];
+    }
+
+    public async Task<ProjectContextResult> GetProjectContextAsync(
+        string project,
+        int limitPerSection = 5,
+        CancellationToken ct = default)
+    {
+        var normalizedProject = NormalizeProject(project);
+        var limit = Math.Clamp(limitPerSection, 1, 10);
+        var nowStr = KnowledgeRepository.FormatUtc(DateTimeOffset.UtcNow);
+
+        await PruneExpiredAsync(nowStr, ct);
+
+        await using var connection = db.OpenConnection();
+        var globalPrefs = await QuerySectionAsync(
+            connection,
+            "SELECT id, project, category, fact, updated_at, expires_at FROM agent_memories WHERE project = 'global' AND (expires_at IS NULL OR expires_at > $now) ORDER BY updated_at DESC LIMIT $limit;",
+            normalizedProject,
+            nowStr,
+            limit,
+            ct);
+
+        if (string.Equals(normalizedProject, "global", StringComparison.Ordinal))
+        {
+            return new ProjectContextResult("global", globalPrefs, [], []);
+        }
+
+        var handoffs = await QuerySectionAsync(
+            connection,
+            "SELECT id, project, category, fact, updated_at, expires_at FROM agent_memories WHERE project = $project AND category IN ('handoff', 'todo') AND (expires_at IS NULL OR expires_at > $now) ORDER BY updated_at DESC LIMIT $limit;",
+            normalizedProject,
+            nowStr,
+            limit,
+            ct);
+
+        var decisions = await QuerySectionAsync(
+            connection,
+            "SELECT id, project, category, fact, updated_at, expires_at FROM agent_memories WHERE project = $project AND category IN ('decision', 'gotcha', 'preference') AND (expires_at IS NULL OR expires_at > $now) ORDER BY updated_at DESC LIMIT $limit;",
+            normalizedProject,
+            nowStr,
+            limit,
+            ct);
+
+        return new ProjectContextResult(normalizedProject, globalPrefs, handoffs, decisions);
+    }
+
+    public async Task<ForgetResult> ForgetAsync(string id, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(id))
+        {
+            return new ForgetResult(Deleted: false, Id: id);
+        }
+
+        var trimmed = id.Trim();
+        await using var connection = db.OpenConnection();
+        await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(ct);
+
+        var deleted = await DeleteMemoryCoreAsync(connection, transaction, trimmed, ct);
+        await transaction.CommitAsync(ct);
+
+        return new ForgetResult(deleted, trimmed);
+    }
+
+    public async Task<IReadOnlyList<MemoryItem>> GetMemoriesForEmbeddingAsync(
+        bool onlyMissing,
+        CancellationToken ct = default)
+    {
+        var nowStr = KnowledgeRepository.FormatUtc(DateTimeOffset.UtcNow);
+        await PruneExpiredAsync(nowStr, ct);
+
+        await using var connection = db.OpenConnection();
+        await using var cmd = connection.CreateCommand();
+        cmd.CommandText = onlyMissing && db.VectorEnabled
+            ? """
+              SELECT m.id, m.project, m.category, m.fact, m.updated_at, m.expires_at
+              FROM agent_memories m
+              LEFT JOIN agent_memories_vec v ON v.mem_rowid = m.rowid
+              WHERE v.mem_rowid IS NULL
+              ORDER BY m.updated_at DESC;
+              """
+            : """
+              SELECT m.id, m.project, m.category, m.fact, m.updated_at, m.expires_at
+              FROM agent_memories m
+              ORDER BY m.updated_at DESC;
+              """;
+
+        return await ReadMemoryItemsAsync(cmd, ct);
+    }
+
+    public async Task<int> UpsertMemoryVectorBatchAsync(
+        IEnumerable<(string MemoryId, ReadOnlyMemory<float> Embedding)> items,
+        CancellationToken ct = default)
+    {
+        if (!db.VectorEnabled)
+        {
+            return 0;
+        }
+
+        await using var connection = db.OpenConnection();
+        await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(ct);
+
+        await using var lookupCmd = connection.CreateCommand();
+        lookupCmd.Transaction = transaction;
+        lookupCmd.CommandText = "SELECT rowid FROM agent_memories WHERE id = $id LIMIT 1;";
+        var pId = lookupCmd.Parameters.Add("$id", SqliteType.Text);
+
+        var count = 0;
+        foreach (var (memoryId, embedding) in items)
+        {
+            if (embedding.Length != KnowledgeDb.EmbeddingDimensions)
+            {
+                throw new ArgumentException(
+                    $"Expected embedding length {KnowledgeDb.EmbeddingDimensions}, got {embedding.Length}.",
+                    nameof(items));
+            }
+
+            pId.Value = memoryId;
+            var scalar = await lookupCmd.ExecuteScalarAsync(ct);
+            if (scalar is null or DBNull)
+            {
+                continue;
+            }
+
+            var rowId = Convert.ToInt64(scalar, CultureInfo.InvariantCulture);
+            await UpsertMemoryVectorCoreAsync(connection, transaction, rowId, embedding, ct);
+            count++;
+        }
+
+        await transaction.CommitAsync(ct);
+        return count;
+    }
+
+    public async Task<int> MemoryCountAsync(CancellationToken ct = default)
+    {
+        await using var connection = db.OpenConnection();
+        await using var cmd = connection.CreateCommand();
+        cmd.CommandText = "SELECT COUNT(*) FROM agent_memories;";
+        var result = await cmd.ExecuteScalarAsync(ct);
+        return Convert.ToInt32(result, CultureInfo.InvariantCulture);
+    }
+
+    public async Task<int> MemoryVectorCountAsync(CancellationToken ct = default)
+    {
+        if (!db.VectorEnabled)
+        {
+            return 0;
+        }
+
+        await using var connection = db.OpenConnection();
+        await using var cmd = connection.CreateCommand();
+        cmd.CommandText = "SELECT COUNT(*) FROM agent_memories_vec;";
+        var result = await cmd.ExecuteScalarAsync(ct);
+        return Convert.ToInt32(result, CultureInfo.InvariantCulture);
+    }
+
+    private async Task PruneExpiredAsync(string nowStr, CancellationToken ct)
+    {
+        await using var connection = db.OpenConnection();
+        await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(ct);
+        await PruneExpiredCoreAsync(connection, transaction, nowStr, ct);
+        await transaction.CommitAsync(ct);
+    }
+
+    private async Task PruneExpiredCoreAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        string nowStr,
+        CancellationToken ct)
+    {
+        if (db.VectorEnabled)
+        {
+            await using var delVec = connection.CreateCommand();
+            delVec.Transaction = transaction;
+            delVec.CommandText = """
+                DELETE FROM agent_memories_vec
+                WHERE mem_rowid IN (
+                    SELECT rowid FROM agent_memories
+                    WHERE expires_at IS NOT NULL AND expires_at <= $now
+                );
+                """;
+            delVec.Parameters.AddWithValue("$now", nowStr);
+            await delVec.ExecuteNonQueryAsync(ct);
+        }
+
+        await using var delMem = connection.CreateCommand();
+        delMem.Transaction = transaction;
+        delMem.CommandText = "DELETE FROM agent_memories WHERE expires_at IS NOT NULL AND expires_at <= $now;";
+        delMem.Parameters.AddWithValue("$now", nowStr);
+        await delMem.ExecuteNonQueryAsync(ct);
+    }
+
+    private async Task<bool> DeleteMemoryCoreAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        string id,
+        CancellationToken ct)
+    {
+        if (db.VectorEnabled)
+        {
+            await using var delVec = connection.CreateCommand();
+            delVec.Transaction = transaction;
+            delVec.CommandText = """
+                DELETE FROM agent_memories_vec
+                WHERE mem_rowid IN (SELECT rowid FROM agent_memories WHERE id = $id);
+                """;
+            delVec.Parameters.AddWithValue("$id", id);
+            await delVec.ExecuteNonQueryAsync(ct);
+        }
+
+        await using var delMem = connection.CreateCommand();
+        delMem.Transaction = transaction;
+        delMem.CommandText = "DELETE FROM agent_memories WHERE id = $id;";
+        delMem.Parameters.AddWithValue("$id", id);
+        return await delMem.ExecuteNonQueryAsync(ct) > 0;
+    }
+
+    private static async Task<(long RowId, string Id)?> FindExactFactAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        string project,
+        string fact,
+        CancellationToken ct)
+    {
+        await using var cmd = connection.CreateCommand();
+        cmd.Transaction = transaction;
+        cmd.CommandText = """
+            SELECT rowid, id
+            FROM agent_memories
+            WHERE project = $project AND lower(fact) = lower($fact)
+            LIMIT 1;
+            """;
+        cmd.Parameters.AddWithValue("$project", project);
+        cmd.Parameters.AddWithValue("$fact", fact);
+
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        if (!await reader.ReadAsync(ct))
+        {
+            return null;
+        }
+
+        return (reader.GetInt64(0), reader.GetString(1));
+    }
+
+    private async Task UpdateMemoryCoreAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        long rowId,
+        string id,
+        string category,
+        string fact,
+        string updatedAt,
+        string? expiresAt,
+        ReadOnlyMemory<float>? embedding,
+        CancellationToken ct)
+    {
+        await using var cmd = connection.CreateCommand();
+        cmd.Transaction = transaction;
+        cmd.CommandText = """
+            UPDATE agent_memories
+            SET category = $category,
+                fact = $fact,
+                updated_at = $updatedAt,
+                expires_at = $expiresAt
+            WHERE id = $id;
+            """;
+        cmd.Parameters.AddWithValue("$category", category);
+        cmd.Parameters.AddWithValue("$fact", fact);
+        cmd.Parameters.AddWithValue("$updatedAt", updatedAt);
+        cmd.Parameters.AddWithValue("$expiresAt", (object?)expiresAt ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$id", id);
+        await cmd.ExecuteNonQueryAsync(ct);
+
+        if (db.VectorEnabled && embedding is { Length: KnowledgeDb.EmbeddingDimensions } vec)
+        {
+            await UpsertMemoryVectorCoreAsync(connection, transaction, rowId, vec, ct);
+        }
+    }
+
+    private static async Task<long> InsertMemoryCoreAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        string id,
+        string project,
+        string category,
+        string fact,
+        string nowStr,
+        string? expiresAt,
+        CancellationToken ct)
+    {
+        await using var cmd = connection.CreateCommand();
+        cmd.Transaction = transaction;
+        cmd.CommandText = """
+            INSERT INTO agent_memories (id, project, category, fact, created_at, updated_at, expires_at)
+            VALUES ($id, $project, $category, $fact, $createdAt, $updatedAt, $expiresAt);
+            SELECT last_insert_rowid();
+            """;
+        cmd.Parameters.AddWithValue("$id", id);
+        cmd.Parameters.AddWithValue("$project", project);
+        cmd.Parameters.AddWithValue("$category", category);
+        cmd.Parameters.AddWithValue("$fact", fact);
+        cmd.Parameters.AddWithValue("$createdAt", nowStr);
+        cmd.Parameters.AddWithValue("$updatedAt", nowStr);
+        cmd.Parameters.AddWithValue("$expiresAt", (object?)expiresAt ?? DBNull.Value);
+
+        var scalar = await cmd.ExecuteScalarAsync(ct);
+        return Convert.ToInt64(scalar, CultureInfo.InvariantCulture);
+    }
+
+    private static async Task UpsertMemoryVectorCoreAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        long rowId,
+        ReadOnlyMemory<float> embedding,
+        CancellationToken ct)
+    {
+        var blob = MemoryMarshal.AsBytes(embedding.Span).ToArray();
+
+        await using var del = connection.CreateCommand();
+        del.Transaction = transaction;
+        del.CommandText = "DELETE FROM agent_memories_vec WHERE mem_rowid = $rowid;";
+        del.Parameters.Add("$rowid", SqliteType.Integer).Value = rowId;
+        await del.ExecuteNonQueryAsync(ct);
+
+        await using var ins = connection.CreateCommand();
+        ins.Transaction = transaction;
+        ins.CommandText = "INSERT INTO agent_memories_vec(mem_rowid, embedding) VALUES ($rowid, $vec);";
+        ins.Parameters.Add("$rowid", SqliteType.Integer).Value = rowId;
+        ins.Parameters.Add("$vec", SqliteType.Blob).Value = blob;
+        await ins.ExecuteNonQueryAsync(ct);
+    }
+
+    private static async Task<List<(long RowId, MemoryItem Item, double Distance)>> FindVectorNeighborsAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        ReadOnlyMemory<float> queryEmbedding,
+        string project,
+        double maxDistance,
+        int limit,
+        CancellationToken ct)
+    {
+        var blob = MemoryMarshal.AsBytes(queryEmbedding.Span).ToArray();
+        await using var cmd = connection.CreateCommand();
+        cmd.Transaction = transaction;
+        cmd.CommandText = """
+            SELECT m.rowid, m.id, m.project, m.category, m.fact, m.updated_at, m.expires_at, v.distance
+            FROM (
+                SELECT mem_rowid, distance
+                FROM agent_memories_vec
+                WHERE embedding MATCH $vec
+                  AND k = $k
+                ORDER BY distance
+            ) v
+            JOIN agent_memories m ON m.rowid = v.mem_rowid
+            WHERE v.distance < $maxDistance
+              AND m.project IN ($project, 'global')
+            ORDER BY v.distance ASC
+            LIMIT $limit;
+            """;
+        cmd.Parameters.Add("$vec", SqliteType.Blob).Value = blob;
+        cmd.Parameters.Add("$k", SqliteType.Integer).Value = Math.Max(limit * 4, 20);
+        cmd.Parameters.Add("$maxDistance", SqliteType.Real).Value = maxDistance;
+        cmd.Parameters.AddWithValue("$project", project);
+        cmd.Parameters.Add("$limit", SqliteType.Integer).Value = limit;
+
+        var list = new List<(long, MemoryItem, double)>();
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            var item = new MemoryItem(
+                Id: reader.GetString(1),
+                Project: reader.GetString(2),
+                Category: reader.GetString(3),
+                Fact: reader.GetString(4),
+                UpdatedAt: reader.GetString(5),
+                ExpiresAt: reader.IsDBNull(6) ? null : reader.GetString(6));
+            list.Add((reader.GetInt64(0), item, reader.GetDouble(7)));
+        }
+
+        return list;
+    }
+
+    private async Task<IReadOnlyList<MemoryItem>> SearchMemoriesLexicalAsync(
+        string query,
+        string? scopeProject,
+        string? category,
+        string nowStr,
+        int limit,
+        CancellationToken ct)
+    {
+        var terms = query.Trim()
+            .Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (terms.Length == 0)
+        {
+            return [];
+        }
+
+        var longTerms = terms.Where(static t => t.Length >= 3).ToArray();
+        var shortTerms = terms.Where(static t => t.Length < 3).ToArray();
+
+        await using var connection = db.OpenConnection();
+        await using var cmd = connection.CreateCommand();
+
+        if (shortTerms.Length == 0)
+        {
+            var sql = new StringBuilder("""
+                SELECT m.id, m.project, m.category, m.fact, m.updated_at, m.expires_at
+                FROM agent_memories_fts f
+                JOIN agent_memories m ON m.rowid = f.rowid
+                WHERE agent_memories_fts MATCH $fts
+                  AND (m.expires_at IS NULL OR m.expires_at > $now)
+                """);
+            cmd.Parameters.AddWithValue("$fts", KnowledgeRepository.BuildFtsPhraseExpression(longTerms));
+            cmd.Parameters.AddWithValue("$now", nowStr);
+            AppendScopeAndCategoryFilters(sql, cmd, scopeProject, category);
+            sql.Append("\nORDER BY bm25(agent_memories_fts), m.updated_at DESC\nLIMIT $limit;");
+            cmd.Parameters.Add("$limit", SqliteType.Integer).Value = limit;
+            cmd.CommandText = sql.ToString();
+        }
+        else
+        {
+            var sql = new StringBuilder("""
+                SELECT m.id, m.project, m.category, m.fact, m.updated_at, m.expires_at
+                FROM agent_memories m
+                WHERE (m.expires_at IS NULL OR m.expires_at > $now)
+                """);
+            cmd.Parameters.AddWithValue("$now", nowStr);
+
+            if (longTerms.Length > 0)
+            {
+                sql.Append("\nAND m.rowid IN (SELECT rowid FROM agent_memories_fts WHERE agent_memories_fts MATCH $fts)");
+                cmd.Parameters.AddWithValue("$fts", KnowledgeRepository.BuildFtsPhraseExpression(longTerms));
+            }
+
+            for (var i = 0; i < shortTerms.Length; i++)
+            {
+                var paramName = $"$like{i}";
+                sql.Append($"\nAND (m.fact LIKE {paramName} ESCAPE '\\' OR m.project LIKE {paramName} ESCAPE '\\' OR m.category LIKE {paramName} ESCAPE '\\')");
+                cmd.Parameters.AddWithValue(paramName, $"%{KnowledgeRepository.EscapeLike(shortTerms[i])}%");
+            }
+
+            AppendScopeAndCategoryFilters(sql, cmd, scopeProject, category);
+            sql.Append("\nORDER BY m.updated_at DESC\nLIMIT $limit;");
+            cmd.Parameters.Add("$limit", SqliteType.Integer).Value = limit;
+            cmd.CommandText = sql.ToString();
+        }
+
+        return await ReadMemoryItemsAsync(cmd, ct);
+    }
+
+    private async Task<IReadOnlyList<MemoryItem>> SearchMemoriesVectorAsync(
+        ReadOnlyMemory<float> queryEmbedding,
+        string? scopeProject,
+        string? category,
+        string nowStr,
+        int limit,
+        CancellationToken ct)
+    {
+        var fetchK = string.IsNullOrWhiteSpace(scopeProject) && string.IsNullOrWhiteSpace(category)
+            ? limit
+            : Math.Max(limit * 4, 40);
+        var blob = MemoryMarshal.AsBytes(queryEmbedding.Span).ToArray();
+
+        await using var connection = db.OpenConnection();
+        await using var cmd = connection.CreateCommand();
+        var sql = new StringBuilder("""
+            SELECT m.id, m.project, m.category, m.fact, m.updated_at, m.expires_at
+            FROM (
+                SELECT mem_rowid, distance
+                FROM agent_memories_vec
+                WHERE embedding MATCH $vec
+                  AND k = $k
+                ORDER BY distance
+            ) v
+            JOIN agent_memories m ON m.rowid = v.mem_rowid
+            WHERE v.distance < $maxDistance
+              AND (m.expires_at IS NULL OR m.expires_at > $now)
+            """);
+
+        cmd.Parameters.Add("$vec", SqliteType.Blob).Value = blob;
+        cmd.Parameters.Add("$k", SqliteType.Integer).Value = fetchK;
+        cmd.Parameters.Add("$maxDistance", SqliteType.Real).Value = VectorRecallDistanceThreshold;
+        cmd.Parameters.AddWithValue("$now", nowStr);
+        AppendScopeAndCategoryFilters(sql, cmd, scopeProject, category);
+        sql.Append("\nORDER BY v.distance ASC\nLIMIT $limit;");
+        cmd.Parameters.Add("$limit", SqliteType.Integer).Value = limit;
+        cmd.CommandText = sql.ToString();
+
+        return await ReadMemoryItemsAsync(cmd, ct);
+    }
+
+    private static async Task<IReadOnlyList<MemoryItem>> QuerySectionAsync(
+        SqliteConnection connection,
+        string sql,
+        string project,
+        string nowStr,
+        int limit,
+        CancellationToken ct)
+    {
+        await using var cmd = connection.CreateCommand();
+        cmd.CommandText = sql;
+        cmd.Parameters.AddWithValue("$project", project);
+        cmd.Parameters.AddWithValue("$now", nowStr);
+        cmd.Parameters.Add("$limit", SqliteType.Integer).Value = limit;
+        return await ReadMemoryItemsAsync(cmd, ct);
+    }
+
+    private static async Task<IReadOnlyList<MemoryItem>> ReadMemoryItemsAsync(SqliteCommand cmd, CancellationToken ct)
+    {
+        var results = new List<MemoryItem>();
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            results.Add(new MemoryItem(
+                Id: reader.GetString(0),
+                Project: reader.GetString(1),
+                Category: reader.GetString(2),
+                Fact: reader.GetString(3),
+                UpdatedAt: reader.GetString(4),
+                ExpiresAt: reader.IsDBNull(5) ? null : reader.GetString(5)));
+        }
+
+        return results;
+    }
+
+    private static void AppendScopeAndCategoryFilters(
+        StringBuilder sql,
+        SqliteCommand cmd,
+        string? scopeProject,
+        string? category)
+    {
+        if (scopeProject is "global")
+        {
+            sql.Append("\nAND m.project = 'global'");
+        }
+        else if (!string.IsNullOrWhiteSpace(scopeProject))
+        {
+            sql.Append("\nAND m.project IN ($project, 'global')");
+            cmd.Parameters.AddWithValue("$project", scopeProject);
+        }
+
+        if (string.IsNullOrWhiteSpace(category))
+        {
+            return;
+        }
+
+        sql.Append("\nAND m.category = $category");
+        cmd.Parameters.AddWithValue("$category", category);
+    }
+
+    private static string? ResolveRecallProjectFilter(string? project)
+    {
+        if (string.IsNullOrWhiteSpace(project))
+        {
+            return null;
+        }
+
+        var trimmed = project.Trim();
+        return trimmed == "*" ? null : NormalizeProject(trimmed);
+    }
+
+    private static string? ComputeExpiresAt(string normalizedCategory, int? ttlDays, DateTimeOffset now)
+    {
+        if (ttlDays.HasValue)
+        {
+            return ttlDays.Value > 0 ? KnowledgeRepository.FormatUtc(now.AddDays(ttlDays.Value)) : null;
+        }
+
+        return normalizedCategory is "handoff" or "todo"
+            ? KnowledgeRepository.FormatUtc(now.AddDays(DefaultTransientTtlDays))
+            : null;
+    }
+}

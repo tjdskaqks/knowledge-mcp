@@ -104,6 +104,45 @@ public sealed class KnowledgeDb : IDisposable
                 INSERT INTO knowledge_fts(rowid, title, one_line_summary, tags, body_md)
                 VALUES (new.rowid, new.title, new.one_line_summary, new.tags, new.body_md);
             END;
+
+            CREATE TABLE IF NOT EXISTS agent_memories (
+                id TEXT PRIMARY KEY,
+                project TEXT NOT NULL,
+                category TEXT NOT NULL,
+                fact TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                expires_at TEXT
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_agent_memories_proj_cat_updated
+                ON agent_memories(project, category, updated_at DESC);
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS agent_memories_fts USING fts5(
+                project,
+                category,
+                fact,
+                content='agent_memories',
+                content_rowid='rowid',
+                tokenize='trigram'
+            );
+
+            CREATE TRIGGER IF NOT EXISTS agent_memories_ai AFTER INSERT ON agent_memories BEGIN
+                INSERT INTO agent_memories_fts(rowid, project, category, fact)
+                VALUES (new.rowid, new.project, new.category, new.fact);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS agent_memories_ad AFTER DELETE ON agent_memories BEGIN
+                INSERT INTO agent_memories_fts(agent_memories_fts, rowid, project, category, fact)
+                VALUES ('delete', old.rowid, old.project, old.category, old.fact);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS agent_memories_au AFTER UPDATE ON agent_memories BEGIN
+                INSERT INTO agent_memories_fts(agent_memories_fts, rowid, project, category, fact)
+                VALUES ('delete', old.rowid, old.project, old.category, old.fact);
+                INSERT INTO agent_memories_fts(rowid, project, category, fact)
+                VALUES (new.rowid, new.project, new.category, new.fact);
+            END;
             """;
         cmd.ExecuteNonQuery();
 
@@ -117,6 +156,11 @@ public sealed class KnowledgeDb : IDisposable
         vecCmd.CommandText = $"""
             CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_vec USING vec0(
                 doc_rowid INTEGER PRIMARY KEY,
+                embedding float[{EmbeddingDimensions}] distance_metric=cosine
+            );
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS agent_memories_vec USING vec0(
+                mem_rowid INTEGER PRIMARY KEY,
                 embedding float[{EmbeddingDimensions}] distance_metric=cosine
             );
             """;

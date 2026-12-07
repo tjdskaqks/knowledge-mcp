@@ -4,6 +4,7 @@ using System.Text.Json;
 using KnowledgeMcp.Collectors;
 using KnowledgeMcp.Embeddings;
 using KnowledgeMcp.Mcp;
+using KnowledgeMcp.Memory;
 using KnowledgeMcp.Serialization;
 using KnowledgeMcp.Storage;
 using Microsoft.Extensions.DependencyInjection;
@@ -33,6 +34,7 @@ static async Task<int> RunServeAsync(string dbPath)
 {
     using var db = KnowledgeDb.Initialize(dbPath);
     var repository = new KnowledgeRepository(db);
+    var memoryRepository = new MemoryRepository(db);
     using var embedder = TryCreateLocalEmbedder(db);
 
     var builder = Host.CreateEmptyApplicationBuilder(settings: null);
@@ -50,6 +52,7 @@ static async Task<int> RunServeAsync(string dbPath)
 
     builder.Services.AddSingleton(db);
     builder.Services.AddSingleton(repository);
+    builder.Services.AddSingleton(memoryRepository);
     if (embedder is not null)
     {
         builder.Services.AddSingleton<IEmbeddingProvider>(embedder);
@@ -65,7 +68,8 @@ static async Task<int> RunServeAsync(string dbPath)
             };
         })
         .WithStdioServerTransport()
-        .WithTools<KnowledgeTools>(toolJsonOptions);
+        .WithTools<KnowledgeTools>(toolJsonOptions)
+        .WithTools<MemoryTools>(toolJsonOptions);
 
     await builder.Build().RunAsync();
     return 0;
@@ -175,13 +179,46 @@ static async Task<int> RunEmbedAsync(string dbPath, bool reindex)
     }
 
     var repository = new KnowledgeRepository(db);
+    var memoryRepository = new MemoryRepository(db);
     var targets = await repository.GetDocumentsForEmbeddingAsync(onlyMissing: !reindex);
-    var embedded = await EmbedDocumentsAsync(db, repository, targets);
+    var embeddedDocs = await EmbedDocumentsAsync(db, repository, targets);
+
+    var memoryTargets = await memoryRepository.GetMemoriesForEmbeddingAsync(onlyMissing: !reindex);
+    var embeddedMemories = await EmbedMemoriesAsync(db, memoryRepository, memoryTargets);
+
     var totalDocs = await repository.CountAsync();
     var totalVectors = await repository.VectorCountAsync();
+    var totalMemories = await memoryRepository.MemoryCountAsync();
+    var totalMemoryVectors = await memoryRepository.MemoryVectorCountAsync();
 
-    Console.WriteLine($"[Embed] embedded={embedded}, vectors={totalVectors}/{totalDocs}, reindex={reindex}, db={db.DbPath}");
+    Console.WriteLine($"[Embed] docs={embeddedDocs} ({totalVectors}/{totalDocs}), memories={embeddedMemories} ({totalMemoryVectors}/{totalMemories}), reindex={reindex}, db={db.DbPath}");
     return 0;
+}
+
+static async Task<int> EmbedMemoriesAsync(
+    KnowledgeDb db,
+    MemoryRepository repository,
+    IReadOnlyList<MemoryItem> memories)
+{
+    if (memories.Count == 0)
+    {
+        return 0;
+    }
+
+    using var embedder = TryCreateLocalEmbedder(db);
+    if (embedder is null)
+    {
+        return 0;
+    }
+
+    var batch = new List<(string MemoryId, ReadOnlyMemory<float> Embedding)>(memories.Count);
+    foreach (var memory in memories)
+    {
+        var vec = await embedder.EmbedPassageAsync($"[{memory.Project}/{memory.Category}] {memory.Fact}");
+        batch.Add((memory.Id, vec));
+    }
+
+    return await repository.UpsertMemoryVectorBatchAsync(batch);
 }
 
 static async Task EmbedMissingVectorsAsync(KnowledgeDb db, KnowledgeRepository repository)

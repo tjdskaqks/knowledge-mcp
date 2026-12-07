@@ -1,0 +1,26 @@
+namespace KnowledgeMcp.Memory;
+
+public sealed record MemoryItem(
+    string Id,
+    string Project,
+    string Category,
+    string Fact,
+    string UpdatedAt,
+    string? ExpiresAt = null);
+
+public sealed record RememberResult(
+    string Status,
+    MemoryItem Memory,
+    string? SupersededId = null,
+    IReadOnlyList<MemoryItem>? SimilarExisting = null,
+    string? Hint = null);
+
+public sealed record ProjectContextResult(
+    string Project,
+    IReadOnlyList<MemoryItem> GlobalPreferences,
+    IReadOnlyList<MemoryItem> ActiveHandoffsAndTodos,
+    IReadOnlyList<MemoryItem> ProjectDecisionsAndGotchas);
+
+public sealed record ForgetResult(
+    bool Deleted,
+    string Id);
