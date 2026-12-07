@@ -165,7 +165,10 @@ gemini mcp add -s user --trust knowledge "$env:USERPROFILE\.knowledge-mcp\Knowle
 장기 자율 실행(`/goal`) 시 발생하는 무샌드박스 파괴적 명령 위험, 무한 재시도·야간 토큰 폭주, 테스트 스킵(Verifier Theater), 단일 컨텍스트 $O(N^2)$ Context Rot을 결정론적으로 차단하기 위한 Antigravity 네이티브 플러그인이 저장소에 함께 포함되어 있습니다.
 
 - **설치 방법 (Windows / macOS Apple Silicon 공통)**: `plugins/solo-goal-harness` 폴더를 `~/.gemini/config/plugins/solo-goal-harness`로 복사하면 재시작 없이 즉시 로드됩니다.
-- **포함 구성**: `hooks.json`(`PreToolUse` 방화벽·안티스킵 게이트, `PostToolUse`/`PreInvocation` 서킷 브레이커, `Stop` 원장·테스트 검증 게이트), `scripts/goal_guard.py`(외부 의존성 0개 Python 3 훅 엔진 + `.agents/goal-ledger.json` CLI), `skills/goal-harness/SKILL.md`(서브에이전트 슬라이스 격리 및 `KnowledgeMcp` `slot="active-goal"` 체크포인팅 런북).
+- **스마트 기본값(`balanced` 프리셋) & 선택 옵션**:
+  - **일반 대화 세션**: 파괴적 명령은 완전 차단 대신 원클릭 확인(`force_ask`), 워크스페이스 외부 쓰기는 `allow`로 일상 작업 마찰 최소화.
+  - **활성 `/goal` 자율 세션**: 파괴적 명령·테스트 `Skip`은 `deny`, 워크스페이스·아티팩트 외부 쓰기는 `force_ask`, 동일 명령 3회 실패/연속 오류 8회/턴당 60회 호출 서킷 브레이커, `Stop` 원장·`verifyCommand` 검증 게이트 자동 적용.
+  - **원클릭 프리셋·개별 토글**: `python ./scripts/goal_guard.py config --preset <balanced|strict|permissive>` 또는 `--set antiTestSkip=force_ask stopVerify=false maxIdenticalFailures=0`로 트레이드오프 항목을 언제든 선택·해제할 수 있습니다(상세 옵션 표: [`plugins/solo-goal-harness/README.md`](plugins/solo-goal-harness/README.md)).
 
 ---
 
