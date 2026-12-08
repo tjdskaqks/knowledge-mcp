@@ -36,14 +36,29 @@ public sealed class StdioServerEndToEndTests : IDisposable
     [Fact]
     public async Task StdioServer_ExposesAllFiveTools_AndCompletesTwoStageLookupEndToEnd()
     {
-        var serverExe = Path.Combine(AppContext.BaseDirectory, "KnowledgeMcp.exe");
-        Assert.True(File.Exists(serverExe), $"Expected KnowledgeMcp.exe at {serverExe}");
+        var exeName = OperatingSystem.IsWindows() ? "KnowledgeMcp.exe" : "KnowledgeMcp";
+        var serverExe = Path.Combine(AppContext.BaseDirectory, exeName);
+        var serverDll = Path.Combine(AppContext.BaseDirectory, "KnowledgeMcp.dll");
+
+        string command;
+        IList<string> arguments;
+        if (File.Exists(serverExe))
+        {
+            command = serverExe;
+            arguments = ["serve", "--db", _dbPath];
+        }
+        else
+        {
+            Assert.True(File.Exists(serverDll), $"Expected {exeName} or KnowledgeMcp.dll at {AppContext.BaseDirectory}");
+            command = "dotnet";
+            arguments = [serverDll, "serve", "--db", _dbPath];
+        }
 
         var transport = new StdioClientTransport(new StdioClientTransportOptions
         {
             Name = "knowledge-test",
-            Command = serverExe,
-            Arguments = ["serve", "--db", _dbPath]
+            Command = command,
+            Arguments = arguments
         });
 
         await using var client = await McpClient.CreateAsync(transport);

@@ -1,0 +1,3 @@
+* text=auto
+*.sh text eol=lf
+run-py.cmd text eol=lf
