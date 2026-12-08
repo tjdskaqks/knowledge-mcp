@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            rid: linux-x64
+            vec_asset: sqlite-vec-0.1.9-loadable-linux-x86_64.tar.gz
+            vec_file: vec0.so
+            python_cmd: python3
+          - os: macos-15
+            rid: osx-arm64
+            vec_asset: sqlite-vec-0.1.9-loadable-macos-aarch64.tar.gz
+            vec_file: vec0.dylib
+            python_cmd: python3
+          - os: windows-latest
+            rid: win-x64
+            vec_asset: sqlite-vec-0.1.9-loadable-windows-x86_64.tar.gz
+            vec_file: vec0.dll
+            python_cmd: python
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup .NET 11
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '11.0.x'
+
+      - name: Download sqlite-vec (${{ matrix.rid }})
+        shell: bash
+        run: |
+          mkdir -p staging native
+          curl -fSL "https://github.com/asg017/sqlite-vec/releases/download/v0.1.9/${{ matrix.vec_asset }}" -o vec.tar.gz
+          tar -xzf vec.tar.gz -C staging
+          find staging -name "${{ matrix.vec_file }}" -exec cp {} "./native/${{ matrix.vec_file }}" \;
+
+      - name: Build & Test .NET Solution
+        shell: bash
+        env:
+          KNOWLEDGE_MCP_VEC_DLL: ${{ github.workspace }}/native/${{ matrix.vec_file }}
+        run: |
+          dotnet build KnowledgeMcp.sln -c Release --nologo
+          dotnet test KnowledgeMcp.sln -c Release --no-build --nologo --verbosity normal
+
+      - name: Test Solo Goal Harness Plugin (Python)
+        shell: bash
+        run: |
+          ${{ matrix.python_cmd }} -m unittest discover -s plugins/solo-goal-harness/scripts -p "test_*.py" -v

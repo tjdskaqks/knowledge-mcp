@@ -1,0 +1,34 @@
+{
+  "name": "knowledge-mcp-marketplace",
+  "owner": {
+    "name": "tjdskaqks",
+    "url": "https://github.com/tjdskaqks/knowledge-mcp"
+  },
+  "metadata": {
+    "description": "Official Claude Code marketplace for KnowledgeMcp and Solo Goal Harness — deterministic blast-radius firewall, circuit breaker, stop-hook verifier, TDD slice, and compound memory skills.",
+    "version": "2.0.0"
+  },
+  "plugins": [
+    {
+      "name": "solo-goal-harness",
+      "source": "./plugins/solo-goal-harness",
+      "description": "Universal autonomous goal harness (Antigravity + Claude Code + Gemini CLI + Codex CLI): ledger tracking, session compaction recovery, blast-radius firewall, loop circuit breaker, stop verification, TDD slice, and compound memory.",
+      "version": "2.0.0",
+      "author": {
+        "name": "tjdskaqks"
+      },
+      "homepage": "https://github.com/tjdskaqks/knowledge-mcp",
+      "repository": "https://github.com/tjdskaqks/knowledge-mcp",
+      "license": "MIT",
+      "keywords": [
+        "mcp",
+        "memory",
+        "goal-harness",
+        "tdd",
+        "autonomous-agent",
+        "claude-code",
+        "antigravity"
+      ]
+    }
+  ]
+}

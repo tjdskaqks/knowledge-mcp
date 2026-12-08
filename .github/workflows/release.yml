@@ -7,15 +7,43 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v1.0.0)'
+        description: 'Release tag (e.g. v2.0.0)'
         required: true
-        default: 'v1.0.0'
+        default: 'v2.0.0'
 
 permissions:
   contents: write
 
 jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup .NET 11
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '11.0.x'
+
+      - name: Download sqlite-vec (linux-x64)
+        shell: bash
+        run: |
+          mkdir -p staging native
+          curl -fSL "https://github.com/asg017/sqlite-vec/releases/download/v0.1.9/sqlite-vec-0.1.9-loadable-linux-x86_64.tar.gz" -o vec.tar.gz
+          tar -xzf vec.tar.gz -C staging
+          find staging -name "vec0.so" -exec cp {} ./native/vec0.so \;
+
+      - name: Run .NET & Plugin Test Suites
+        shell: bash
+        env:
+          KNOWLEDGE_MCP_VEC_DLL: ${{ github.workspace }}/native/vec0.so
+        run: |
+          dotnet test KnowledgeMcp.sln -c Release --nologo
+          python3 -m unittest discover -s plugins/solo-goal-harness/scripts -p "test_*.py" -v
+
   build:
+    needs: verify
     strategy:
       fail-fast: false
       matrix:
@@ -33,6 +61,11 @@ jobs:
           - os: ubuntu-latest
             rid: linux-x64
             vec_asset: sqlite-vec-0.1.9-loadable-linux-x86_64.tar.gz
+            vec_file: vec0.so
+            archive_ext: tar.gz
+          - os: ubuntu-latest
+            rid: linux-arm64
+            vec_asset: sqlite-vec-0.1.9-loadable-linux-aarch64.tar.gz
             vec_file: vec0.so
             archive_ext: tar.gz
 
@@ -67,6 +100,9 @@ jobs:
             -o publish/${{ matrix.rid }}
           cp ./${{ matrix.vec_file }} publish/${{ matrix.rid }}/${{ matrix.vec_file }}
           rm -f publish/${{ matrix.rid }}/*.pdb
+          mkdir -p publish/${{ matrix.rid }}/plugins
+          cp -r plugins/solo-goal-harness publish/${{ matrix.rid }}/plugins/
+          cp README.md README.ko.md LICENSE publish/${{ matrix.rid }}/
 
       - name: Ad-hoc sign macOS binary
         if: matrix.rid == 'osx-arm64'
@@ -85,6 +121,7 @@ jobs:
             pwsh -Command "Compress-Archive -Path 'publish/${{ matrix.rid }}/*' -DestinationPath 'artifacts/knowledge-mcp-${TAG}-${{ matrix.rid }}.zip' -Force"
           else
             chmod +x publish/${{ matrix.rid }}/KnowledgeMcp || true
+            chmod +x publish/${{ matrix.rid }}/plugins/solo-goal-harness/scripts/run-py.cmd || true
             tar -czf "artifacts/knowledge-mcp-${TAG}-${{ matrix.rid }}.tar.gz" -C "publish/${{ matrix.rid }}" .
           fi
 

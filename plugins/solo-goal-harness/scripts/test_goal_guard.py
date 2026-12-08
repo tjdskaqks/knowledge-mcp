@@ -579,6 +579,157 @@ class GoalGuardTests(unittest.TestCase):
         ledger = json.loads((self.workspace / ".agents" / "goal-ledger.json").read_text(encoding="utf-8"))
         self.assertEqual(ledger["status"], "cancelled")
 
+    def test_claude_code_snake_case_hooks_pretool_edit_and_stop(self) -> None:
+        # Interactive Claude Code Bash destructive command -> hookSpecificOutput.permissionDecision == "ask"
+        cc_interactive = self._run_hook(
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": "cc-owner-1",
+                "cwd": str(self.workspace),
+                "tool_name": "Bash",
+                "tool_input": {"command": "git reset --hard HEAD~1"},
+            }
+        )
+        self.assertEqual(
+            cc_interactive.get("hookSpecificOutput", {}).get("permissionDecision"),
+            "ask",
+        )
+
+        # Active goal with owner session binding
+        self._init_active_goal("--session-id", "cc-owner-1")
+
+        # Active goal Bash destructive command -> "deny"
+        cc_active = self._run_hook(
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": "cc-owner-1",
+                "cwd": str(self.workspace),
+                "tool_name": "Bash",
+                "tool_input": {"command": "git reset --hard HEAD~1"},
+            }
+        )
+        self.assertEqual(
+            cc_active.get("hookSpecificOutput", {}).get("permissionDecision"),
+            "deny",
+        )
+
+        # Claude Code Edit adding @Disabled -> "deny"
+        cc_skip = self._run_hook(
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": "cc-owner-1",
+                "cwd": str(self.workspace),
+                "tool_name": "Edit",
+                "tool_input": {
+                    "file_path": str(self.workspace / "tests" / "OrderTest.kt"),
+                    "new_string": "@Disabled\n@Test fun shouldPay() {}",
+                },
+            }
+        )
+        self.assertEqual(
+            cc_skip.get("hookSpecificOutput", {}).get("permissionDecision"),
+            "deny",
+        )
+
+        # Claude Code Stop on owner session -> decision == "block" (not "continue"!)
+        cc_stop_owner = self._run_hook(
+            {
+                "hook_event_name": "Stop",
+                "session_id": "cc-owner-1",
+                "cwd": str(self.workspace),
+                "stop_hook_active": False,
+            }
+        )
+        self.assertEqual(cc_stop_owner.get("decision"), "block")
+
+        # Claude Code Stop on child subagent session -> allowed cleanly ({})!
+        cc_stop_subagent = self._run_hook(
+            {
+                "hook_event_name": "Stop",
+                "session_id": "cc-subagent-99",
+                "cwd": str(self.workspace),
+                "stop_hook_active": False,
+            }
+        )
+        self.assertEqual(cc_stop_subagent, {})
+
+    def test_session_start_injects_pointer_only_when_goal_active_and_respects_harness_format(self) -> None:
+        # Inactive -> zero token injection ({})
+        self.assertEqual(
+            self._run_hook({"hookEventName": "SessionStart", "conversationId": "s1", "cwd": str(self.workspace)}),
+            {},
+        )
+        self.assertEqual(
+            self._run_hook({"hook_event_name": "SessionStart", "session_id": "s1", "cwd": str(self.workspace)}),
+            {},
+        )
+
+        self._init_active_goal()
+
+        # Antigravity format -> injectSteps[0].systemMessage.systemMessage
+        agy_start = self._run_hook(
+            {"hookEventName": "SessionStart", "conversationId": "s1", "cwd": str(self.workspace)}
+        )
+        msg = agy_start["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("Build MVP", msg)
+        self.assertIn("S1", msg)
+        self.assertIn("get_project_context", msg)
+
+        # Claude Code format -> hookSpecificOutput.additionalContext
+        cc_start = self._run_hook(
+            {"hook_event_name": "SessionStart", "session_id": "s1", "cwd": str(self.workspace)}
+        )
+        ctx = cc_start["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("Build MVP", ctx)
+        self.assertIn("S1", ctx)
+
+    def test_antigravity_owner_session_isolation_does_not_trap_subagents(self) -> None:
+        self._init_active_goal("--session-id", "parent-conv")
+
+        # Subagent with different conversationId stops cleanly
+        sub_stop = self._run_hook(
+            {
+                "hookEventName": "Stop",
+                "conversationId": "child-subagent-conv",
+                "cwd": str(self.workspace),
+                "fullyIdle": True,
+                "terminationReason": "NO_TOOL_CALL",
+                "executionNum": 0,
+            }
+        )
+        self.assertEqual(sub_stop, {})
+
+        # Parent owner still gets enforced
+        parent_stop = self._run_hook(
+            {
+                "hookEventName": "Stop",
+                "conversationId": "parent-conv",
+                "cwd": str(self.workspace),
+                "fullyIdle": True,
+                "terminationReason": "NO_TOOL_CALL",
+                "executionNum": 0,
+            }
+        )
+        self.assertEqual(parent_stop.get("decision"), "continue")
+
+    def test_polyglot_run_py_cmd_executes_goal_guard(self) -> None:
+        launcher = SCRIPT_PATH.parent / "run-py.cmd"
+        self.assertTrue(launcher.is_file(), f"Missing polyglot launcher at {launcher}")
+        env = os.environ.copy()
+        env["PLUGIN_DATA"] = str(self.plugin_data)
+        payload = json.dumps(
+            {
+                "hookEventName": "PreToolUse",
+                "conversationId": "poly-1",
+                "cwd": str(self.workspace),
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "dotnet test"}},
+            }
+        ).encode("utf-8")
+        cmd = ["cmd", "/c", str(launcher)] if os.name == "nt" else ["sh", str(launcher)]
+        proc = subprocess.run(cmd, input=payload, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=15, check=False)
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr.decode("utf-8", "replace"))
+        self.assertEqual(json.loads(proc.stdout.decode("utf-8")).get("decision"), "allow")
+
 
 if __name__ == "__main__":
     unittest.main()

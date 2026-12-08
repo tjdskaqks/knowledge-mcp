@@ -1,0 +1,61 @@
+# Solo Goal Harness (`v2.0.0`)
+
+[English](README.md) | **한국어**
+
+**Antigravity**, **Claude Code**, **Gemini CLI**, **OpenAI Codex CLI**를 하나의 플러그인 패키지로 지원하는 자율 실행(`/goal`) 안전장치 및 워크플로 하네스입니다. [KnowledgeMcp](../../README.ko.md)와 함께 사용하도록 설계되었습니다.
+
+## 해결하는 문제
+
+| 자율 실행의 고질적 단점 | `solo-goal-harness` 해결 방식 |
+|---|---|
+| **거짓 완료** (테스트 깨진 채 "완료했습니다") | `Stop` 훅이 `.agents/goal-ledger.json` 미완료 슬라이스, Git 충돌 마커, `verifyCommand` 실행 결과를 결정론적으로 검증합니다. |
+| **서브에이전트 트랩** (남은 슬라이스 때문에 서브에이전트가 종료 불가) | `.agents/goal-ledger.json`에 `ownerSessionId`를 기록해 오케스트레이터 세션에만 `Stop` 게이트를 적용합니다. |
+| **컨텍스트 압축 후 기억 상실** | `SessionStart` 훅이 활성 목표가 있을 때만 경량 `.agents/goal-ledger.json` 포인터를 주입합니다(평소에는 완전 무음). |
+| **동일 오류 무한 재시도 루프** | `PostToolUse` + `PreInvocation` 회로 차단기가 동일 실패 명령 반복(기본 3회) 시 즉시 중단합니다. |
+| **테스트 우회/스킵** (`--no-verify`, `.skip`, `Skip =`) | 활성 목표 실행 중 테스트 스킵 플래그 및 스킵 코드 편집을 차단합니다. |
+| **파괴적 명령 폭발 반경** (`git reset --hard`, `rm -rf /`, `git push --force`) | `balanced` 기본 정책: 일반 대화에서는 1클릭 승인(`force_ask`/`ask`), 자율 `/goal` 실행 중에는 즉시 차단(`deny`). |
+
+## 포함 스킬 (3종)
+
+- [`goal-harness`](skills/goal-harness/SKILL.md) — 수직 슬라이스 분할, 서브에이전트 격리, `knowledge` MCP 체크포인트 오케스트레이션.
+- [`tdd-slice`](skills/tdd-slice/SKILL.md) — 테스트 스킵 없는 Red -> Green -> Refactor 수직 슬라이스 구현 규율.
+- [`compound-memory`](skills/compound-memory/SKILL.md) — 작업 전 회상(recall-first) 및 `related_files` 기반 기억 신선도 관리.
+
+## 멀티 에이전트 설치
+
+- **Antigravity**: 이 폴더를 `~/.gemini/config/plugins/solo-goal-harness`로 복사하거나 `KnowledgeMcp setup` 실행.
+- **Claude Code**:
+  ```bash
+  claude plugin marketplace add tjdskaqks/knowledge-mcp
+  claude plugin install solo-goal-harness@knowledge-mcp-marketplace
+  ```
+- **Gemini CLI**:
+  ```bash
+  gemini extensions install https://github.com/tjdskaqks/knowledge-mcp --path plugins/solo-goal-harness
+  ```
+- **Codex CLI**: `.codex-plugin/plugin.json` 또는 `skills/*`를 `~/.codex/skills/`에 복사해 사용.
+
+## 선택형 정책 프리셋 (`balanced` 기본)
+
+기본값은 좋은 쪽(`balanced`)으로 두고, 필요 시 프리셋이나 개별 키를 CLI로 손쉽게 조정할 수 있습니다:
+
+| 정책 키 | `balanced` (기본) | `strict` | `permissive` |
+|---|---|---|---|
+| `destructiveInteractive` | `force_ask` / `ask` | `deny` | `force_ask` / `ask` |
+| `destructiveGoal` | `deny` | `deny` | `force_ask` / `ask` |
+| `outsideWriteInteractive` | `allow` | `force_ask` / `ask` | `allow` |
+| `outsideWriteGoal` | `force_ask` / `ask` | `deny` | `allow` |
+| `antiTestSkip` | `true` | `true` | `false` |
+| `runVerifyOnStop` | `true` | `true` | `false` |
+| `maxIdenticalFailures` | `3` | `3` | `5` |
+
+```bash
+# 현재 적용 정책 확인
+python scripts/goal_guard.py config --show
+
+# 전역 프리셋 변경
+python scripts/goal_guard.py config --preset strict
+
+# 개별 옵션만 변경
+python scripts/goal_guard.py config --set outsideWriteGoal=deny
+```

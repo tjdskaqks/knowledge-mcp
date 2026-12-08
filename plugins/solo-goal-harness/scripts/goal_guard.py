@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """
-Solo Goal Harness — Deterministic Antigravity Lifecycle Hook Engine & Ledger CLI.
+Solo Goal Harness v2.0.0 — Universal Deterministic Hook Engine & Ledger CLI.
 
-Handles:
-  - PreToolUse   : Context-aware destructive command firewall (interactive=force_ask,
-                   active /goal=deny by default), outside-workspace write guard,
-                   repeated failing command circuit breaker, and active-goal test-skip gate.
+Supports Antigravity (camelCase protojson), Claude Code / Gemini CLI / Codex (snake_case):
+  - SessionStart : Compaction-proof lightweight pointer when .agents/goal-ledger.json is active (0 tokens when idle).
+  - PreToolUse   : Context-aware destructive command firewall (interactive=force_ask/ask, active /goal=deny),
+                   outside-workspace write guard, repeated failing command circuit breaker,
+                   and active-goal test-skip (Verifier Theater) prevention.
   - PostToolUse  : Consecutive error & command-signature failure telemetry.
   - PreInvocation: Hard runaway invocation & consecutive error circuit breaker (zero prompt bloat).
-  - Stop         : Deterministic goal-ledger slice & verifyCommand exit gate (respects subagent idle wait).
-  - CLI          : init | pass-slice | status | cancel | config for .agents/goal-ledger.json & global presets.
+  - Stop         : Session-isolated (ownerSessionId) deterministic slice & verifyCommand exit gate.
+  - CLI          : init | pass-slice | status | cancel | config.
 """
 
 from __future__ import annotations
@@ -176,7 +177,6 @@ def load_effective_options(ledger: dict[str, Any] | None) -> dict[str, Any]:
         opts = apply_overlay(opts, global_cfg)
 
     if isinstance(ledger, dict):
-        # Preserve legacy top-level threshold overrides if explicitly set in ledger
         if "maxInvocationsPerTurn" in ledger and ledger["maxInvocationsPerTurn"] is not None:
             opts["maxInvocationsPerTurn"] = int(ledger["maxInvocationsPerTurn"])
         if "maxConsecutiveErrors" in ledger and ledger["maxConsecutiveErrors"] is not None:
@@ -218,6 +218,20 @@ def save_state(conversation_id: str, state: dict[str, Any]) -> None:
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
     os.replace(tmp, path)
+
+
+def detect_harness(payload: dict[str, Any]) -> str:
+    if "hook_event_name" in payload or "tool_name" in payload or "tool_input" in payload:
+        return "claude"
+    return "antigravity"
+
+
+def get_event_name(payload: dict[str, Any]) -> str:
+    return str(payload.get("hookEventName") or payload.get("hook_event_name") or "")
+
+
+def get_session_id(payload: dict[str, Any]) -> str:
+    return str(payload.get("conversationId") or payload.get("session_id") or "")
 
 
 def resolve_workspace(payload: dict[str, Any]) -> Path | None:
@@ -295,37 +309,112 @@ def is_allowed_write_path(target_path: str, payload: dict[str, Any]) -> bool:
     return False
 
 
-def extract_written_text(tool_name: str, args: dict[str, Any]) -> str:
-    if tool_name == "write_file":
-        content = args.get("Content")
-        return content if isinstance(content, str) else ""
-    if tool_name == "edit_file":
-        chunks: list[str] = []
-        replacement = args.get("Replacement")
-        if isinstance(replacement, str):
-            chunks.append(replacement)
+def parse_tool_invocation(payload: dict[str, Any], harness: str) -> tuple[str, str, str, str]:
+    """Return normalized (kind, command, file_path, written_text)."""
+    if harness == "claude":
+        tname = str(payload.get("tool_name") or "")
+        tinput = payload.get("tool_input") or {}
+        if tname in ("Bash", "run_command"):
+            return "shell", str(tinput.get("command") or ""), "", ""
+        if tname in ("Write", "Edit", "MultiEdit"):
+            fp = str(tinput.get("file_path") or tinput.get("path") or "")
+            chunks: list[str] = []
+            for k in ("content", "new_string"):
+                v = tinput.get(k)
+                if isinstance(v, str):
+                    chunks.append(v)
+            edits = tinput.get("edits")
+            if isinstance(edits, list):
+                for ed in edits:
+                    if isinstance(ed, dict) and isinstance(ed.get("new_string"), str):
+                        chunks.append(ed["new_string"])
+            return "write", "", fp, "\n".join(chunks)
+        return "other", "", "", ""
+
+    tc = payload.get("toolCall") or {}
+    tname = str(tc.get("name") or "")
+    args = tc.get("args") or {}
+    if tname == "run_command":
+        return "shell", str(args.get("CommandLine") or ""), "", ""
+    if tname in ("write_file", "edit_file"):
+        fp = str(args.get("Path") or "")
+        chunks = []
+        for k in ("Content", "Replacement"):
+            v = args.get(k)
+            if isinstance(v, str):
+                chunks.append(v)
         edits = args.get("Edits")
         if isinstance(edits, list):
-            for edit in edits:
-                if isinstance(edit, dict) and isinstance(edit.get("Replacement"), str):
-                    chunks.append(edit["Replacement"])
-        return "\n".join(chunks)
-    return ""
+            for ed in edits:
+                if isinstance(ed, dict) and isinstance(ed.get("Replacement"), str):
+                    chunks.append(ed["Replacement"])
+        return "write", "", fp, "\n".join(chunks)
+    return "other", "", "", ""
 
 
-def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
-    tool_call = payload.get("toolCall") or {}
-    tool_name = str(tool_call.get("name") or "")
-    args = tool_call.get("args") or {}
-    conv_id = str(payload.get("conversationId") or "default")
+def format_pretool_response(harness: str, decision: str, reason: str = "") -> dict[str, Any]:
+    if harness == "claude":
+        if decision == "allow":
+            return {}
+        cc_decision = "ask" if decision == "force_ask" else decision
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": cc_decision,
+                "permissionDecisionReason": reason,
+            }
+        }
+    if decision == "allow":
+        return {"decision": "allow"}
+    return {"decision": decision, "reason": reason}
+
+
+def handle_session_start(payload: dict[str, Any], harness: str) -> dict[str, Any]:
+    workspace = resolve_workspace(payload)
+    _, ledger = load_ledger(workspace)
+    if not ledger or ledger.get("status") != "active":
+        return {}
+
+    slices = ledger.get("slices") or []
+    pending = [
+        f"{s.get('id', '?')}: {s.get('title', '')}".strip()
+        for s in slices
+        if isinstance(s, dict) and not s.get("passes", False)
+    ]
+    next_slice = pending[0] if pending else "(all slices passed — run final verify)"
+    done = len(slices) - len(pending)
+    pointer = (
+        f"[Solo Goal Harness] Active goal: {ledger.get('goal')} ({done}/{len(slices)} passed). "
+        f"Next slice: {next_slice}. Call knowledge MCP `get_project_context` to restore active checkpoint and gotchas."
+    )
+    if harness == "claude":
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "SessionStart",
+                "additionalContext": pointer,
+            }
+        }
+    return {
+        "injectSteps": [
+            {
+                "systemMessage": {
+                    "systemMessage": pointer,
+                }
+            }
+        ]
+    }
+
+
+def handle_pre_tool_use(payload: dict[str, Any], harness: str) -> dict[str, Any]:
+    kind, cmd, target_path, written = parse_tool_invocation(payload, harness)
+    conv_id = get_session_id(payload) or "default"
 
     workspace = resolve_workspace(payload)
     _, ledger = load_ledger(workspace)
     goal_active = bool(ledger and ledger.get("status") == "active")
     opts = load_effective_options(ledger)
 
-    if tool_name == "run_command":
-        cmd = str(args.get("CommandLine") or "")
+    if kind == "shell":
         destructive_action = str(opts["destructiveInGoal"] if goal_active else opts["destructiveInteractive"])
         if destructive_action != "off":
             for pattern, label in DESTRUCTIVE_COMMAND_RULES:
@@ -336,12 +425,11 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
                         if destructive_action == "deny"
                         else "의도한 작업이라면 승인 버튼으로 바로 진행할 수 있습니다."
                     )
-                    return {
-                        "decision": destructive_action,
-                        "reason": (
-                            f"[Goal Harness PreToolUse Firewall] {mode_label} 중 위험 명령 패턴({label})이 감지되었습니다. {hint}"
-                        ),
-                    }
+                    return format_pretool_response(
+                        harness,
+                        destructive_action,
+                        f"[Goal Harness PreToolUse Firewall] {mode_label} 중 위험 명령 패턴({label})이 감지되었습니다. {hint}",
+                    )
 
         max_identical = int(opts.get("maxIdenticalFailures", 3))
         if max_identical > 0 and cmd.strip():
@@ -349,55 +437,59 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
             sig = command_hash(cmd)
             failures = int(state.get("cmdFailures", {}).get(sig, 0))
             if failures >= max_identical:
-                return {
-                    "decision": "deny",
-                    "reason": (
+                return format_pretool_response(
+                    harness,
+                    "deny",
+                    (
                         f"[Goal Harness Circuit Breaker] 동일한 명령이 {failures}회 연속 실패하여 재실행을 차단했습니다. "
                         "같은 명령을 반복하지 말고 실패 원인을 진단하거나 knowledge MCP(recall)를 조회해 다른 접근법을 선택하세요."
                     ),
-                }
+                )
 
-        return {"decision": "allow"}
+        return format_pretool_response(harness, "allow")
 
-    if tool_name in ("write_file", "edit_file"):
-        target_path = str(args.get("Path") or "")
+    if kind == "write":
         outside_action = str(opts["outsideWriteInGoal"] if goal_active else opts["outsideWriteInteractive"])
         if outside_action != "allow" and not is_allowed_write_path(target_path, payload):
-            return {
-                "decision": outside_action,
-                "reason": (
-                    "[Goal Harness Workspace Boundary] 워크스페이스 및 아티팩트 폴더 외부 경로 쓰기가 감지되었습니다: "
-                    f"{target_path}"
-                ),
-            }
+            return format_pretool_response(
+                harness,
+                outside_action,
+                f"[Goal Harness Workspace Boundary] 워크스페이스 및 아티팩트 폴더 외부 경로 쓰기가 감지되었습니다: {target_path}",
+            )
 
         anti_skip_action = str(opts.get("antiTestSkip", "deny"))
         if goal_active and anti_skip_action != "off" and TEST_FILE_RE.search(target_path):
-            written = extract_written_text(tool_name, args)
             if TEST_SKIP_RE.search(written):
-                return {
-                    "decision": anti_skip_action,
-                    "reason": (
+                return format_pretool_response(
+                    harness,
+                    anti_skip_action,
+                    (
                         "[Goal Harness Anti-Skip Gate] 활성 /goal 실행 중 테스트 파일에 Skip/@Disabled/.skip 삽입이 감지되었습니다. "
                         "테스트를 비활성화하지 말고 실제 원인 코드를 수정하세요."
                     ),
-                }
+                )
 
-        return {"decision": "allow"}
+        return format_pretool_response(harness, "allow")
 
-    return {"decision": "allow"}
+    return format_pretool_response(harness, "allow")
 
 
-def handle_post_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
-    tool_call = payload.get("toolCall") or {}
-    tool_name = str(tool_call.get("name") or "")
-    if tool_name != "run_command":
+def handle_post_tool_use(payload: dict[str, Any], harness: str) -> dict[str, Any]:
+    kind, cmd, _, _ = parse_tool_invocation(payload, harness)
+    if kind != "shell":
         return {}
 
-    conv_id = str(payload.get("conversationId") or "default")
-    args = tool_call.get("args") or {}
-    cmd = str(args.get("CommandLine") or "")
-    error = str(payload.get("error") or "").strip()
+    conv_id = get_session_id(payload) or "default"
+    if harness == "claude":
+        resp = payload.get("tool_response")
+        is_err = False
+        err_text = ""
+        if isinstance(resp, dict):
+            is_err = bool(resp.get("is_error")) or int(resp.get("exit_code") or 0) != 0
+            err_text = str(resp.get("stderr") or resp.get("error") or "")
+        error = err_text.strip() if is_err else ""
+    else:
+        error = str(payload.get("error") or "").strip()
 
     state = load_state(conv_id)
     cmd_failures: dict[str, int] = dict(state.get("cmdFailures") or {})
@@ -421,7 +513,7 @@ def handle_post_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
-    conv_id = str(payload.get("conversationId") or "default")
+    conv_id = get_session_id(payload) or "default"
     invocation_num = int(payload.get("invocationNum") or 0)
     workspace = resolve_workspace(payload)
     _, ledger = load_ledger(workspace)
@@ -488,15 +580,25 @@ def check_git_conflicts(workspace: Path) -> str | None:
     return None
 
 
-def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
-    if not payload.get("fullyIdle", True):
-        return {}
-    if str(payload.get("terminationReason") or "") != "NO_TOOL_CALL":
-        return {}
+def handle_stop(payload: dict[str, Any], harness: str) -> dict[str, Any]:
+    if harness == "antigravity":
+        if not payload.get("fullyIdle", True):
+            return {}
+        if str(payload.get("terminationReason") or "") != "NO_TOOL_CALL":
+            return {}
+    else:
+        if bool(payload.get("stop_hook_active", False)):
+            return {}
 
     workspace = resolve_workspace(payload)
     ledger_path, ledger = load_ledger(workspace)
     if not ledger_path or not ledger or ledger.get("status") != "active":
+        return {}
+
+    # Session isolation: never trap subagent workers or parallel chats in the same repo
+    owner_session = str(ledger.get("ownerSessionId") or "").strip()
+    incoming_session = get_session_id(payload).strip()
+    if owner_session and incoming_session and owner_session != incoming_session:
         return {}
 
     opts = load_effective_options(ledger)
@@ -507,6 +609,8 @@ def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
     if max_continuations <= 0 or int(payload.get("executionNum") or 0) >= max_continuations:
         return {}
 
+    continue_decision = "continue" if harness == "antigravity" else "block"
+
     slices = ledger.get("slices") or []
     pending = [
         f"{s.get('id', '?')}: {s.get('title', '')}".strip()
@@ -515,7 +619,7 @@ def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
     ]
     if pending:
         return {
-            "decision": "continue",
+            "decision": continue_decision,
             "reason": (
                 "[Goal Harness Stop Gate] .agents/goal-ledger.json에 미완료 슬라이스가 남아 있습니다: "
                 + "; ".join(pending)
@@ -527,7 +631,7 @@ def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
     conflicts = check_git_conflicts(workspace)
     if conflicts:
         return {
-            "decision": "continue",
+            "decision": continue_decision,
             "reason": f"[Goal Harness Stop Gate] Git 병합 충돌 파일이 남아 있습니다: {conflicts}",
         }
 
@@ -552,7 +656,7 @@ def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
                 ).strip()
                 tail = combined[-600:] if len(combined) > 600 else combined
                 return {
-                    "decision": "continue",
+                    "decision": continue_decision,
                     "reason": (
                         f"[Goal Harness Stop Gate] 최종 검증 명령({verify_cmd})이 실패했습니다 (exit {proc.returncode}).\n"
                         f"{tail}\n실패 원인을 수정하고 다시 검증한 뒤 종료하세요."
@@ -560,7 +664,7 @@ def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
                 }
         except subprocess.TimeoutExpired:
             return {
-                "decision": "continue",
+                "decision": continue_decision,
                 "reason": (
                     f"[Goal Harness Stop Gate] 최종 검증 명령({verify_cmd})이 {verify_timeout}초 내에 "
                     "완료되지 않아 타임아웃되었습니다. 빠른 검증 명령으로 조정하거나 테스트 지연을 해결하세요."
@@ -617,20 +721,23 @@ def run_hook_mode() -> int:
         except json.JSONDecodeError:
             payload = {}
 
-    event = str(payload.get("hookEventName") or "")
+    harness = detect_harness(payload)
+    event = get_event_name(payload)
     try:
-        if event == "PreToolUse":
-            response = handle_pre_tool_use(payload)
+        if event == "SessionStart":
+            response = handle_session_start(payload, harness)
+        elif event == "PreToolUse":
+            response = handle_pre_tool_use(payload, harness)
         elif event == "PostToolUse":
-            response = handle_post_tool_use(payload)
+            response = handle_post_tool_use(payload, harness)
         elif event == "PreInvocation":
             response = handle_pre_invocation(payload)
         elif event == "Stop":
-            response = handle_stop(payload)
+            response = handle_stop(payload, harness)
         else:
             response = {}
     except Exception:
-        response = {"decision": "allow"} if event == "PreToolUse" else {}
+        response = format_pretool_response(harness, "allow") if event == "PreToolUse" else {}
 
     sys.stdout.buffer.write((json.dumps(response, ensure_ascii=False) + "\n").encode("utf-8"))
     sys.stdout.buffer.flush()
@@ -646,6 +753,7 @@ def run_cli_mode(argv: list[str]) -> int:
     p_init.add_argument("--goal", required=True)
     p_init.add_argument("--verify", default="")
     p_init.add_argument("--slices", nargs="+", required=True)
+    p_init.add_argument("--session-id", default="", help="Bind Stop gate strictly to orchestrator session ID")
     p_init.add_argument("--preset", choices=sorted(PRESETS), default=None)
     p_init.add_argument("--destructive-goal", choices=("deny", "force_ask", "off"), default=None)
     p_init.add_argument("--outside-write-goal", choices=("deny", "force_ask", "allow"), default=None)
@@ -739,10 +847,11 @@ def run_cli_mode(argv: list[str]) -> int:
             options["maxConsecutiveErrors"] = ns.max_errors
 
         ledger: dict[str, Any] = {
-            "version": 1,
+            "version": 2,
             "goal": ns.goal,
             "status": "active",
             "verifyCommand": ns.verify,
+            "ownerSessionId": ns.session_id.strip() or None,
             "createdAt": utc_now_iso(),
             "verifiedAt": None,
             "slices": slices,

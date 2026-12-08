@@ -6,7 +6,9 @@ public sealed record MemoryItem(
     string Category,
     string Fact,
     string UpdatedAt,
-    string? ExpiresAt = null);
+    string? ExpiresAt = null,
+    string? RelatedFiles = null,
+    bool? IsStale = null);
 
 public sealed record RememberResult(
     string Status,

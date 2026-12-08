@@ -1,6 +1,7 @@
 ﻿using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using KnowledgeMcp.Cli;
 using KnowledgeMcp.Collectors;
 using KnowledgeMcp.Embeddings;
 using KnowledgeMcp.Mcp;
@@ -26,7 +27,10 @@ return parsed.Command switch
     "serve" => await RunServeAsync(parsed.DbPath),
     "collect" => await RunCollectAsync(parsed.DbPath),
     "import-notes" => await RunImportNotesAsync(parsed.DbPath, parsed.TargetDirectory),
+    "export-notes" => await RunExportNotesAsync(parsed.DbPath, parsed.TargetDirectory, !parsed.NotesOnly),
     "embed" => await RunEmbedAsync(parsed.DbPath, parsed.Reindex),
+    "setup" => await RunSetupCommandAsync(parsed),
+    "doctor" => await SetupService.RunDoctorAsync(parsed.DbPath),
     _ => UnknownCommand(parsed.Command)
 };
 
@@ -64,7 +68,7 @@ static async Task<int> RunServeAsync(string dbPath)
             options.ServerInfo = new Implementation
             {
                 Name = "knowledge-mcp",
-                Version = "1.2.0"
+                Version = "2.0.0"
             };
         })
         .WithStdioServerTransport()
@@ -159,6 +163,49 @@ static async Task<int> RunImportNotesAsync(string dbPath, string? targetDirector
     var vecCount = await repository.VectorCountAsync();
     Console.WriteLine($"[Import Notes] imported={notes.Count}, db_total={totalCount}, vectors={vecCount}, dir={Path.GetFullPath(targetDirectory)}, db={db.DbPath}");
     return 0;
+}
+
+static async Task<int> RunExportNotesAsync(string dbPath, string? targetDirectory, bool includeMemories)
+{
+    Console.OutputEncoding = Encoding.UTF8;
+    if (string.IsNullOrWhiteSpace(targetDirectory))
+    {
+        Console.Error.WriteLine("Missing output directory. Usage: KnowledgeMcp export-notes <out-dir> [--notes-only] [--db <path>]");
+        return 1;
+    }
+
+    using var db = KnowledgeDb.Initialize(dbPath);
+    var docsRepo = new KnowledgeRepository(db);
+    var memRepo = new MemoryRepository(db);
+    var result = await MarkdownExporter.ExportAsync(docsRepo, memRepo, targetDirectory, includeMemories);
+    Console.WriteLine($"[Export Notes] notes={result.NotesExported}, memories={result.MemoriesExported}, dir={result.OutputDirectory}");
+    return 0;
+}
+
+static async Task<int> RunSetupCommandAsync(ParsedCli parsed)
+{
+    using var http = CreateDownloadHttpClient();
+    return await SetupService.RunSetupAsync(
+        dbPath: parsed.DbPath,
+        skipModel: parsed.SkipModel,
+        forceModel: parsed.ForceModel,
+        installPlugin: !parsed.NoPlugin,
+        clientsArg: parsed.Clients,
+        dryRun: parsed.DryRun,
+        httpClient: http);
+}
+
+static HttpClient CreateDownloadHttpClient()
+{
+    var handler = new SocketsHttpHandler
+    {
+        PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+        PooledConnectionIdleTimeout = TimeSpan.FromSeconds(60)
+    };
+    return new HttpClient(handler, disposeHandler: true)
+    {
+        Timeout = TimeSpan.FromMinutes(10)
+    };
 }
 
 static async Task<int> RunEmbedAsync(string dbPath, bool reindex)
@@ -301,12 +348,15 @@ static void PrintUsage()
     Console.WriteLine("""
         Usage:
           KnowledgeMcp serve [--db <path>]
+          KnowledgeMcp setup [--db <path>] [--skip-model] [--force-model] [--no-plugin] [--clients detected|all|none|antigravity,claude,codex,gemini] [--dry-run]
+          KnowledgeMcp doctor [--db <path>]
           KnowledgeMcp collect [--db <path>]
           KnowledgeMcp import-notes <dir> [--db <path>]
+          KnowledgeMcp export-notes <out-dir> [--notes-only] [--db <path>]
           KnowledgeMcp embed [--db <path>] [--reindex]
 
         Default DB path:
-          %USERPROFILE%\.knowledge-mcp\knowledge.sqlite (or KNOWLEDGE_MCP_DB env var)
+          ~/.knowledge-mcp/knowledge.sqlite (or KNOWLEDGE_MCP_DB env var)
         """);
 }
 
@@ -315,8 +365,14 @@ static ParsedCli ParseArguments(string[] cliArgs)
     string? command = null;
     string? dbPath = null;
     string? targetDir = null;
+    string? clients = null;
     var showHelp = false;
     var reindex = false;
+    var skipModel = false;
+    var forceModel = false;
+    var noPlugin = false;
+    var dryRun = false;
+    var notesOnly = false;
 
     for (var i = 0; i < cliArgs.Length; i++)
     {
@@ -329,13 +385,35 @@ static ParsedCli ParseArguments(string[] cliArgs)
             case "--reindex":
                 reindex = true;
                 break;
+            case "--skip-model":
+                skipModel = true;
+                break;
+            case "--force-model":
+                forceModel = true;
+                break;
+            case "--no-plugin":
+                noPlugin = true;
+                break;
+            case "--dry-run":
+                dryRun = true;
+                break;
+            case "--notes-only":
+                notesOnly = true;
+                break;
             case "--db" when i + 1 < cliArgs.Length:
                 dbPath = cliArgs[++i];
+                break;
+            case "--clients" when i + 1 < cliArgs.Length:
+                clients = cliArgs[++i];
                 break;
             default:
                 if (arg.StartsWith("--db=", StringComparison.Ordinal))
                 {
                     dbPath = arg["--db=".Length..];
+                }
+                else if (arg.StartsWith("--clients=", StringComparison.Ordinal))
+                {
+                    clients = arg["--clients=".Length..];
                 }
                 else if (command is null)
                 {
@@ -371,7 +449,18 @@ static ParsedCli ParseArguments(string[] cliArgs)
             "knowledge.sqlite");
     }
 
-    return new ParsedCli(command, dbPath, targetDir, showHelp, reindex);
+    return new ParsedCli(command, dbPath, targetDir, showHelp, reindex, skipModel, forceModel, noPlugin, dryRun, notesOnly, clients);
 }
 
-internal sealed record ParsedCli(string? Command, string DbPath, string? TargetDirectory, bool ShowHelp, bool Reindex);
+internal sealed record ParsedCli(
+    string? Command,
+    string DbPath,
+    string? TargetDirectory,
+    bool ShowHelp,
+    bool Reindex,
+    bool SkipModel,
+    bool ForceModel,
+    bool NoPlugin,
+    bool DryRun,
+    bool NotesOnly,
+    string? Clients);

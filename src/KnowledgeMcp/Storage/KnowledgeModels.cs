@@ -20,7 +20,9 @@ public sealed record KnowledgeSummary(
     string Title,
     string PublishedAt,
     string OneLineSummary,
-    string Tags);
+    string Tags,
+    int EstTokens = 0,
+    IReadOnlyList<string>? Headings = null);
 
 public static class TextFormatting
 {
@@ -161,6 +163,77 @@ public static class TextFormatting
     {
         var hash = SHA256.HashData(Encoding.UTF8.GetBytes(value));
         return Convert.ToHexStringLower(hash.AsSpan(0, 6));
+    }
+
+    public static int EstimateTokens(string? text)
+        => string.IsNullOrEmpty(text) ? 0 : Math.Max(1, (text.Length + 2) / 3);
+
+    public static IReadOnlyList<string> ExtractWikiLinks(string? markdown, int maxCount = 20)
+    {
+        if (string.IsNullOrWhiteSpace(markdown) || maxCount <= 0)
+        {
+            return [];
+        }
+
+        var links = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var inCodeFence = false;
+
+        foreach (var rawLine in markdown.AsSpan().EnumerateLines())
+        {
+            var trimmed = rawLine.Trim();
+            if (IsCodeFence(trimmed))
+            {
+                inCodeFence = !inCodeFence;
+                continue;
+            }
+
+            if (inCodeFence)
+            {
+                continue;
+            }
+
+            var span = rawLine;
+            while (!span.IsEmpty)
+            {
+                var open = span.IndexOf("[[".AsSpan(), StringComparison.Ordinal);
+                if (open < 0)
+                {
+                    break;
+                }
+
+                span = span[(open + 2)..];
+                var close = span.IndexOf("]]".AsSpan(), StringComparison.Ordinal);
+                if (close < 0)
+                {
+                    break;
+                }
+
+                var target = span[..close].Trim();
+                var pipeIdx = target.IndexOf('|');
+                if (pipeIdx >= 0)
+                {
+                    target = target[..pipeIdx].Trim();
+                }
+
+                if (!target.IsEmpty && target.Length <= 120)
+                {
+                    var value = target.ToString();
+                    if (seen.Add(value))
+                    {
+                        links.Add(value);
+                        if (links.Count >= maxCount)
+                        {
+                            return links;
+                        }
+                    }
+                }
+
+                span = span[(close + 2)..];
+            }
+        }
+
+        return links;
     }
 
     public static IReadOnlyList<string> ExtractHeadings(string? markdown)

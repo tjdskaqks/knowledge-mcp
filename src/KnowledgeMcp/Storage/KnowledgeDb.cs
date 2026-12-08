@@ -112,7 +112,8 @@ public sealed class KnowledgeDb : IDisposable
                 fact TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
-                expires_at TEXT
+                expires_at TEXT,
+                related_files TEXT
             );
 
             CREATE INDEX IF NOT EXISTS idx_agent_memories_proj_cat_updated
@@ -145,6 +146,7 @@ public sealed class KnowledgeDb : IDisposable
             END;
             """;
         cmd.ExecuteNonQuery();
+        EnsureColumnExists(connection, "agent_memories", "related_files", "TEXT");
 
         if (string.IsNullOrEmpty(VecExtensionPath))
         {
@@ -166,6 +168,24 @@ public sealed class KnowledgeDb : IDisposable
             """;
         vecCmd.ExecuteNonQuery();
         VectorEnabled = true;
+    }
+
+    private static void EnsureColumnExists(SqliteConnection connection, string table, string column, string definition)
+    {
+        using var check = connection.CreateCommand();
+        check.CommandText = $"PRAGMA table_info({table});";
+        using var reader = check.ExecuteReader();
+        while (reader.Read())
+        {
+            if (string.Equals(reader.GetString(1), column, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+        }
+
+        using var alter = connection.CreateCommand();
+        alter.CommandText = $"ALTER TABLE {table} ADD COLUMN {column} {definition};";
+        alter.ExecuteNonQuery();
     }
 
     public static string GetNativeVecLibraryFileName()

@@ -1,8 +1,8 @@
 {
   "name": "solo-goal-harness",
   "displayName": "Solo Goal Harness",
-  "version": "1.1.0",
-  "description": "Deterministic PreToolUse firewall, loop circuit breaker, Stop completion verifier, and subagent slice orchestrator for unattended /goal runs.",
+  "version": "2.0.0",
+  "description": "Universal deterministic PreToolUse firewall, loop circuit breaker, SessionStart compaction recovery, Stop completion verifier, and 3-skill TDD/Memory orchestrator for Antigravity, Claude Code, Gemini CLI, and Codex.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "tjdskaqks",
@@ -12,6 +12,6 @@
   "suggestedPrompts": [
     "/goal Initialize goal-ledger slices and implement MVP with subagent TDD isolation",
     "Check current .agents/goal-ledger.json status and active checkpoints",
-    "Resume active goal from knowledge MCP checkpoint"
+    "Distill lessons learned from this session into knowledge MCP via compound-memory"
   ]
 }

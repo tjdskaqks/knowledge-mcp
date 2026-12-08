@@ -1,0 +1,10 @@
+{
+  "name": "solo-goal-harness",
+  "version": "2.0.0",
+  "description": "Autonomous goal ledger, TDD slice workflow, and compound memory skills for OpenAI Codex CLI paired with KnowledgeMcp.",
+  "skills": [
+    "skills/goal-harness",
+    "skills/tdd-slice",
+    "skills/compound-memory"
+  ]
+}

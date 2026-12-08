@@ -1,0 +1,6 @@
+{
+  "name": "solo-goal-harness",
+  "version": "2.0.0",
+  "description": "Autonomous goal harness, TDD slice workflow, and compound memory guardrails for Gemini CLI paired with KnowledgeMcp.",
+  "contextFileName": "GEMINI.md"
+}

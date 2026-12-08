@@ -1,4 +1,14 @@
 {
+  "goal-session-recovery": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python ./scripts/goal_guard.py || python3 ./scripts/goal_guard.py || py -3 ./scripts/goal_guard.py",
+        "timeout": 5
+      }
+    ]
+  },
   "goal-blast-radius-firewall": {
     "enabled": true,
     "PreToolUse": [
@@ -7,7 +17,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python ./scripts/goal_guard.py",
+            "command": "python ./scripts/goal_guard.py || python3 ./scripts/goal_guard.py || py -3 ./scripts/goal_guard.py",
             "timeout": 10
           }
         ]
@@ -22,7 +32,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python ./scripts/goal_guard.py",
+            "command": "python ./scripts/goal_guard.py || python3 ./scripts/goal_guard.py || py -3 ./scripts/goal_guard.py",
             "timeout": 5
           }
         ]
@@ -31,7 +41,7 @@
     "PreInvocation": [
       {
         "type": "command",
-        "command": "python ./scripts/goal_guard.py",
+        "command": "python ./scripts/goal_guard.py || python3 ./scripts/goal_guard.py || py -3 ./scripts/goal_guard.py",
         "timeout": 5
       }
     ]
@@ -41,7 +51,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "python ./scripts/goal_guard.py",
+        "command": "python ./scripts/goal_guard.py || python3 ./scripts/goal_guard.py || py -3 ./scripts/goal_guard.py",
         "timeout": 30
       }
     ]

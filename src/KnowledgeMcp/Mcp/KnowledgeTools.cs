@@ -15,6 +15,7 @@ public sealed record KnowledgeItemResult(
     string? Tags = null,
     string? BodyMd = null,
     IReadOnlyList<string>? Headings = null,
+    IReadOnlyList<string>? LinkedIds = null,
     string? Message = null);
 
 public sealed record AddedNoteResult(
@@ -29,12 +30,12 @@ public sealed class KnowledgeTools(KnowledgeRepository repository, IEmbeddingPro
 {
     public const int MaxItemBodyLength = 32_000;
 
-    [McpServerTool(Name = "search_tech_radar", ReadOnly = true, OpenWorld = false)]
-    [Description("로컬 IT/AI 지식 DB에서 FTS5 키워드 + sqlite-vec 시맨틱 하이브리드(RRF)로 검색해 ID와 240자 이내 한 줄 요약 목록만 반환합니다(본문 제외). 상세 본문은 필요한 항목만 get_item으로 조회하세요.")]
+    [McpServerTool(Name = "search_tech_radar", ReadOnly = true, Idempotent = true, OpenWorld = false)]
+    [Description("Hybrid FTS5 + sqlite-vec (RRF) search over the local knowledge DB. Returns compact IDs, <=240-char summaries, estTokens, and section headings preview (no full body). Use get_item(id, section?) only for needed items. Supports English, Korean, and code queries.")]
     public async Task<IReadOnlyList<KnowledgeSummary>> SearchTechRadar(
-        [Description("검색 키워드 또는 의미 질의 (한국어/영문 모두 지원)")] string query,
-        [Description("선택 필터: trend | hn | release | skill | note")] string? kind = null,
-        [Description("최대 반환 개수 (기본 5, 최대 10)")] int limit = 5,
+        [Description("Search keywords or semantic query (English, Korean, or package/symbol names)")] string query,
+        [Description("Optional filter: trend | hn | release | skill | note")] string? kind = null,
+        [Description("Max results to return (default 5, max 10)")] int limit = 5,
         CancellationToken ct = default)
     {
         var validatedKind = KnowledgeRepository.NormalizeAndValidateKind(kind);
@@ -49,11 +50,11 @@ public sealed class KnowledgeTools(KnowledgeRepository repository, IEmbeddingPro
         return await repository.SearchAsync(query, validatedKind, clamped, ct);
     }
 
-    [McpServerTool(Name = "get_item", ReadOnly = true, OpenWorld = false)]
-    [Description("search_tech_radar, get_recent, get_architecture_note로 찾은 특정 문서 ID의 마크다운 본문, 헤딩 목차(headings), 태그, 출처 URL을 반환합니다. 긴 문서에서 특정 ## 섹션만 필요하면 section 파라미터를 지정하세요.")]
+    [McpServerTool(Name = "get_item", ReadOnly = true, Idempotent = true, OpenWorld = false)]
+    [Description("Fetch markdown body (capped at 32,000 chars), headings TOC, [[wikilink]] references, tags, and source URL for a document ID. Pass section to extract only a specific ##/### section and save tokens.")]
     public async Task<KnowledgeItemResult> GetItem(
-        [Description("문서 ID (예: hn:123456, gh:owner/repo, rel:owner/repo@v1.0, note:slug)")] string id,
-        [Description("선택: 발췌할 마크다운 헤딩(##/###) 섹션명 (예: 'Breaking Changes'). 미지정 시 전체 본문 반환")] string? section = null,
+        [Description("Document ID (e.g. hn:123456, gh:owner/repo, rel:owner/repo@v1.0, note:slug)")] string id,
+        [Description("Optional markdown heading (##/###) to extract (e.g. 'Breaking Changes'). Omit for full body.")] string? section = null,
         CancellationToken ct = default)
     {
         var doc = await repository.GetByIdAsync(id, ct);
@@ -63,6 +64,7 @@ public sealed class KnowledgeTools(KnowledgeRepository repository, IEmbeddingPro
         }
 
         var headings = TextFormatting.ExtractHeadings(doc.BodyMd);
+        var links = TextFormatting.ExtractWikiLinks(doc.BodyMd);
         string? rawBody;
         string? message = null;
 
@@ -94,26 +96,27 @@ public sealed class KnowledgeTools(KnowledgeRepository repository, IEmbeddingPro
             Tags: doc.Tags,
             BodyMd: bodyMd,
             Headings: headings,
+            LinkedIds: links.Count > 0 ? links : null,
             Message: message);
     }
 
-    [McpServerTool(Name = "get_recent", ReadOnly = true, OpenWorld = false)]
-    [Description("최근 수집된 IT/AI 트렌드, 릴리스, 스킬, 노트 항목의 요약 목록을 최신순으로 반환합니다(본문 제외).")]
+    [McpServerTool(Name = "get_recent", ReadOnly = true, Idempotent = true, OpenWorld = false)]
+    [Description("List recently collected tech radar items, releases, skills, or notes in reverse chronological order with estTokens and headings preview (no full body).")]
     public Task<IReadOnlyList<KnowledgeSummary>> GetRecent(
-        [Description("선택 필터: trend | hn | release | skill | note")] string? kind = null,
-        [Description("조회 기간(일, 기본 7)")] int since_days = 7,
-        [Description("최대 반환 개수 (기본 10, 최대 10)")] int limit = 10,
+        [Description("Optional filter: trend | hn | release | skill | note")] string? kind = null,
+        [Description("Lookback window in days (default 7)")] int since_days = 7,
+        [Description("Max results to return (default 10, max 10)")] int limit = 10,
         CancellationToken ct = default)
     {
         var validatedKind = KnowledgeRepository.NormalizeAndValidateKind(kind);
         return repository.GetRecentAsync(validatedKind, Math.Max(1, since_days), Math.Clamp(limit, 1, 10), ct);
     }
 
-    [McpServerTool(Name = "get_architecture_note", ReadOnly = true, OpenWorld = false)]
-    [Description("개인 아키텍처 결정(ADR) 및 트러블슈팅 노트(kind='note') 범위에서 주제별 요약 목록과 ID를 하이브리드 검색으로 반환합니다.")]
+    [McpServerTool(Name = "get_architecture_note", ReadOnly = true, Idempotent = true, OpenWorld = false)]
+    [Description("Hybrid search scoped strictly to personal architecture decisions (ADRs) and troubleshooting notes (kind='note'). Supports English and Korean queries.")]
     public async Task<IReadOnlyList<KnowledgeSummary>> GetArchitectureNote(
-        [Description("검색할 아키텍처 주제 또는 키워드 (비어 있으면 최근 노트 반환)")] string topic,
-        [Description("최대 반환 개수 (기본 5, 최대 10)")] int limit = 5,
+        [Description("Architecture topic or keyword (leave empty to list recent notes)")] string topic,
+        [Description("Max results to return (default 5, max 10)")] int limit = 5,
         CancellationToken ct = default)
     {
         var clamped = Math.Clamp(limit, 1, 10);
@@ -132,11 +135,11 @@ public sealed class KnowledgeTools(KnowledgeRepository repository, IEmbeddingPro
     }
 
     [McpServerTool(Name = "add_note", Idempotent = true, Destructive = false, OpenWorld = false)]
-    [Description("개발 중 도출한 아키텍처 결정(ADR)이나 트러블슈팅 노트를 로컬 지식 DB(kind='note')에 즉시 영구 저장하고 벡터 색인을 갱신합니다.")]
+    [Description("Persist a long-form markdown ADR or troubleshooting note (kind='note') with a deterministic slug ID and update its local vector index. Supports [[id]] wikilinks.")]
     public async Task<AddedNoteResult> AddNote(
-        [Description("노트 제목 (결정적 슬러그 ID 생성에 사용)")] string title,
-        [Description("마크다운 본문 내용")] string body_md,
-        [Description("선택 쉼표 구분 태그 (예: adr,sqlite,dotnet)")] string? tags = null,
+        [Description("Note title (used to generate deterministic note:<slug> ID)")] string title,
+        [Description("Markdown body content (supports ##/### headings and [[id]] wikilinks)")] string body_md,
+        [Description("Optional comma-separated tags (e.g. adr,sqlite,dotnet)")] string? tags = null,
         CancellationToken ct = default)
     {
         var normalizedTitle = TextFormatting.CollapseWhitespace(title);

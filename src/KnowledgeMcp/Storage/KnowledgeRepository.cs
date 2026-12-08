@@ -292,6 +292,27 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
         ];
     }
 
+    public async Task<IReadOnlyList<KnowledgeDocument>> GetAllNotesAsync(CancellationToken ct = default)
+    {
+        await using var connection = db.OpenConnection();
+        await using var cmd = connection.CreateCommand();
+        cmd.CommandText = """
+            SELECT id, kind, title, source_url, published_at, one_line_summary, tags, body_md, collected_at
+            FROM knowledge_docs
+            WHERE kind = 'note'
+            ORDER BY id ASC;
+            """;
+
+        var docs = new List<KnowledgeDocument>();
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            docs.Add(ReadDocument(reader));
+        }
+
+        return docs;
+    }
+
     public async Task<IReadOnlyList<KnowledgeSummary>> GetRecentAsync(
         string? kind = null,
         int sinceDays = 7,
@@ -306,7 +327,7 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
         await using var connection = db.OpenConnection();
         await using var cmd = connection.CreateCommand();
         var sql = new StringBuilder("""
-            SELECT d.id, d.kind, d.title, d.published_at, d.one_line_summary, d.tags
+            SELECT d.id, d.kind, d.title, d.published_at, d.one_line_summary, d.tags, d.body_md
             FROM knowledge_docs d
             WHERE d.published_at >= $since
             """);
@@ -377,7 +398,7 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
         {
             var ftsExpr = BuildFtsPhraseExpression(longTerms);
             var sql = new StringBuilder("""
-                SELECT d.id, d.kind, d.title, d.published_at, d.one_line_summary, d.tags
+                SELECT d.id, d.kind, d.title, d.published_at, d.one_line_summary, d.tags, d.body_md
                 FROM knowledge_fts f
                 JOIN knowledge_docs d ON d.rowid = f.rowid
                 WHERE knowledge_fts MATCH $fts
@@ -392,7 +413,7 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
         else
         {
             var sql = new StringBuilder("""
-                SELECT d.id, d.kind, d.title, d.published_at, d.one_line_summary, d.tags
+                SELECT d.id, d.kind, d.title, d.published_at, d.one_line_summary, d.tags, d.body_md
                 FROM knowledge_docs d
                 WHERE 1 = 1
                 """);
@@ -439,7 +460,7 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
         await using var connection = db.OpenConnection();
         await using var cmd = connection.CreateCommand();
         var sql = new StringBuilder("""
-            SELECT d.id, d.kind, d.title, d.published_at, d.one_line_summary, d.tags
+            SELECT d.id, d.kind, d.title, d.published_at, d.one_line_summary, d.tags, d.body_md
             FROM (
                 SELECT doc_rowid, distance
                 FROM knowledge_vec
@@ -479,13 +500,24 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
         while (await reader.ReadAsync(ct))
         {
             var title = reader.GetString(2);
+            var bodyMd = reader.IsDBNull(6) ? string.Empty : reader.GetString(6);
+            var allHeadings = TextFormatting.ExtractHeadings(bodyMd);
+            IReadOnlyList<string>? previewHeadings = allHeadings.Count switch
+            {
+                0 => null,
+                <= 6 => allHeadings,
+                _ => [.. allHeadings.Take(6)]
+            };
+
             results.Add(new KnowledgeSummary(
                 Id: reader.GetString(0),
                 Kind: reader.GetString(1),
                 Title: title,
                 PublishedAt: reader.GetString(3),
                 OneLineSummary: TextFormatting.NormalizeSummary(reader.GetString(4), title),
-                Tags: reader.GetString(5)));
+                Tags: reader.GetString(5),
+                EstTokens: TextFormatting.EstimateTokens(bodyMd),
+                Headings: previewHeadings));
         }
 
         return results;
