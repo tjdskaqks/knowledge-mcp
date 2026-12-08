@@ -175,6 +175,14 @@ public sealed class V2FeaturesTests : IDisposable
         var staleContext = await tools.GetProjectContext("app");
         var staleTracked = Assert.Single(staleContext.ProjectDecisionsAndGotchas, m => m.RelatedFiles is not null);
         Assert.Equal(true, staleTracked.IsStale);
+
+        // Exact-fact duplicate merge without related_files preserves existing RelatedFiles
+        var merged = await tools.Remember(
+            "Auth uses signed HTTP-only cookies.",
+            "decision",
+            project: "app");
+        Assert.Equal("merged_duplicate", merged.Status);
+        Assert.Equal(sourceFile, merged.Memory.RelatedFiles);
     }
 
     [Fact]

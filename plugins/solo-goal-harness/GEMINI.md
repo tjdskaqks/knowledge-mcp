@@ -8,5 +8,5 @@ Pair this extension with the `knowledge` MCP server (`KnowledgeMcp`) for persist
 3. **Checkpoint & Compound Memory**:
    - Track active multi-slice runs in `.agents/goal-ledger.json` via `python "<extension_dir>/scripts/goal_guard.py" init ...` and `pass-slice ...`.
    - Overwrite a single active checkpoint slot with `remember(fact="...", category="checkpoint", project="<project>", slot="active-goal")`.
-   - Record non-obvious gotchas or architectural decisions with `remember(..., category="gotcha"|"decision", related_files=[...])` so freshness is tracked automatically.
+   - Record non-obvious gotchas or architectural decisions with `remember(..., category="gotcha"|"decision", related_files="path/to/file.cs")` (comma-separated paths) so freshness is tracked automatically.
 4. **Safety Guardrails**: Never bypass failing tests (`--no-verify`, `--skip-tests`, `.skip`) or run destructive git/shell resets (`git reset --hard`, `rm -rf /`, `git push --force`) without explicit user approval.

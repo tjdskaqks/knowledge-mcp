@@ -36,7 +36,7 @@ Pairs with two companion skills in this plugin:
 Execute **one vertical slice per fresh subagent** so build logs, stack traces, and file exploration stay out of the main context window:
 
 1. Dispatch a subagent (`invoke_subagent` in Antigravity or subagent task in Claude Code) with concise **context pointers** (file paths, ADR IDs, slice acceptance criteria, exact test command) and instruct it to follow `tdd-slice` + `compound-memory`.
-2. Have the subagent select public seams autonomously, execute Red -> Green -> verification, record any non-obvious dead-end via `remember(category="gotcha", related_files=[...])`, and return a compact summary (commit SHA + test count + changed files).
+2. Have the subagent select public seams autonomously, execute Red -> Green -> verification, record any non-obvious dead-end via `remember(category="gotcha", related_files="path/to/file.cs")`, and return a compact summary (commit SHA + test count + changed files).
 3. Stop calling tools while the subagent runs — Antigravity `/goal` natively waits at **0 token cost** until helpers report back.
 
 ## 3. Checkpoint & Compaction Recovery

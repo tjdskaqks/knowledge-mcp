@@ -186,6 +186,7 @@ public sealed class MemoryRepository(KnowledgeDb db)
         var exactMatch = await FindExactFactAsync(connection, transaction, normalizedProject, normalizedFact, ct);
         if (exactMatch is not null)
         {
+            var mergedExactFiles = normalizedFiles ?? exactMatch.Value.RelatedFiles;
             await UpdateMemoryCoreAsync(
                 connection,
                 transaction,
@@ -195,14 +196,14 @@ public sealed class MemoryRepository(KnowledgeDb db)
                 normalizedFact,
                 nowStr,
                 expiresAtStr,
-                normalizedFiles,
+                mergedExactFiles,
                 embedding,
                 ct);
 
             await transaction.CommitAsync(ct);
             return new RememberResult(
                 Status: "merged_duplicate",
-                Memory: new MemoryItem(exactMatch.Value.Id, normalizedProject, normalizedCategory, normalizedFact, nowStr, expiresAtStr, normalizedFiles, ComputeStaleFlag(normalizedFiles, nowStr)),
+                Memory: new MemoryItem(exactMatch.Value.Id, normalizedProject, normalizedCategory, normalizedFact, nowStr, expiresAtStr, mergedExactFiles, ComputeStaleFlag(mergedExactFiles, nowStr)),
                 SupersededId: actualSupersededId);
         }
 
@@ -602,7 +603,7 @@ public sealed class MemoryRepository(KnowledgeDb db)
         return scalar is null or DBNull ? null : Convert.ToInt64(scalar, CultureInfo.InvariantCulture);
     }
 
-    private static async Task<(long RowId, string Id)?> FindExactFactAsync(
+    private static async Task<(long RowId, string Id, string? RelatedFiles)?> FindExactFactAsync(
         SqliteConnection connection,
         SqliteTransaction transaction,
         string project,
@@ -612,7 +613,7 @@ public sealed class MemoryRepository(KnowledgeDb db)
         await using var cmd = connection.CreateCommand();
         cmd.Transaction = transaction;
         cmd.CommandText = """
-            SELECT rowid, id
+            SELECT rowid, id, related_files
             FROM agent_memories
             WHERE project = $project AND lower(fact) = lower($fact)
             LIMIT 1;
@@ -626,7 +627,7 @@ public sealed class MemoryRepository(KnowledgeDb db)
             return null;
         }
 
-        return (reader.GetInt64(0), reader.GetString(1));
+        return (reader.GetInt64(0), reader.GetString(1), reader.IsDBNull(2) ? null : reader.GetString(2));
     }
 
     private async Task UpdateMemoryCoreAsync(

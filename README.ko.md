@@ -57,9 +57,9 @@ irm https://raw.githubusercontent.com/tjdskaqks/knowledge-mcp/master/scripts/ins
 | **메모리 추출 추가 LLM 비용** | **₩0** (호스트 에이전트 + 로컬 ONNX) | 추가 API 호출 | 매 턴 LLM 추출 비용 | ₩0 | 실패 루프 토큰 폭주 |
 | **멀티 에이전트 동시 공유** | **Claude · Codex · Gemini · Antigravity** | Claude 중심 | API 중심 | MCP 클라이언트 | 단일 하네스 |
 | **하이브리드 검색 (FTS5+벡터+RRF)** | **지원** (`trigram` + `sqlite-vec` + E5) | 지원 | 벡터 편중 | FTS + 그래프 | 미지원 |
-| **토큰 예산 텔레메트리 & 3단계 조회** | **`est_tokens` + `headings` + `section`** | 점진적 조회 | 전체 팩트 반환 | 마크다운 조회 | Context Rot |
-| **양방향 마크다운 + `[[wikilinks]]`** | **`import-notes` / `export-notes` + `linked_ids`** | 미지원 | 미지원 | 지원 | 미지원 |
-| **코드 변경 기반 기억 신선도 감지** | **`related_files` -> `is_stale` 자동 표시** | 미지원 | 미지원 | 미지원 | 미지원 |
+| **토큰 예산 텔레메트리 & 3단계 조회** | **`estTokens` + `headings` + `section`** | 점진적 조회 | 전체 팩트 반환 | 마크다운 조회 | Context Rot |
+| **양방향 마크다운 + `[[wikilinks]]`** | **`import-notes` / `export-notes` + `linkedIds`** | 미지원 | 미지원 | 지원 | 미지원 |
+| **코드 변경 기반 기억 신선도 감지** | **`related_files` -> `isStale` 자동 표시** | 미지원 | 미지원 | 미지원 | 미지원 |
 | **결정론적 자율 실행 가드레일** | **`solo-goal-harness` 플러그인 기본 번들** | 미지원 | 미지원 | 미지원 | 거짓 완료·루프 취약 |
 
 ---
@@ -105,11 +105,11 @@ flowchart LR
 ## 핵심 기능 (`v2.0.0`)
 
 - **3단계 점진적 조회 & 토큰 예산 텔레메트리**
-  - 목록/검색 응답은 240자 요약과 함께 **`est_tokens`(추정 토큰 수)** 및 **`headings`(목차 미리보기)**를 제공해 에이전트가 본문을 열기 전에 비용과 구조를 판단할 수 있습니다.
-  - `get_item(id, section?)`은 요청한 `##`/`###` 섹션만 발췌(최대 32,000자)하고, 본문 내 `[[wikilinks]]`(코드 블록 내부 무시)를 파싱한 **`linked_ids`**를 함께 반환합니다.
+  - 목록/검색 응답은 240자 요약과 함께 **`estTokens`(추정 토큰 수)** 및 **`headings`(목차 미리보기)**를 제공해 에이전트가 본문을 열기 전에 비용과 구조를 판단할 수 있습니다.
+  - `get_item(id, section?)`은 요청한 `##`/`###` 섹션만 발췌(최대 32,000자)하고, 본문 내 `[[wikilinks]]`(코드 블록 내부 무시)를 파싱한 **`linkedIds`**를 함께 반환합니다.
 - **₩0 멀티 에이전트 공유 메모리 (`OpenMemory-Lite`)**
   - 추가 LLM 호출 없이 로컬 ONNX 코사인 거리로 **자동 중복 병합(`distance < 0.08`)** 및 **정책 충돌 힌트(`0.08..0.22`)** 제공.
-  - **코드 연동 신선도 감지(`related_files` -> `is_stale`):** `remember`에 관련 소스 파일 경로를 함께 남기면, 이후 해당 파일이 수정되었을 때 `recall`과 `get_project_context`가 자동으로 `is_stale: true`를 표시해 오래된 기억에 속는 문제를 막습니다.
+  - **코드 연동 신선도 감지(`related_files` -> `isStale`):** `remember`에 쉼표로 구분된 관련 소스 파일 경로(`related_files`)를 함께 남기면, 이후 해당 파일이 수정되었을 때 `recall`과 `get_project_context`가 자동으로 `isStale: true`를 표시해 오래된 기억에 속는 문제를 막습니다.
   - **원자적 체크포인트 슬롯:** `remember(..., category="checkpoint", slot="active-goal")`로 단일 슬롯(`mem:{project}:checkpoint:active-goal`, 기본 TTL 7일)을 중복 없이 덮어씁니다.
   - **원샷 세션 브리핑:** `get_project_context(project)` 1회 호출로 `activeCheckpoints`, 전역 선호, 활성 인계/TODO, 핵심 결정/함정을 즉시 복원합니다.
 - **양방향 평문 마크다운 볼트 (DB 락인 0%)**
@@ -182,12 +182,12 @@ gemini mcp add -s user --trust knowledge "$HOME/.knowledge-mcp/KnowledgeMcp" -- 
 | 정책 키 | `balanced` (기본) | `strict` | `permissive` |
 | :--- | :---: | :---: | :---: |
 | `destructiveInteractive` | `force_ask` / `ask` | `deny` | `force_ask` / `ask` |
-| `destructiveGoal` | `deny` | `deny` | `force_ask` / `ask` |
+| `destructiveInGoal` | `deny` | `deny` | `force_ask` / `ask` |
 | `outsideWriteInteractive` | `allow` | `force_ask` / `ask` | `allow` |
-| `outsideWriteGoal` | `force_ask` / `ask` | `deny` | `allow` |
-| `antiTestSkip` | `true` | `true` | `false` |
-| `runVerifyOnStop` | `true` | `true` | `false` |
-| `maxIdenticalFailures` | `3` | `3` | `5` |
+| `outsideWriteInGoal` | `force_ask` / `ask` | `deny` | `allow` |
+| `antiTestSkip` | `deny` | `deny` | `off` |
+| `stopVerify` | `true` | `true` | `true` |
+| `maxIdenticalFailures` | `3` | `2` | `5` |
 
 ```bash
 python plugins/solo-goal-harness/scripts/goal_guard.py config --show
@@ -201,9 +201,9 @@ python plugins/solo-goal-harness/scripts/goal_guard.py config --preset strict
 ### 지식 & 기술 레이더 (`knowledge_docs` — 5종)
 | Tool 이름 | 입력 파라미터 | 설명 |
 | :--- | :--- | :--- |
-| `search_tech_radar` | `query`, `kind?`, `limit=5` (최대 10) | FTS5 + `sqlite-vec` 하이브리드 RRF 검색 후 240자 요약, `est_tokens`, `headings` 목차 반환 |
-| `get_item` | `id`, `section?` | 본문(최대 32,000자) 또는 지정 `##`/`###` 섹션 발췌 + `headings`, 태그, URL, `[[wikilink]]` 기반 `linked_ids` 반환 |
-| `get_recent` | `kind?`, `since_days=7`, `limit=10` | 최근 수집·저장된 항목 요약 목록을 최신순 반환(`est_tokens`, `headings` 포함) |
+| `search_tech_radar` | `query`, `kind?`, `limit=5` (최대 10) | FTS5 + `sqlite-vec` 하이브리드 RRF 검색 후 240자 요약, `estTokens`, `headings` 목차 반환 |
+| `get_item` | `id`, `section?` | 본문(최대 32,000자) 또는 지정 `##`/`###` 섹션 발췌 + `headings`, 태그, URL, `[[wikilink]]` 기반 `linkedIds` 반환 |
+| `get_recent` | `kind?`, `since_days=7`, `limit=10` | 최근 수집·저장된 항목 요약 목록을 최신순 반환(`estTokens`, `headings` 포함) |
 | `get_architecture_note` | `topic`, `limit=5` | `kind='note'` 범위 개인 ADR/트러블슈팅 노트 하이브리드 검색 |
 | `add_note` | `title`, `body_md`, `tags?` | 긴 마크다운 ADR/노트를 결정적 슬러그 ID로 저장하고 벡터 색인 갱신 |
 
@@ -211,7 +211,7 @@ python plugins/solo-goal-harness/scripts/goal_guard.py config --preset strict
 | Tool 이름 | 입력 파라미터 | 설명 |
 | :--- | :--- | :--- |
 | `remember` | `fact`, `category`, `project?`, `supersede_id?`, `ttl_days?`, `slot?`, `related_files?` | 핵심 기억(최대 500자) 저장 + 벡터 중복 병합/충돌 힌트 + 원자적 `slot` 덮어쓰기 + `related_files` 신선도 추적 |
-| `recall` | `query`, `project?`, `category?`, `limit=5` | FTS5 + `sqlite-vec` 하이브리드 RRF 기억 검색(`project` + `global`) 및 `is_stale` 신선도 플래그 반환 |
+| `recall` | `query`, `project?`, `category?`, `limit=5` | FTS5 + `sqlite-vec` 하이브리드 RRF 기억 검색(`project` + `global`) 및 `isStale` 신선도 플래그 반환 |
 | `get_project_context` | `project`, `limit_per_section=5` | 원샷 세션 브리핑(`activeCheckpoints` + 전역 선호 + 활성 인계/TODO + 결정/함정) |
 | `forget` | `id` | 완료·폐기된 기억/체크포인트를 테이블과 `vec0`에서 즉시 삭제 |
 
@@ -258,8 +258,8 @@ python -m unittest discover -s plugins/solo-goal-harness/scripts -p "test_*.py" 
 
 ### `v2.0.0` — 30초 1줄 설치, 기억 신선도 감지 & 범용 멀티 에이전트 하네스
 - **1줄 설치·자가 진단(`setup` / `doctor`)**: ONNX 모델 SHA-256 검증 다운로드, Antigravity·Claude Code·Codex CLI·Gemini CLI 설정 멱등 병합(`.bak` 백업), `scripts/install.sh` 및 `scripts/install.ps1` 추가.
-- **토큰 예산 텔레메트리 & `[[wikilink]]` 그래프**: 검색/목록 요약(`KnowledgeSummary`)에 `est_tokens`·`headings` 미리보기 추가, `get_item`에 코드 블록 제외 `[[wikilink]]` 파싱 `linked_ids` 추가 (**MCP 툴 9개 유지**).
-- **코드 연동 신선도 감지**: `agent_memories`에 무중단 `related_files` 컬럼 마이그레이션 및 `recall`·`get_project_context`의 자동 `is_stale` 플래그 추가.
+- **토큰 예산 텔레메트리 & `[[wikilink]]` 그래프**: 검색/목록 요약(`KnowledgeSummary`)에 `estTokens`·`headings` 미리보기 추가, `get_item`에 코드 블록 제외 `[[wikilink]]` 파싱 `linkedIds` 추가 (**MCP 툴 9개 유지**).
+- **코드 연동 신선도 감지**: `agent_memories`에 무중단 `related_files` 컬럼 마이그레이션 및 `recall`·`get_project_context`의 자동 `isStale` 플래그 추가.
 - **양방향 마크다운 내보내기**: `KnowledgeMcp export-notes <out-dir> [--notes-only]` 추가(YAML frontmatter 노트 + 프로젝트별 메모리 마크다운).
 - **범용 `solo-goal-harness v2.0.0`**: Antigravity + Claude Code 듀얼 훅 프로토콜 자동 지원, 컴팩션 복구용 `SessionStart` 훅, `ownerSessionId` 서브에이전트 트랩 방지, `tdd-slice`·`compound-memory` 스킬 번들, Claude Code 마켓플레이스(`.claude-plugin/marketplace.json`)·Gemini CLI·Codex CLI 매니페스트 추가.
 - **크로스 OS CI, Linux ARM64 & 한/영 문서**: `ubuntu-latest`/`macos-15`/`windows-latest` CI 워크플로, `linux-arm64` 릴리스 빌드, 영문 기본 `README.md` + 한국어 `README.ko.md` 구축 (자동화 테스트 57/57 통과).

@@ -13,7 +13,7 @@ Make every completed task make the next task faster and safer—without bloating
 ## 1. Recall First (Before Editing or Planning)
 1. Call `get_project_context(project)` once at task start to restore active checkpoints, architecture decisions, and known gotchas.
 2. Call `get_architecture_note(topic)` or `search_tech_radar(query)` when touching a subsystem, library, or recurring pattern.
-3. Check the `is_stale` flag on returned memories: if a memory's `related_files` changed after `updated_at`, re-read the referenced file before trusting the old fact, then overwrite the memory slot with verified facts.
+3. Check the `isStale` flag on returned memories: if any path in `relatedFiles` changed after `updatedAt`, re-read the referenced file before trusting the old fact, then overwrite the memory slot with verified facts.
 
 ## 2. What to Save (High-Signal Only)
 Persist durable facts with `remember(...)` only when they save future turns:
@@ -22,7 +22,7 @@ Persist durable facts with `remember(...)` only when they save future turns:
 - `category: "checkpoint"` with `slot: "active-goal"` — single mutable progress pointer for multi-slice work (overwrites in place, never appends duplicate rows).
 - `category: "preference"` — durable coding style, stack constraints, or verification rules.
 
-Always pass `related_files` (relative or absolute source paths) on code-bound `decision` and `gotcha` memories so `KnowledgeMcp` can automatically detect staleness when those files change.
+Always pass `related_files` as a comma-separated string of source paths (e.g., `related_files="src/Auth.cs,src/Db.cs"`, preferably absolute paths when running outside the repo CWD) on code-bound `decision` and `gotcha` memories so `KnowledgeMcp` can automatically detect staleness when those files change.
 
 ## 3. What NOT to Save
 - Never dump raw command output, stack traces, or step-by-step chat transcripts into `remember`.

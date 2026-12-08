@@ -214,7 +214,8 @@ static async Task<int> RunEmbedAsync(string dbPath, bool reindex)
     using var db = KnowledgeDb.Initialize(dbPath);
     if (!db.VectorEnabled)
     {
-        Console.Error.WriteLine("sqlite-vec extension (vec0.dll) not found. Place vec0.dll next to KnowledgeMcp.exe.");
+        var vecLib = KnowledgeDb.GetNativeVecLibraryFileName();
+        Console.Error.WriteLine($"sqlite-vec extension ({vecLib}) not found. Place {vecLib} next to the KnowledgeMcp binary.");
         return 1;
     }
 

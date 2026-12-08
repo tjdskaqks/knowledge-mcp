@@ -42,12 +42,12 @@ The default preset is **`balanced`** (smart defaults with zero friction during i
 | Policy Key | `balanced` (Default) | `strict` | `permissive` |
 |---|---|---|---|
 | `destructiveInteractive` | `force_ask` / `ask` | `deny` | `force_ask` / `ask` |
-| `destructiveGoal` | `deny` | `deny` | `force_ask` / `ask` |
+| `destructiveInGoal` | `deny` | `deny` | `force_ask` / `ask` |
 | `outsideWriteInteractive` | `allow` | `force_ask` / `ask` | `allow` |
-| `outsideWriteGoal` | `force_ask` / `ask` | `deny` | `allow` |
-| `antiTestSkip` | `true` | `true` | `false` |
-| `runVerifyOnStop` | `true` | `true` | `false` |
-| `maxIdenticalFailures` | `3` | `3` | `5` |
+| `outsideWriteInGoal` | `force_ask` / `ask` | `deny` | `allow` |
+| `antiTestSkip` | `deny` | `deny` | `off` |
+| `stopVerify` | `true` | `true` | `true` |
+| `maxIdenticalFailures` | `3` | `2` | `5` |
 
 ```bash
 # Inspect current effective policy
@@ -57,5 +57,5 @@ python scripts/goal_guard.py config --show
 python scripts/goal_guard.py config --preset strict
 
 # Override a single option
-python scripts/goal_guard.py config --set outsideWriteGoal=deny
+python scripts/goal_guard.py config --set outsideWriteInGoal=deny
 ```

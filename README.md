@@ -57,9 +57,9 @@ KnowledgeMcp combines the best ideas from top open-source agent memory MCPs and 
 | **Extra LLM cost for memory** | **$0** (host agent + local ONNX) | Extra API calls | Extra API calls per turn | $0 | Unbounded retry burn |
 | **Cross-agent shared memory** | **Claude + Codex + Gemini + Antigravity** | Claude-focused | API-centric | MCP clients | Single harness |
 | **Hybrid search (FTS5 + Vector + RRF)** | **Yes** (`trigram` + `sqlite-vec` + E5) | Yes | Vector-heavy | FTS + graph | No |
-| **Token-budget telemetry & 3-tier read** | **`est_tokens` + `headings` + `section`** | Progressive disclosure | Full facts | Markdown notes | Context rot |
-| **Bidirectional Markdown + `[[wikilinks]]`** | **`import-notes` / `export-notes` + `linked_ids`** | No | No | Yes | No |
-| **Code-bound staleness detection** | **`related_files` -> `is_stale` flag** | No | No | No | No |
+| **Token-budget telemetry & 3-tier read** | **`estTokens` + `headings` + `section`** | Progressive disclosure | Full facts | Markdown notes | Context rot |
+| **Bidirectional Markdown + `[[wikilinks]]`** | **`import-notes` / `export-notes` + `linkedIds`** | No | No | Yes | No |
+| **Code-bound staleness detection** | **`related_files` -> `isStale` flag** | No | No | No | No |
 | **Deterministic autonomous guardrails** | **Bundled `solo-goal-harness` plugin** | No | No | No | Fragile stop loops |
 
 ---
@@ -105,11 +105,11 @@ flowchart LR
 ## Key Features (`v2.0.0`)
 
 - **3-Tier Progressive Disclosure & Token Telemetry**
-  - Search tools return concise summaries (<= 240 chars) plus **`est_tokens`** and **`headings`** previews so agents inspect cost and structure before reading full bodies.
-  - `get_item(id, section?)` fetches only the requested `##`/`###` section (32,000-char hard cap) and returns **`linked_ids`** parsed from `[[wikilinks]]` (code fences ignored).
+  - Search tools return concise summaries (<= 240 chars) plus **`estTokens`** and **`headings`** previews so agents inspect cost and structure before reading full bodies.
+  - `get_item(id, section?)` fetches only the requested `##`/`###` section (32,000-char hard cap) and returns **`linkedIds`** parsed from `[[wikilinks]]` (code fences ignored).
 - **Zero-Cost Multi-Agent Memory (`OpenMemory-Lite`)**
   - Local ONNX cosine deduplication (`distance < 0.08` auto-merges in place; `0.08..0.22` returns `conflict_hint` + `supersede_id` guidance) with **zero extra LLM calls**.
-  - **Code-Bound Freshness Tracking:** Pass `related_files` to `remember(...)`; `recall` and `get_project_context` automatically flag `is_stale: true` if any referenced file was modified after `updated_at`.
+  - **Code-Bound Freshness Tracking:** Pass comma-separated `related_files` to `remember(...)`; `recall` and `get_project_context` automatically flag `isStale: true` if any referenced file was modified after `updatedAt`.
   - **Atomic Checkpoint Slots:** `remember(..., category="checkpoint", slot="active-goal")` overwrites a single deterministic slot (`mem:{project}:checkpoint:active-goal`) with 7-day TTL.
   - **One-Shot Session Briefing:** `get_project_context(project)` restores `activeCheckpoints`, global preferences, active handoffs/todos, and project decisions/gotchas in a single call.
 - **Bidirectional Plain-Text Markdown Vault**
@@ -182,12 +182,12 @@ Included in both the repository and every release archive, [`plugins/solo-goal-h
 | Policy Key | `balanced` (Default) | `strict` | `permissive` |
 | :--- | :---: | :---: | :---: |
 | `destructiveInteractive` | `force_ask` / `ask` | `deny` | `force_ask` / `ask` |
-| `destructiveGoal` | `deny` | `deny` | `force_ask` / `ask` |
+| `destructiveInGoal` | `deny` | `deny` | `force_ask` / `ask` |
 | `outsideWriteInteractive` | `allow` | `force_ask` / `ask` | `allow` |
-| `outsideWriteGoal` | `force_ask` / `ask` | `deny` | `allow` |
-| `antiTestSkip` | `true` | `true` | `false` |
-| `runVerifyOnStop` | `true` | `true` | `false` |
-| `maxIdenticalFailures` | `3` | `3` | `5` |
+| `outsideWriteInGoal` | `force_ask` / `ask` | `deny` | `allow` |
+| `antiTestSkip` | `deny` | `deny` | `off` |
+| `stopVerify` | `true` | `true` | `true` |
+| `maxIdenticalFailures` | `3` | `2` | `5` |
 
 ```bash
 python plugins/solo-goal-harness/scripts/goal_guard.py config --show
@@ -201,9 +201,9 @@ python plugins/solo-goal-harness/scripts/goal_guard.py config --preset strict
 ### Knowledge & Tech Radar (`knowledge_docs` — 5 tools)
 | Tool | Parameters | Description |
 | :--- | :--- | :--- |
-| `search_tech_radar` | `query`, `kind?`, `limit=5` (max 10) | Hybrid FTS5 + `sqlite-vec` RRF search returning summaries (<= 240 chars), `est_tokens`, and `headings` previews |
-| `get_item` | `id`, `section?` | Returns full body (32k cap) or a single `##`/`###` section, `headings`, tags, URL, and `[[wikilink]]` `linked_ids` |
-| `get_recent` | `kind?`, `since_days=7`, `limit=10` | Lists recently collected/added summaries newest-first with `est_tokens` & `headings` |
+| `search_tech_radar` | `query`, `kind?`, `limit=5` (max 10) | Hybrid FTS5 + `sqlite-vec` RRF search returning summaries (<= 240 chars), `estTokens`, and `headings` previews |
+| `get_item` | `id`, `section?` | Returns full body (32k cap) or a single `##`/`###` section, `headings`, tags, URL, and `[[wikilink]]` `linkedIds` |
+| `get_recent` | `kind?`, `since_days=7`, `limit=10` | Lists recently collected/added summaries newest-first with `estTokens` & `headings` |
 | `get_architecture_note` | `topic`, `limit=5` | Hybrid search scoped to personal ADR / troubleshooting notes (`kind='note'`) |
 | `add_note` | `title`, `body_md`, `tags?` | Stores long-form Markdown ADRs/runbooks (deterministic slug ID) and updates vector index |
 
@@ -211,7 +211,7 @@ python plugins/solo-goal-harness/scripts/goal_guard.py config --preset strict
 | Tool | Parameters | Description |
 | :--- | :--- | :--- |
 | `remember` | `fact`, `category`, `project?`, `supersede_id?`, `ttl_days?`, `slot?`, `related_files?` | Stores concise durable facts (<= 500 chars) with local vector deduplication, conflict hints, atomic `slot` overwrite, and `related_files` staleness tracking |
-| `recall` | `query`, `project?`, `category?`, `limit=5` | Hybrid RRF memory search (`project` + `global`) with `is_stale` freshness flags |
+| `recall` | `query`, `project?`, `category?`, `limit=5` | Hybrid RRF memory search (`project` + `global`) with `isStale` freshness flags |
 | `get_project_context` | `project`, `limit_per_section=5` | One-shot session briefing: `activeCheckpoints`, global preferences, active handoffs/todos, decisions, gotchas |
 | `forget` | `id` | Deletes a memory or checkpoint from SQLite and `vec0` immediately |
 
@@ -258,8 +258,8 @@ python -m unittest discover -s plugins/solo-goal-harness/scripts -p "test_*.py" 
 
 ### `v2.0.0` — Zero-Friction Onboarding, Freshness & Universal Multi-Agent Harness
 - **1-Command Install & Self-Diagnostics**: Added `KnowledgeMcp setup` (SHA-256 verified ONNX download, idempotent MCP client mergers for Antigravity/Claude/Codex/Gemini with `.bak` backups), `KnowledgeMcp doctor`, `scripts/install.sh`, and `scripts/install.ps1`.
-- **Token-Budget Telemetry & `[[wikilink]]` Graph**: Added `est_tokens` and `headings` previews to search/list summaries (`KnowledgeSummary`) and `linked_ids` extraction (code-fence safe) to `get_item` — keeping exactly **9 MCP tools** (zero tool bloat).
-- **Code-Bound Staleness Detection**: Added zero-downtime `related_files` migration on `agent_memories` with automatic `is_stale` detection in `recall` and `get_project_context`.
+- **Token-Budget Telemetry & `[[wikilink]]` Graph**: Added `estTokens` and `headings` previews to search/list summaries (`KnowledgeSummary`) and `linkedIds` extraction (code-fence safe) to `get_item` — keeping exactly **9 MCP tools** (zero tool bloat).
+- **Code-Bound Staleness Detection**: Added zero-downtime `related_files` migration on `agent_memories` with automatic `isStale` detection in `recall` and `get_project_context`.
 - **Bidirectional Markdown Export**: Added `KnowledgeMcp export-notes <out-dir> [--notes-only]` (YAML frontmatter notes + per-project memory Markdown).
 - **Universal `solo-goal-harness v2.0.0`**: Upgraded `goal_guard.py` for dual Antigravity + Claude Code hook contracts, added compaction-proof `SessionStart` recovery, fixed subagent stop-hook traps via `ownerSessionId`, bundled `tdd-slice` & `compound-memory` skills, and added Claude Code marketplace (`.claude-plugin/marketplace.json`), Gemini CLI (`gemini-extension.json`), and Codex CLI (`.codex-plugin/plugin.json`) manifests.
 - **CI, Linux ARM64 & Bilingual Docs**: Added cross-OS GitHub Actions CI (`ubuntu-latest`, `macos-15`, `windows-latest`), `linux-arm64` release builds, English-first `README.md` + Korean `README.ko.md` (57 total automated tests: 43 .NET + 14 Python).
