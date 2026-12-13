@@ -72,7 +72,9 @@ public sealed class KnowledgeDb : IDisposable
                 one_line_summary TEXT NOT NULL,
                 tags TEXT NOT NULL,
                 body_md TEXT NOT NULL,
-                collected_at TEXT NOT NULL
+                collected_at TEXT NOT NULL,
+                est_tokens INTEGER NOT NULL DEFAULT 0,
+                headings_preview TEXT
             );
 
             CREATE INDEX IF NOT EXISTS idx_knowledge_docs_kind_published
@@ -98,7 +100,8 @@ public sealed class KnowledgeDb : IDisposable
                 VALUES ('delete', old.rowid, old.title, old.one_line_summary, old.tags, old.body_md);
             END;
 
-            CREATE TRIGGER IF NOT EXISTS knowledge_docs_au AFTER UPDATE ON knowledge_docs BEGIN
+            DROP TRIGGER IF EXISTS knowledge_docs_au;
+            CREATE TRIGGER knowledge_docs_au AFTER UPDATE OF title, one_line_summary, tags, body_md ON knowledge_docs BEGIN
                 INSERT INTO knowledge_fts(knowledge_fts, rowid, title, one_line_summary, tags, body_md)
                 VALUES ('delete', old.rowid, old.title, old.one_line_summary, old.tags, old.body_md);
                 INSERT INTO knowledge_fts(rowid, title, one_line_summary, tags, body_md)
@@ -118,6 +121,10 @@ public sealed class KnowledgeDb : IDisposable
 
             CREATE INDEX IF NOT EXISTS idx_agent_memories_proj_cat_updated
                 ON agent_memories(project, category, updated_at DESC);
+
+            CREATE INDEX IF NOT EXISTS idx_agent_memories_expires
+                ON agent_memories(expires_at)
+                WHERE expires_at IS NOT NULL;
 
             CREATE VIRTUAL TABLE IF NOT EXISTS agent_memories_fts USING fts5(
                 project,
@@ -147,6 +154,12 @@ public sealed class KnowledgeDb : IDisposable
             """;
         cmd.ExecuteNonQuery();
         EnsureColumnExists(connection, "agent_memories", "related_files", "TEXT");
+        var addedEstTokens = EnsureColumnExists(connection, "knowledge_docs", "est_tokens", "INTEGER NOT NULL DEFAULT 0");
+        var addedHeadingsPreview = EnsureColumnExists(connection, "knowledge_docs", "headings_preview", "TEXT");
+        if (addedEstTokens || addedHeadingsPreview)
+        {
+            BackfillSummaryMetadata(connection);
+        }
 
         if (string.IsNullOrEmpty(VecExtensionPath))
         {
@@ -170,7 +183,7 @@ public sealed class KnowledgeDb : IDisposable
         VectorEnabled = true;
     }
 
-    private static void EnsureColumnExists(SqliteConnection connection, string table, string column, string definition)
+    private static bool EnsureColumnExists(SqliteConnection connection, string table, string column, string definition)
     {
         using var check = connection.CreateCommand();
         check.CommandText = $"PRAGMA table_info({table});";
@@ -179,13 +192,58 @@ public sealed class KnowledgeDb : IDisposable
         {
             if (string.Equals(reader.GetString(1), column, StringComparison.OrdinalIgnoreCase))
             {
-                return;
+                return false;
             }
         }
 
         using var alter = connection.CreateCommand();
         alter.CommandText = $"ALTER TABLE {table} ADD COLUMN {column} {definition};";
         alter.ExecuteNonQuery();
+        return true;
+    }
+
+    private static void BackfillSummaryMetadata(SqliteConnection connection)
+    {
+        var rows = new List<(long RowId, int EstTokens, string? HeadingsPreview)>();
+        using (var select = connection.CreateCommand())
+        {
+            select.CommandText = "SELECT rowid, body_md FROM knowledge_docs;";
+            using var reader = select.ExecuteReader();
+            while (reader.Read())
+            {
+                var rowId = reader.GetInt64(0);
+                var bodyMd = reader.IsDBNull(1) ? string.Empty : reader.GetString(1);
+                rows.Add((rowId, TextFormatting.EstimateTokens(bodyMd), TextFormatting.BuildHeadingsPreview(bodyMd)));
+            }
+        }
+
+        if (rows.Count == 0)
+        {
+            return;
+        }
+
+        using var transaction = connection.BeginTransaction();
+        using var update = connection.CreateCommand();
+        update.Transaction = transaction;
+        update.CommandText = """
+            UPDATE knowledge_docs
+            SET est_tokens = $estTokens,
+                headings_preview = $headingsPreview
+            WHERE rowid = $rowid;
+            """;
+        var pEst = update.Parameters.Add("$estTokens", SqliteType.Integer);
+        var pHeadings = update.Parameters.Add("$headingsPreview", SqliteType.Text);
+        var pRowId = update.Parameters.Add("$rowid", SqliteType.Integer);
+
+        foreach (var (rowId, estTokens, headingsPreview) in rows)
+        {
+            pEst.Value = estTokens;
+            pHeadings.Value = (object?)headingsPreview ?? DBNull.Value;
+            pRowId.Value = rowId;
+            update.ExecuteNonQuery();
+        }
+
+        transaction.Commit();
     }
 
     public static string GetNativeVecLibraryFileName()

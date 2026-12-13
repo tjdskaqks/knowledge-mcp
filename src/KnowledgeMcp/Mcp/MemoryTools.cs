@@ -51,13 +51,18 @@ public sealed class MemoryTools(MemoryRepository repository, IEmbeddingProvider?
         [Description("Max results to return (default 5, max 10)")] int limit = 5,
         CancellationToken ct = default)
     {
-        ReadOnlyMemory<float>? queryVec = null;
         if (embeddingProvider is not null && repository.VectorEnabled && !string.IsNullOrWhiteSpace(query))
         {
-            queryVec = await embeddingProvider.EmbedQueryAsync(query, ct);
+            return await repository.RecallAsync(
+                query,
+                token => embeddingProvider.EmbedQueryAsync(query, token),
+                project,
+                category,
+                Math.Clamp(limit, 1, 10),
+                ct);
         }
 
-        return await repository.RecallAsync(query, queryVec, project, category, Math.Clamp(limit, 1, 10), ct);
+        return await repository.RecallAsync(query, queryEmbedding: null, project, category, Math.Clamp(limit, 1, 10), ct);
     }
 
     [McpServerTool(Name = "get_project_context", ReadOnly = true, Idempotent = true, OpenWorld = false)]

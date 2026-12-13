@@ -9,7 +9,8 @@ namespace KnowledgeMcp.Storage;
 public sealed class KnowledgeRepository(KnowledgeDb db)
 {
     private const string IsoUtcFormat = "yyyy-MM-dd'T'HH:mm:ss.fff'Z'";
-    private const double RrfK = 60.0;
+    private const string SummarySelectColumns =
+        "d.id, d.kind, d.title, d.published_at, d.one_line_summary, d.tags, d.est_tokens, d.headings_preview";
 
     public static readonly FrozenSet<string> ValidKinds = new[]
     {
@@ -48,10 +49,10 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
         cmd.Transaction = transaction;
         cmd.CommandText = """
             INSERT INTO knowledge_docs (
-                id, kind, title, source_url, published_at, one_line_summary, tags, body_md, collected_at
+                id, kind, title, source_url, published_at, one_line_summary, tags, body_md, collected_at, est_tokens, headings_preview
             )
             VALUES (
-                $id, $kind, $title, $sourceUrl, $publishedAt, $summary, $tags, $bodyMd, $collectedAt
+                $id, $kind, $title, $sourceUrl, $publishedAt, $summary, $tags, $bodyMd, $collectedAt, $estTokens, $headingsPreview
             )
             ON CONFLICT(id) DO UPDATE SET
                 kind = excluded.kind,
@@ -61,7 +62,9 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
                 one_line_summary = excluded.one_line_summary,
                 tags = excluded.tags,
                 body_md = excluded.body_md,
-                collected_at = excluded.collected_at;
+                collected_at = excluded.collected_at,
+                est_tokens = excluded.est_tokens,
+                headings_preview = excluded.headings_preview;
             """;
 
         var pId = cmd.Parameters.Add("$id", SqliteType.Text);
@@ -73,6 +76,8 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
         var pTags = cmd.Parameters.Add("$tags", SqliteType.Text);
         var pBodyMd = cmd.Parameters.Add("$bodyMd", SqliteType.Text);
         var pCollectedAt = cmd.Parameters.Add("$collectedAt", SqliteType.Text);
+        var pEstTokens = cmd.Parameters.Add("$estTokens", SqliteType.Integer);
+        var pHeadingsPreview = cmd.Parameters.Add("$headingsPreview", SqliteType.Text);
 
         var count = 0;
         foreach (var doc in docs)
@@ -86,6 +91,8 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
             pTags.Value = doc.Tags;
             pBodyMd.Value = doc.BodyMd;
             pCollectedAt.Value = FormatUtc(doc.CollectedAt);
+            pEstTokens.Value = TextFormatting.EstimateTokens(doc.BodyMd);
+            pHeadingsPreview.Value = (object?)TextFormatting.BuildHeadingsPreview(doc.BodyMd) ?? DBNull.Value;
 
             await cmd.ExecuteNonQueryAsync(ct);
             count++;
@@ -259,37 +266,63 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
             return lexical.Count <= limit ? lexical : [.. lexical.Take(limit)];
         }
 
-        var scores = new Dictionary<string, (KnowledgeSummary Summary, double Score)>(StringComparer.Ordinal);
+        return RankFusion.Fuse(
+            lexical,
+            semantic,
+            static x => x.Id,
+            static x => x.PublishedAt,
+            limit);
+    }
 
-        for (var i = 0; i < lexical.Count; i++)
+    public async Task<IReadOnlyList<KnowledgeSummary>> SearchHybridAsync(
+        string query,
+        Func<CancellationToken, Task<float[]>>? embedQueryAsync,
+        string? kind = null,
+        int limit = 5,
+        CancellationToken ct = default)
+    {
+        var validatedKind = NormalizeAndValidateKind(kind);
+        limit = Math.Clamp(limit, 1, 10);
+        if (string.IsNullOrWhiteSpace(query))
         {
-            var item = lexical[i];
-            var rrf = 1.0 / (RrfK + i + 1);
-            scores[item.Id] = (item, rrf);
+            return [];
         }
 
-        for (var i = 0; i < semantic.Count; i++)
+        var candidateCount = Math.Max(limit * 3, 20);
+        var lexicalTask = SearchLexicalInternalAsync(query, validatedKind, candidateCount, ct);
+        var embedTask = db.VectorEnabled && embedQueryAsync is not null
+            ? embedQueryAsync(ct)
+            : null;
+
+        if (embedTask is null)
         {
-            var item = semantic[i];
-            var rrf = 1.0 / (RrfK + i + 1);
-            if (scores.TryGetValue(item.Id, out var existing))
-            {
-                scores[item.Id] = (existing.Summary, existing.Score + rrf);
-            }
-            else
-            {
-                scores[item.Id] = (item, rrf);
-            }
+            var lexicalOnly = await lexicalTask;
+            return lexicalOnly.Count <= limit ? lexicalOnly : [.. lexicalOnly.Take(limit)];
         }
 
-        return
-        [
-            .. scores.Values
-                .OrderByDescending(static x => x.Score)
-                .ThenByDescending(static x => x.Summary.PublishedAt, StringComparer.Ordinal)
-                .Take(limit)
-                .Select(static x => x.Summary)
-        ];
+        var queryVec = await embedTask;
+        var vectorTask = queryVec is { Length: KnowledgeDb.EmbeddingDimensions }
+            ? SearchVectorInternalAsync(queryVec, validatedKind, candidateCount, ct)
+            : null;
+
+        var lexical = await lexicalTask;
+        if (vectorTask is null)
+        {
+            return lexical.Count <= limit ? lexical : [.. lexical.Take(limit)];
+        }
+
+        var semantic = await vectorTask;
+        if (semantic.Count == 0)
+        {
+            return lexical.Count <= limit ? lexical : [.. lexical.Take(limit)];
+        }
+
+        return RankFusion.Fuse(
+            lexical,
+            semantic,
+            static x => x.Id,
+            static x => x.PublishedAt,
+            limit);
     }
 
     public async Task<IReadOnlyList<KnowledgeDocument>> GetAllNotesAsync(CancellationToken ct = default)
@@ -326,8 +359,8 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
 
         await using var connection = db.OpenConnection();
         await using var cmd = connection.CreateCommand();
-        var sql = new StringBuilder("""
-            SELECT d.id, d.kind, d.title, d.published_at, d.one_line_summary, d.tags, d.body_md
+        var sql = new StringBuilder($"""
+            SELECT {SummarySelectColumns}
             FROM knowledge_docs d
             WHERE d.published_at >= $since
             """);
@@ -397,8 +430,8 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
         if (shortTerms.Length == 0)
         {
             var ftsExpr = BuildFtsPhraseExpression(longTerms);
-            var sql = new StringBuilder("""
-                SELECT d.id, d.kind, d.title, d.published_at, d.one_line_summary, d.tags, d.body_md
+            var sql = new StringBuilder($"""
+                SELECT {SummarySelectColumns}
                 FROM knowledge_fts f
                 JOIN knowledge_docs d ON d.rowid = f.rowid
                 WHERE knowledge_fts MATCH $fts
@@ -412,8 +445,8 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
         }
         else
         {
-            var sql = new StringBuilder("""
-                SELECT d.id, d.kind, d.title, d.published_at, d.one_line_summary, d.tags, d.body_md
+            var sql = new StringBuilder($"""
+                SELECT {SummarySelectColumns}
                 FROM knowledge_docs d
                 WHERE 1 = 1
                 """);
@@ -459,8 +492,8 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
 
         await using var connection = db.OpenConnection();
         await using var cmd = connection.CreateCommand();
-        var sql = new StringBuilder("""
-            SELECT d.id, d.kind, d.title, d.published_at, d.one_line_summary, d.tags, d.body_md
+        var sql = new StringBuilder($"""
+            SELECT {SummarySelectColumns}
             FROM (
                 SELECT doc_rowid, distance
                 FROM knowledge_vec
@@ -500,14 +533,8 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
         while (await reader.ReadAsync(ct))
         {
             var title = reader.GetString(2);
-            var bodyMd = reader.IsDBNull(6) ? string.Empty : reader.GetString(6);
-            var allHeadings = TextFormatting.ExtractHeadings(bodyMd);
-            IReadOnlyList<string>? previewHeadings = allHeadings.Count switch
-            {
-                0 => null,
-                <= 6 => allHeadings,
-                _ => [.. allHeadings.Take(6)]
-            };
+            var estTokens = reader.GetInt32(6);
+            var headingsPreview = reader.IsDBNull(7) ? null : reader.GetString(7);
 
             results.Add(new KnowledgeSummary(
                 Id: reader.GetString(0),
@@ -516,8 +543,8 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
                 PublishedAt: reader.GetString(3),
                 OneLineSummary: TextFormatting.NormalizeSummary(reader.GetString(4), title),
                 Tags: reader.GetString(5),
-                EstTokens: TextFormatting.EstimateTokens(bodyMd),
-                Headings: previewHeadings));
+                EstTokens: estTokens,
+                Headings: TextFormatting.ParseHeadingsPreview(headingsPreview)));
         }
 
         return results;

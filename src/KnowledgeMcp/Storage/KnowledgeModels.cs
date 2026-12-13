@@ -27,6 +27,7 @@ public sealed record KnowledgeSummary(
 public static class TextFormatting
 {
     public const int MaxSummaryLength = 240;
+    public const char HeadingsSeparator = '\u001F';
     private static readonly char[] MarkdownBulletChars = ['>', '-', '*', ' '];
 
     public static string NormalizeSummary(string? text, string fallback, int maxLength = MaxSummaryLength)
@@ -167,6 +168,35 @@ public static class TextFormatting
 
     public static int EstimateTokens(string? text)
         => string.IsNullOrEmpty(text) ? 0 : Math.Max(1, (text.Length + 2) / 3);
+
+    public static string? BuildHeadingsPreview(string? markdown, int maxCount = 6)
+    {
+        if (string.IsNullOrWhiteSpace(markdown) || maxCount <= 0)
+        {
+            return null;
+        }
+
+        var headings = ExtractHeadings(markdown);
+        if (headings.Count == 0)
+        {
+            return null;
+        }
+
+        return headings.Count <= maxCount
+            ? string.Join(HeadingsSeparator, headings)
+            : string.Join(HeadingsSeparator, headings.Take(maxCount));
+    }
+
+    public static IReadOnlyList<string>? ParseHeadingsPreview(string? preview)
+    {
+        if (string.IsNullOrEmpty(preview))
+        {
+            return null;
+        }
+
+        var parts = preview.Split(HeadingsSeparator, StringSplitOptions.RemoveEmptyEntries);
+        return parts.Length == 0 ? null : parts;
+    }
 
     public static IReadOnlyList<string> ExtractWikiLinks(string? markdown, int maxCount = 20)
     {

@@ -15,7 +15,10 @@ public sealed class MemoryRepository(KnowledgeDb db)
     private const double MergeDistanceThreshold = 0.08;
     private const double ConflictDistanceThreshold = 0.22;
     private const double VectorRecallDistanceThreshold = 0.85;
-    private const double RrfK = 60.0;
+    private const double ProjectRecallBoost = 0.002;
+    private const long PruneThrottleTicks = TimeSpan.TicksPerSecond * 60;
+
+    private long _lastPruneUtcTicks;
 
     public static readonly FrozenSet<string> ValidCategories = new[]
     {
@@ -293,7 +296,7 @@ public sealed class MemoryRepository(KnowledgeDb db)
         var scopeProject = ResolveRecallProjectFilter(project);
         var nowStr = KnowledgeRepository.FormatUtc(DateTimeOffset.UtcNow);
 
-        await PruneExpiredAsync(nowStr, ct);
+        await PruneExpiredThrottledAsync(nowStr, ct);
 
         var candidateCount = Math.Max(limit * 3, 20);
         var lexical = await SearchMemoriesLexicalAsync(query, scopeProject, validatedCategory, nowStr, candidateCount, ct);
@@ -309,44 +312,78 @@ public sealed class MemoryRepository(KnowledgeDb db)
             return lexical.Count <= limit ? lexical : [.. lexical.Take(limit)];
         }
 
-        var scores = new Dictionary<string, (MemoryItem Item, double Score)>(StringComparer.Ordinal);
-        for (var i = 0; i < lexical.Count; i++)
+        return FuseRecallResults(lexical, semantic, scopeProject, limit);
+    }
+
+    public async Task<IReadOnlyList<MemoryItem>> RecallAsync(
+        string query,
+        Func<CancellationToken, Task<float[]>>? embedQueryAsync,
+        string? project = null,
+        string? category = null,
+        int limit = 5,
+        CancellationToken ct = default)
+    {
+        var validatedCategory = NormalizeOptionalCategory(category);
+        limit = Math.Clamp(limit, 1, 10);
+        if (string.IsNullOrWhiteSpace(query))
         {
-            var item = lexical[i];
-            scores[item.Id] = (item, 1.0 / (RrfK + i + 1));
+            return [];
         }
 
-        for (var i = 0; i < semantic.Count; i++)
+        var scopeProject = ResolveRecallProjectFilter(project);
+        var nowStr = KnowledgeRepository.FormatUtc(DateTimeOffset.UtcNow);
+
+        await PruneExpiredThrottledAsync(nowStr, ct);
+
+        var candidateCount = Math.Max(limit * 3, 20);
+        var lexicalTask = SearchMemoriesLexicalAsync(query, scopeProject, validatedCategory, nowStr, candidateCount, ct);
+        var embedTask = db.VectorEnabled && embedQueryAsync is not null
+            ? embedQueryAsync(ct)
+            : null;
+
+        if (embedTask is null)
         {
-            var item = semantic[i];
-            var rrf = 1.0 / (RrfK + i + 1);
-            scores[item.Id] = scores.TryGetValue(item.Id, out var existing)
-                ? (existing.Item, existing.Score + rrf)
-                : (item, rrf);
+            var lexicalOnly = await lexicalTask;
+            return lexicalOnly.Count <= limit ? lexicalOnly : [.. lexicalOnly.Take(limit)];
         }
 
-        if (scopeProject is not null and not "global")
-        {
-            foreach (var key in scores.Keys.ToArray())
-            {
-                var entry = scores[key];
-                if (!string.Equals(entry.Item.Project, scopeProject, StringComparison.Ordinal))
-                {
-                    continue;
-                }
+        var queryVec = await embedTask;
+        var vectorTask = queryVec is { Length: KnowledgeDb.EmbeddingDimensions }
+            ? SearchMemoriesVectorAsync(queryVec, scopeProject, validatedCategory, nowStr, candidateCount, ct)
+            : null;
 
-                scores[key] = (entry.Item, entry.Score + 0.002);
-            }
+        var lexical = await lexicalTask;
+        if (vectorTask is null)
+        {
+            return lexical.Count <= limit ? lexical : [.. lexical.Take(limit)];
         }
 
-        return
-        [
-            .. scores.Values
-                .OrderByDescending(static x => x.Score)
-                .ThenByDescending(static x => x.Item.UpdatedAt, StringComparer.Ordinal)
-                .Take(limit)
-                .Select(static x => x.Item)
-        ];
+        var semantic = await vectorTask;
+        if (semantic.Count == 0)
+        {
+            return lexical.Count <= limit ? lexical : [.. lexical.Take(limit)];
+        }
+
+        return FuseRecallResults(lexical, semantic, scopeProject, limit);
+    }
+
+    private static IReadOnlyList<MemoryItem> FuseRecallResults(
+        IReadOnlyList<MemoryItem> lexical,
+        IReadOnlyList<MemoryItem> semantic,
+        string? scopeProject,
+        int limit)
+    {
+        Func<MemoryItem, double>? boost = scopeProject is not null and not "global"
+            ? item => string.Equals(item.Project, scopeProject, StringComparison.Ordinal) ? ProjectRecallBoost : 0.0
+            : null;
+
+        return RankFusion.Fuse(
+            lexical,
+            semantic,
+            static x => x.Id,
+            static x => x.UpdatedAt,
+            limit,
+            boost);
     }
 
     public async Task<ProjectContextResult> GetProjectContextAsync(
@@ -358,7 +395,7 @@ public sealed class MemoryRepository(KnowledgeDb db)
         var limit = Math.Clamp(limitPerSection, 1, 10);
         var nowStr = KnowledgeRepository.FormatUtc(DateTimeOffset.UtcNow);
 
-        await PruneExpiredAsync(nowStr, ct);
+        await PruneExpiredThrottledAsync(nowStr, ct);
 
         await using var connection = db.OpenConnection();
         var globalPrefs = await QuerySectionAsync(
@@ -404,7 +441,7 @@ public sealed class MemoryRepository(KnowledgeDb db)
     public async Task<IReadOnlyList<MemoryItem>> GetAllActiveMemoriesAsync(CancellationToken ct = default)
     {
         var nowStr = KnowledgeRepository.FormatUtc(DateTimeOffset.UtcNow);
-        await PruneExpiredAsync(nowStr, ct);
+        await PruneExpiredThrottledAsync(nowStr, ct);
 
         await using var connection = db.OpenConnection();
         await using var cmd = connection.CreateCommand();
@@ -440,7 +477,7 @@ public sealed class MemoryRepository(KnowledgeDb db)
         CancellationToken ct = default)
     {
         var nowStr = KnowledgeRepository.FormatUtc(DateTimeOffset.UtcNow);
-        await PruneExpiredAsync(nowStr, ct);
+        await PruneExpiredThrottledAsync(nowStr, ct);
 
         await using var connection = db.OpenConnection();
         await using var cmd = connection.CreateCommand();
@@ -450,13 +487,16 @@ public sealed class MemoryRepository(KnowledgeDb db)
               FROM agent_memories m
               LEFT JOIN agent_memories_vec v ON v.mem_rowid = m.rowid
               WHERE v.mem_rowid IS NULL
+                AND (m.expires_at IS NULL OR m.expires_at > $now)
               ORDER BY m.updated_at DESC;
               """
             : """
               SELECT m.id, m.project, m.category, m.fact, m.updated_at, m.expires_at, m.related_files
               FROM agent_memories m
+              WHERE m.expires_at IS NULL OR m.expires_at > $now
               ORDER BY m.updated_at DESC;
               """;
+        cmd.Parameters.AddWithValue("$now", nowStr);
 
         return await ReadMemoryItemsAsync(cmd, ct);
     }
@@ -525,6 +565,23 @@ public sealed class MemoryRepository(KnowledgeDb db)
         cmd.CommandText = "SELECT COUNT(*) FROM agent_memories_vec;";
         var result = await cmd.ExecuteScalarAsync(ct);
         return Convert.ToInt32(result, CultureInfo.InvariantCulture);
+    }
+
+    private async Task PruneExpiredThrottledAsync(string nowStr, CancellationToken ct)
+    {
+        var nowTicks = DateTime.UtcNow.Ticks;
+        var prevTicks = Volatile.Read(ref _lastPruneUtcTicks);
+        if (nowTicks - prevTicks < PruneThrottleTicks)
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _lastPruneUtcTicks, nowTicks, prevTicks) != prevTicks)
+        {
+            return;
+        }
+
+        await PruneExpiredAsync(nowStr, ct);
     }
 
     private async Task PruneExpiredAsync(string nowStr, CancellationToken ct)

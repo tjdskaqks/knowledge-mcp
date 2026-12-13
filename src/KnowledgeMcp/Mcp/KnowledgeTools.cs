@@ -43,8 +43,12 @@ public sealed class KnowledgeTools(KnowledgeRepository repository, IEmbeddingPro
 
         if (embeddingProvider is not null && repository.VectorEnabled && !string.IsNullOrWhiteSpace(query))
         {
-            var queryVec = await embeddingProvider.EmbedQueryAsync(query, ct);
-            return await repository.SearchHybridAsync(query, queryVec, validatedKind, clamped, ct);
+            return await repository.SearchHybridAsync(
+                query,
+                token => embeddingProvider.EmbedQueryAsync(query, token),
+                validatedKind,
+                clamped,
+                ct);
         }
 
         return await repository.SearchAsync(query, validatedKind, clamped, ct);
@@ -127,8 +131,12 @@ public sealed class KnowledgeTools(KnowledgeRepository repository, IEmbeddingPro
 
         if (embeddingProvider is not null && repository.VectorEnabled)
         {
-            var queryVec = await embeddingProvider.EmbedQueryAsync(topic, ct);
-            return await repository.SearchHybridAsync(topic, queryVec, kind: "note", limit: clamped, ct: ct);
+            return await repository.SearchHybridAsync(
+                topic,
+                token => embeddingProvider.EmbedQueryAsync(topic, token),
+                kind: "note",
+                limit: clamped,
+                ct: ct);
         }
 
         return await repository.SearchAsync(topic, kind: "note", limit: clamped, ct: ct);
