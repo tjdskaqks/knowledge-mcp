@@ -162,6 +162,11 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
             count++;
         }
 
+        if (count > 0)
+        {
+            await KnowledgeDb.IncrementWriteGenerationAsync(connection, transaction, ct);
+        }
+
         await transaction.CommitAsync(ct);
         return count;
     }
