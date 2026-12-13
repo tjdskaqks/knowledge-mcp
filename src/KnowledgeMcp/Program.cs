@@ -76,7 +76,9 @@ static async Task<int> RunServeAsync(string dbPath)
         })
         .WithStdioServerTransport()
         .WithTools<KnowledgeTools>(toolJsonOptions)
-        .WithTools<MemoryTools>(toolJsonOptions);
+        .WithTools<MemoryTools>(toolJsonOptions)
+        .WithPrompts<KnowledgePrompts>()
+        .WithResources<KnowledgeResources>();
 
     var app = builder.Build();
     if (embedder is not null)

@@ -217,6 +217,28 @@ public sealed class StdioServerEndToEndTests : IDisposable
                 ["id"] = "mem:demo-app:checkpoint:active-goal"
             });
         Assert.Contains("\"deleted\":true", ExtractText(cpForget));
+
+        // S4: Verify MCP Prompts (2 prompts) & Resource Templates (2 templates + ReadResource)
+        var prompts = await client.ListPromptsAsync();
+        var promptNames = prompts.Select(static p => p.Name).OrderBy(static n => n, StringComparer.Ordinal).ToArray();
+        Assert.Equal(["capture_decision", "session_bootstrap"], promptNames);
+
+        var bootstrap = await client.GetPromptAsync(
+            "session_bootstrap",
+            new Dictionary<string, object?> { ["project"] = "demo-app" });
+        Assert.Contains("get_project_context", bootstrap.Messages[0].Content is TextContentBlock tb ? tb.Text : string.Empty);
+
+        var resourceTemplates = await client.ListResourceTemplatesAsync();
+        var templateUris = resourceTemplates.Select(static r => r.UriTemplate).OrderBy(static u => u, StringComparer.Ordinal).ToArray();
+        Assert.Equal(["knowledge://context/{project}", "knowledge://item/{id}"], templateUris);
+
+        var itemRes = await client.ReadResourceAsync($"knowledge://item/{Uri.EscapeDataString("note:로컬-knowledge-mcp-stdio-검증")}");
+        var itemResText = Assert.IsType<TextResourceContents>(Assert.Single(itemRes.Contents)).Text;
+        Assert.Contains("표준 출력에는 JSON-RPC 프레임만 전송", itemResText);
+
+        var ctxRes = await client.ReadResourceAsync("knowledge://context/demo-app");
+        var ctxResText = Assert.IsType<TextResourceContents>(Assert.Single(ctxRes.Contents)).Text;
+        Assert.Contains("\"project\":\"demo-app\"", ctxResText);
     }
 
     private static string ExtractText(CallToolResult result)

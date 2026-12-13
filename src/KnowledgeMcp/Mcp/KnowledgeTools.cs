@@ -32,25 +32,34 @@ public sealed class KnowledgeTools(
     ReadCache? cache = null)
 {
     public const int MaxItemBodyLength = 32_000;
+    public const int MinItemBodyLength = 500;
+    public const int CompactSummaryMaxLength = 120;
 
     [McpServerTool(Name = "search_tech_radar", ReadOnly = true, Idempotent = true, OpenWorld = false)]
-    [Description("Hybrid FTS5 + sqlite-vec (RRF) search over the local knowledge DB. Returns compact IDs, <=240-char summaries, estTokens, and section headings preview (no full body). Use get_item(id, section?) only for needed items. Supports English, Korean, and code queries.")]
+    [Description("Hybrid FTS5 + sqlite-vec (RRF) search over the local knowledge DB. Returns compact IDs, <=240-char summaries, estTokens, and section headings preview (no full body). Pass detail='compact' for minimal index rows. Use get_item(id, section?) only for needed items. Supports English, Korean, and code queries.")]
     public async Task<IReadOnlyList<KnowledgeSummary>> SearchTechRadar(
         [Description("Search keywords or semantic query (English, Korean, or package/symbol names)")] string query,
         [Description("Optional filter: trend | hn | release | skill | note")] string? kind = null,
         [Description("Max results to return (default 5, max 10)")] int limit = 5,
+        [Description("Optional detail level: standard (default) | compact (120-char summary, omits headings & tags)")] string detail = "standard",
         CancellationToken ct = default)
     {
         var validatedKind = KnowledgeRepository.NormalizeAndValidateKind(kind);
+        var isCompact = ParseCompactDetail(detail);
         var clamped = Math.Clamp(limit, 1, 10);
 
+        IReadOnlyList<KnowledgeSummary> results;
         if (cache is null)
         {
-            return await ExecuteSearchAsync(query, validatedKind, clamped, ct);
+            results = await ExecuteSearchAsync(query, validatedKind, clamped, ct);
+        }
+        else
+        {
+            var cacheKey = $"search:{TextFormatting.CollapseWhitespace(query).ToLowerInvariant()}|{validatedKind ?? "*"}|{clamped}|{(embeddingProvider is not null && repository.VectorEnabled ? 1 : 0)}";
+            results = await cache.GetOrAddAsync(cacheKey, token => ExecuteSearchAsync(query, validatedKind, clamped, token), ct);
         }
 
-        var cacheKey = $"search:{TextFormatting.CollapseWhitespace(query).ToLowerInvariant()}|{validatedKind ?? "*"}|{clamped}|{(embeddingProvider is not null && repository.VectorEnabled ? 1 : 0)}";
-        return await cache.GetOrAddAsync(cacheKey, token => ExecuteSearchAsync(query, validatedKind, clamped, token), ct);
+        return isCompact ? ProjectCompact(results) : results;
     }
 
     private Task<IReadOnlyList<KnowledgeSummary>> ExecuteSearchAsync(
@@ -73,10 +82,11 @@ public sealed class KnowledgeTools(
     }
 
     [McpServerTool(Name = "get_item", ReadOnly = true, Idempotent = true, OpenWorld = false)]
-    [Description("Fetch markdown body (capped at 32,000 chars), headings TOC, [[wikilink]] references, tags, and source URL for a document ID. Pass section to extract only a specific ##/### section and save tokens.")]
+    [Description("Fetch markdown body (capped at max_chars, default 32,000), headings TOC, [[wikilink]] references, tags, and source URL for a document ID. Pass section to extract only a specific ##/### section and save tokens.")]
     public async Task<KnowledgeItemResult> GetItem(
         [Description("Document ID (e.g. hn:123456, gh:owner/repo, rel:owner/repo@v1.0, note:slug)")] string id,
         [Description("Optional markdown heading (##/###) to extract (e.g. 'Breaking Changes'). Omit for full body.")] string? section = null,
+        [Description("Optional body char budget clamped to [500, 32000] (default 32000)")] int max_chars = MaxItemBodyLength,
         CancellationToken ct = default)
     {
         var doc = await repository.GetByIdAsync(id, ct);
@@ -85,6 +95,7 @@ public sealed class KnowledgeTools(
             return new KnowledgeItemResult(Found: false, Id: id, Message: $"Not found: {id}");
         }
 
+        var clampedMaxChars = Math.Clamp(max_chars, MinItemBodyLength, MaxItemBodyLength);
         var headings = TextFormatting.ExtractHeadings(doc.BodyMd);
         var links = TextFormatting.ExtractWikiLinks(doc.BodyMd);
         string? rawBody;
@@ -104,9 +115,9 @@ public sealed class KnowledgeTools(
             rawBody = doc.BodyMd;
         }
 
-        var bodyMd = rawBody is null || rawBody.Length <= MaxItemBodyLength
+        var bodyMd = rawBody is null || rawBody.Length <= clampedMaxChars
             ? rawBody
-            : string.Concat(rawBody.AsSpan(0, MaxItemBodyLength), "\n\n...[truncated: exceeded 32,000 chars]");
+            : string.Concat(rawBody.AsSpan(0, clampedMaxChars), $"\n\n...[truncated: exceeded {clampedMaxChars:N0} chars]");
 
         return new KnowledgeItemResult(
             Found: true,
@@ -123,40 +134,93 @@ public sealed class KnowledgeTools(
     }
 
     [McpServerTool(Name = "get_recent", ReadOnly = true, Idempotent = true, OpenWorld = false)]
-    [Description("List recently collected tech radar items, releases, skills, or notes in reverse chronological order with estTokens and headings preview (no full body).")]
-    public Task<IReadOnlyList<KnowledgeSummary>> GetRecent(
+    [Description("List recently collected tech radar items, releases, skills, or notes in reverse chronological order with estTokens and headings preview (no full body). Pass detail='compact' for minimal rows.")]
+    public async Task<IReadOnlyList<KnowledgeSummary>> GetRecent(
         [Description("Optional filter: trend | hn | release | skill | note")] string? kind = null,
         [Description("Lookback window in days (default 7)")] int since_days = 7,
         [Description("Max results to return (default 10, max 10)")] int limit = 10,
+        [Description("Optional detail level: standard (default) | compact (120-char summary, omits headings & tags)")] string detail = "standard",
         CancellationToken ct = default)
     {
         var validatedKind = KnowledgeRepository.NormalizeAndValidateKind(kind);
+        var isCompact = ParseCompactDetail(detail);
         var clampedDays = Math.Max(1, since_days);
         var clampedLimit = Math.Clamp(limit, 1, 10);
+
+        IReadOnlyList<KnowledgeSummary> results;
         if (cache is null)
         {
-            return repository.GetRecentAsync(validatedKind, clampedDays, clampedLimit, ct);
+            results = await repository.GetRecentAsync(validatedKind, clampedDays, clampedLimit, ct);
+        }
+        else
+        {
+            var cacheKey = $"recent:{validatedKind ?? "*"}|{clampedDays}|{clampedLimit}";
+            results = await cache.GetOrAddAsync(cacheKey, token => repository.GetRecentAsync(validatedKind, clampedDays, clampedLimit, token), ct);
         }
 
-        var cacheKey = $"recent:{validatedKind ?? "*"}|{clampedDays}|{clampedLimit}";
-        return cache.GetOrAddAsync(cacheKey, token => repository.GetRecentAsync(validatedKind, clampedDays, clampedLimit, token), ct);
+        return isCompact ? ProjectCompact(results) : results;
     }
 
     [McpServerTool(Name = "get_architecture_note", ReadOnly = true, Idempotent = true, OpenWorld = false)]
-    [Description("Hybrid search scoped strictly to personal architecture decisions (ADRs) and troubleshooting notes (kind='note'). Supports English and Korean queries.")]
+    [Description("Hybrid search scoped strictly to personal architecture decisions (ADRs) and troubleshooting notes (kind='note'). Pass detail='compact' for minimal rows. Supports English and Korean queries.")]
     public async Task<IReadOnlyList<KnowledgeSummary>> GetArchitectureNote(
         [Description("Architecture topic or keyword (leave empty to list recent notes)")] string topic,
         [Description("Max results to return (default 5, max 10)")] int limit = 5,
+        [Description("Optional detail level: standard (default) | compact (120-char summary, omits headings & tags)")] string detail = "standard",
         CancellationToken ct = default)
     {
+        var isCompact = ParseCompactDetail(detail);
         var clamped = Math.Clamp(limit, 1, 10);
+
+        IReadOnlyList<KnowledgeSummary> results;
         if (cache is null)
         {
-            return await ExecuteArchitectureNoteAsync(topic, clamped, ct);
+            results = await ExecuteArchitectureNoteAsync(topic, clamped, ct);
+        }
+        else
+        {
+            var cacheKey = $"arch:{TextFormatting.CollapseWhitespace(topic).ToLowerInvariant()}|{clamped}|{(embeddingProvider is not null && repository.VectorEnabled ? 1 : 0)}";
+            results = await cache.GetOrAddAsync(cacheKey, token => ExecuteArchitectureNoteAsync(topic, clamped, token), ct);
         }
 
-        var cacheKey = $"arch:{TextFormatting.CollapseWhitespace(topic).ToLowerInvariant()}|{clamped}|{(embeddingProvider is not null && repository.VectorEnabled ? 1 : 0)}";
-        return await cache.GetOrAddAsync(cacheKey, token => ExecuteArchitectureNoteAsync(topic, clamped, token), ct);
+        return isCompact ? ProjectCompact(results) : results;
+    }
+
+    private static bool ParseCompactDetail(string? detail)
+    {
+        if (string.IsNullOrWhiteSpace(detail) || string.Equals(detail.Trim(), "standard", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (string.Equals(detail.Trim(), "compact", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        throw new ArgumentException($"Invalid detail '{detail}'. Expected 'standard' or 'compact'.", nameof(detail));
+    }
+
+    private static IReadOnlyList<KnowledgeSummary> ProjectCompact(IReadOnlyList<KnowledgeSummary> items)
+    {
+        if (items.Count == 0)
+        {
+            return items;
+        }
+
+        var compact = new KnowledgeSummary[items.Count];
+        for (var i = 0; i < items.Count; i++)
+        {
+            var item = items[i];
+            compact[i] = item with
+            {
+                OneLineSummary = TextFormatting.NormalizeSummary(item.OneLineSummary, item.Title, CompactSummaryMaxLength),
+                Tags = string.Empty,
+                Headings = null
+            };
+        }
+
+        return compact;
     }
 
     private Task<IReadOnlyList<KnowledgeSummary>> ExecuteArchitectureNoteAsync(string topic, int clamped, CancellationToken ct)
