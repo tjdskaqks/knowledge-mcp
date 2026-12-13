@@ -26,7 +26,10 @@ public sealed record AddedNoteResult(
     string Tags);
 
 [McpServerToolType]
-public sealed class KnowledgeTools(KnowledgeRepository repository, IEmbeddingProvider? embeddingProvider = null)
+public sealed class KnowledgeTools(
+    KnowledgeRepository repository,
+    IEmbeddingProvider? embeddingProvider = null,
+    ReadCache? cache = null)
 {
     public const int MaxItemBodyLength = 32_000;
 
@@ -41,9 +44,24 @@ public sealed class KnowledgeTools(KnowledgeRepository repository, IEmbeddingPro
         var validatedKind = KnowledgeRepository.NormalizeAndValidateKind(kind);
         var clamped = Math.Clamp(limit, 1, 10);
 
+        if (cache is null)
+        {
+            return await ExecuteSearchAsync(query, validatedKind, clamped, ct);
+        }
+
+        var cacheKey = $"search:{TextFormatting.CollapseWhitespace(query).ToLowerInvariant()}|{validatedKind ?? "*"}|{clamped}|{(embeddingProvider is not null && repository.VectorEnabled ? 1 : 0)}";
+        return await cache.GetOrAddAsync(cacheKey, token => ExecuteSearchAsync(query, validatedKind, clamped, token), ct);
+    }
+
+    private Task<IReadOnlyList<KnowledgeSummary>> ExecuteSearchAsync(
+        string query,
+        string? validatedKind,
+        int clamped,
+        CancellationToken ct)
+    {
         if (embeddingProvider is not null && repository.VectorEnabled && !string.IsNullOrWhiteSpace(query))
         {
-            return await repository.SearchHybridAsync(
+            return repository.SearchHybridAsync(
                 query,
                 token => embeddingProvider.EmbedQueryAsync(query, token),
                 validatedKind,
@@ -51,7 +69,7 @@ public sealed class KnowledgeTools(KnowledgeRepository repository, IEmbeddingPro
                 ct);
         }
 
-        return await repository.SearchAsync(query, validatedKind, clamped, ct);
+        return repository.SearchAsync(query, validatedKind, clamped, ct);
     }
 
     [McpServerTool(Name = "get_item", ReadOnly = true, Idempotent = true, OpenWorld = false)]
@@ -113,7 +131,15 @@ public sealed class KnowledgeTools(KnowledgeRepository repository, IEmbeddingPro
         CancellationToken ct = default)
     {
         var validatedKind = KnowledgeRepository.NormalizeAndValidateKind(kind);
-        return repository.GetRecentAsync(validatedKind, Math.Max(1, since_days), Math.Clamp(limit, 1, 10), ct);
+        var clampedDays = Math.Max(1, since_days);
+        var clampedLimit = Math.Clamp(limit, 1, 10);
+        if (cache is null)
+        {
+            return repository.GetRecentAsync(validatedKind, clampedDays, clampedLimit, ct);
+        }
+
+        var cacheKey = $"recent:{validatedKind ?? "*"}|{clampedDays}|{clampedLimit}";
+        return cache.GetOrAddAsync(cacheKey, token => repository.GetRecentAsync(validatedKind, clampedDays, clampedLimit, token), ct);
     }
 
     [McpServerTool(Name = "get_architecture_note", ReadOnly = true, Idempotent = true, OpenWorld = false)]
@@ -124,14 +150,25 @@ public sealed class KnowledgeTools(KnowledgeRepository repository, IEmbeddingPro
         CancellationToken ct = default)
     {
         var clamped = Math.Clamp(limit, 1, 10);
+        if (cache is null)
+        {
+            return await ExecuteArchitectureNoteAsync(topic, clamped, ct);
+        }
+
+        var cacheKey = $"arch:{TextFormatting.CollapseWhitespace(topic).ToLowerInvariant()}|{clamped}|{(embeddingProvider is not null && repository.VectorEnabled ? 1 : 0)}";
+        return await cache.GetOrAddAsync(cacheKey, token => ExecuteArchitectureNoteAsync(topic, clamped, token), ct);
+    }
+
+    private Task<IReadOnlyList<KnowledgeSummary>> ExecuteArchitectureNoteAsync(string topic, int clamped, CancellationToken ct)
+    {
         if (string.IsNullOrWhiteSpace(topic))
         {
-            return await repository.GetRecentAsync(kind: "note", sinceDays: 3650, limit: clamped, ct: ct);
+            return repository.GetRecentAsync(kind: "note", sinceDays: 3650, limit: clamped, ct: ct);
         }
 
         if (embeddingProvider is not null && repository.VectorEnabled)
         {
-            return await repository.SearchHybridAsync(
+            return repository.SearchHybridAsync(
                 topic,
                 token => embeddingProvider.EmbedQueryAsync(topic, token),
                 kind: "note",
@@ -139,7 +176,7 @@ public sealed class KnowledgeTools(KnowledgeRepository repository, IEmbeddingPro
                 ct: ct);
         }
 
-        return await repository.SearchAsync(topic, kind: "note", limit: clamped, ct: ct);
+        return repository.SearchAsync(topic, kind: "note", limit: clamped, ct: ct);
     }
 
     [McpServerTool(Name = "add_note", Idempotent = true, Destructive = false, OpenWorld = false)]

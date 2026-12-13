@@ -1,12 +1,16 @@
 using System.ComponentModel;
 using KnowledgeMcp.Embeddings;
 using KnowledgeMcp.Memory;
+using KnowledgeMcp.Storage;
 using ModelContextProtocol.Server;
 
 namespace KnowledgeMcp.Mcp;
 
 [McpServerToolType]
-public sealed class MemoryTools(MemoryRepository repository, IEmbeddingProvider? embeddingProvider = null)
+public sealed class MemoryTools(
+    MemoryRepository repository,
+    IEmbeddingProvider? embeddingProvider = null,
+    ReadCache? cache = null)
 {
     [McpServerTool(Name = "remember", Destructive = false, OpenWorld = false)]
     [Description("Store a concise atomic memory (<=500 chars) shared across Antigravity, Claude Code, Codex CLI, and Gemini CLI. Automatically merges near-duplicate vectors, returns conflict hints for related entries, supports deterministic O(1) slot overwrite (slot='active-goal'), and tracks related_files for stale-code detection. Use add_note for long markdown docs.")]
@@ -51,27 +55,62 @@ public sealed class MemoryTools(MemoryRepository repository, IEmbeddingProvider?
         [Description("Max results to return (default 5, max 10)")] int limit = 5,
         CancellationToken ct = default)
     {
+        var clamped = Math.Clamp(limit, 1, 10);
+        if (cache is null)
+        {
+            return await ExecuteRecallAsync(query, project, category, clamped, ct);
+        }
+
+        var cacheKey = $"recall:{TextFormatting.CollapseWhitespace(query).ToLowerInvariant()}|{project?.Trim().ToLowerInvariant() ?? "*"}|{category?.Trim().ToLowerInvariant() ?? "*"}|{clamped}|{(embeddingProvider is not null && repository.VectorEnabled ? 1 : 0)}";
+        var cached = await cache.GetOrAddAsync(
+            cacheKey,
+            token => ExecuteRecallAsync(query, project, category, clamped, token),
+            ct);
+        return MemoryRepository.RefreshStaleFlags(cached);
+    }
+
+    private Task<IReadOnlyList<MemoryItem>> ExecuteRecallAsync(
+        string query,
+        string? project,
+        string? category,
+        int clamped,
+        CancellationToken ct)
+    {
         if (embeddingProvider is not null && repository.VectorEnabled && !string.IsNullOrWhiteSpace(query))
         {
-            return await repository.RecallAsync(
+            return repository.RecallAsync(
                 query,
                 token => embeddingProvider.EmbedQueryAsync(query, token),
                 project,
                 category,
-                Math.Clamp(limit, 1, 10),
+                clamped,
                 ct);
         }
 
-        return await repository.RecallAsync(query, queryEmbedding: null, project, category, Math.Clamp(limit, 1, 10), ct);
+        return repository.RecallAsync(query, queryEmbedding: null, project, category, clamped, ct);
     }
 
     [McpServerTool(Name = "get_project_context", ReadOnly = true, Idempotent = true, OpenWorld = false)]
     [Description("One-shot session startup & post-compaction briefing: returns activeCheckpoints first, plus globalPreferences, activeHandoffsAndTodos, and projectDecisionsAndGotchas in minimal tokens.")]
-    public Task<ProjectContextResult> GetProjectContext(
+    public async Task<ProjectContextResult> GetProjectContext(
         [Description("Project slug (e.g. outdoor-gonogo-pwa, knowledge-mcp)")] string project,
         [Description("Max items per section (default 5, max 10)")] int limit_per_section = 5,
         CancellationToken ct = default)
-        => repository.GetProjectContextAsync(project, Math.Clamp(limit_per_section, 1, 10), ct);
+    {
+        var clamped = Math.Clamp(limit_per_section, 1, 10);
+        if (cache is null)
+        {
+            return await repository.GetProjectContextAsync(project, clamped, ct);
+        }
+
+        var normalizedProject = MemoryRepository.NormalizeProject(project);
+        var cacheKey = $"context:{normalizedProject}|{clamped}";
+        var cached = await cache.GetOrAddAsync(
+            cacheKey,
+            token => repository.GetProjectContextAsync(project, clamped, token),
+            ct);
+        return MemoryRepository.RefreshStaleFlags(cached);
+    }
 
     [McpServerTool(Name = "forget", Destructive = true, Idempotent = true, OpenWorld = false)]
     [Description("Permanently delete a completed todo, checkpoint, or obsolete memory by ID (mem:...) from both SQLite and the vec0 index.")]

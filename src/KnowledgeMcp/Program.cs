@@ -55,6 +55,7 @@ static async Task<int> RunServeAsync(string dbPath)
     toolJsonOptions.TypeInfoResolverChain.Insert(0, KnowledgeJsonContext.Default);
 
     builder.Services.AddSingleton(db);
+    builder.Services.AddSingleton(new ReadCache(db));
     builder.Services.AddSingleton(repository);
     builder.Services.AddSingleton(memoryRepository);
     if (embedder is not null)

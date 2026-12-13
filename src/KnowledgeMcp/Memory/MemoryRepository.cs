@@ -986,6 +986,63 @@ public sealed class MemoryRepository(KnowledgeDb db)
         return results;
     }
 
+    internal static IReadOnlyList<MemoryItem> RefreshStaleFlags(IReadOnlyList<MemoryItem> items)
+    {
+        if (items.Count == 0)
+        {
+            return items;
+        }
+
+        List<MemoryItem>? updated = null;
+        for (var i = 0; i < items.Count; i++)
+        {
+            var item = items[i];
+            if (string.IsNullOrWhiteSpace(item.RelatedFiles))
+            {
+                updated?.Add(item);
+                continue;
+            }
+
+            var freshStale = ComputeStaleFlag(item.RelatedFiles, item.UpdatedAt);
+            if (freshStale == item.IsStale)
+            {
+                updated?.Add(item);
+                continue;
+            }
+
+            if (updated is null)
+            {
+                updated = new List<MemoryItem>(items.Count);
+                for (var j = 0; j < i; j++)
+                {
+                    updated.Add(items[j]);
+                }
+            }
+
+            updated.Add(item with { IsStale = freshStale });
+        }
+
+        return updated ?? items;
+    }
+
+    internal static ProjectContextResult RefreshStaleFlags(ProjectContextResult ctx)
+    {
+        var cp = RefreshStaleFlags(ctx.ActiveCheckpoints);
+        var gp = RefreshStaleFlags(ctx.GlobalPreferences);
+        var ht = RefreshStaleFlags(ctx.ActiveHandoffsAndTodos);
+        var dg = RefreshStaleFlags(ctx.ProjectDecisionsAndGotchas);
+
+        if (ReferenceEquals(cp, ctx.ActiveCheckpoints)
+            && ReferenceEquals(gp, ctx.GlobalPreferences)
+            && ReferenceEquals(ht, ctx.ActiveHandoffsAndTodos)
+            && ReferenceEquals(dg, ctx.ProjectDecisionsAndGotchas))
+        {
+            return ctx;
+        }
+
+        return new ProjectContextResult(ctx.Project, cp, gp, ht, dg);
+    }
+
     private static bool? ComputeStaleFlag(string? relatedFiles, string updatedAtIso)
     {
         if (string.IsNullOrWhiteSpace(relatedFiles))
