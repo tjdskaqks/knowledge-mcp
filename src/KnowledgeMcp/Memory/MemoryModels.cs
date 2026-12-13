@@ -8,7 +8,9 @@ public sealed record MemoryItem(
     string UpdatedAt,
     string? ExpiresAt = null,
     string? RelatedFiles = null,
-    bool? IsStale = null);
+    bool? IsStale = null,
+    string? ValidTo = null,
+    string? SupersededBy = null);
 
 public sealed record RememberResult(
     string Status,

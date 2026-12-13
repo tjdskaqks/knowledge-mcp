@@ -146,6 +146,7 @@ public sealed class StdioServerEndToEndTests : IDisposable
                 ["project"] = "demo-app"
             });
         var rememberText = ExtractText(rememberResult);
+        Assert.DoesNotContain(":null", rememberText, StringComparison.Ordinal);
         using var rememberJson = JsonDocument.Parse(rememberText);
         var memoryId = rememberJson.RootElement.GetProperty("memory").GetProperty("id").GetString();
         Assert.False(string.IsNullOrWhiteSpace(memoryId));

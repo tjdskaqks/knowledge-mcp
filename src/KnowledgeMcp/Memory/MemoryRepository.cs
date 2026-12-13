@@ -16,7 +16,10 @@ public sealed class MemoryRepository(KnowledgeDb db)
     private const double ConflictDistanceThreshold = 0.22;
     private const double VectorRecallDistanceThreshold = 0.85;
     private const double ProjectRecallBoost = 0.002;
+    private const double RecencyWeight = 0.003;
     private const long PruneThrottleTicks = TimeSpan.TicksPerSecond * 60;
+    private const string MemorySelectColumns =
+        "m.id, m.project, m.category, m.fact, m.updated_at, m.expires_at, m.related_files, m.valid_to, m.superseded_by";
 
     private long _lastPruneUtcTicks;
 
@@ -126,11 +129,19 @@ public sealed class MemoryRepository(KnowledgeDb db)
 
         await PruneExpiredCoreAsync(connection, transaction, nowStr, ct);
 
+        var isCheckpoint = string.Equals(normalizedCategory, "checkpoint", StringComparison.Ordinal);
+        var plannedNewId = normalizedSlot is not null
+            ? $"mem:{normalizedProject}:{normalizedCategory}:{normalizedSlot}"
+            : $"mem:{Guid.NewGuid().ToString("N")[..12]}";
+
         string? actualSupersededId = null;
         if (!string.IsNullOrWhiteSpace(supersedeId))
         {
             var trimmedSupersede = supersedeId.Trim();
-            if (await DeleteMemoryCoreAsync(connection, transaction, trimmedSupersede, ct))
+            var superseded = isCheckpoint
+                ? await DeleteMemoryCoreAsync(connection, transaction, trimmedSupersede, ct)
+                : await ArchiveMemoryCoreAsync(connection, transaction, trimmedSupersede, nowStr, plannedNewId, renameToId: null, ct);
+            if (superseded)
             {
                 actualSupersededId = trimmedSupersede;
             }
@@ -138,22 +149,51 @@ public sealed class MemoryRepository(KnowledgeDb db)
 
         if (normalizedSlot is not null)
         {
-            var slotId = $"mem:{normalizedProject}:{normalizedCategory}:{normalizedSlot}";
+            var slotId = plannedNewId;
             var existingSlotRowId = await FindRowIdByIdAsync(connection, transaction, slotId, ct);
             if (existingSlotRowId is not null)
             {
-                await UpdateMemoryCoreAsync(
+                if (isCheckpoint)
+                {
+                    await UpdateMemoryCoreAsync(
+                        connection,
+                        transaction,
+                        existingSlotRowId.Value,
+                        slotId,
+                        normalizedCategory,
+                        normalizedFact,
+                        nowStr,
+                        expiresAtStr,
+                        normalizedFiles,
+                        embedding,
+                        ct);
+
+                    await transaction.CommitAsync(ct);
+                    return new RememberResult(
+                        Status: "updated_slot",
+                        Memory: new MemoryItem(slotId, normalizedProject, normalizedCategory, normalizedFact, nowStr, expiresAtStr, normalizedFiles, ComputeStaleFlag(normalizedFiles, nowStr)),
+                        SupersededId: actualSupersededId);
+                }
+
+                var archivedSlotId = await BuildUniqueArchiveSlotIdAsync(connection, transaction, slotId, now, ct);
+                await ArchiveMemoryCoreAsync(connection, transaction, slotId, nowStr, slotId, renameToId: archivedSlotId, ct);
+
+                var replacedSlotRowId = await InsertMemoryCoreAsync(
                     connection,
                     transaction,
-                    existingSlotRowId.Value,
                     slotId,
+                    normalizedProject,
                     normalizedCategory,
                     normalizedFact,
                     nowStr,
                     expiresAtStr,
                     normalizedFiles,
-                    embedding,
                     ct);
+
+                if (db.VectorEnabled && embedding is { Length: KnowledgeDb.EmbeddingDimensions } replacedSlotVec)
+                {
+                    await UpsertMemoryVectorCoreAsync(connection, transaction, replacedSlotRowId, replacedSlotVec, ct);
+                }
 
                 await transaction.CommitAsync(ct);
                 return new RememberResult(
@@ -246,7 +286,7 @@ public sealed class MemoryRepository(KnowledgeDb db)
             }
         }
 
-        var newId = $"mem:{Guid.NewGuid().ToString("N")[..12]}";
+        var newId = plannedNewId;
         var insertedRowId = await InsertMemoryCoreAsync(
             connection,
             transaction,
@@ -284,6 +324,7 @@ public sealed class MemoryRepository(KnowledgeDb db)
         string? project = null,
         string? category = null,
         int limit = 5,
+        bool includeHistory = false,
         CancellationToken ct = default)
     {
         var validatedCategory = NormalizeOptionalCategory(category);
@@ -294,12 +335,13 @@ public sealed class MemoryRepository(KnowledgeDb db)
         }
 
         var scopeProject = ResolveRecallProjectFilter(project);
-        var nowStr = KnowledgeRepository.FormatUtc(DateTimeOffset.UtcNow);
+        var now = DateTimeOffset.UtcNow;
+        var nowStr = KnowledgeRepository.FormatUtc(now);
 
         await PruneExpiredThrottledAsync(nowStr, ct);
 
         var candidateCount = Math.Max(limit * 3, 20);
-        var lexical = await SearchMemoriesLexicalAsync(query, scopeProject, validatedCategory, nowStr, candidateCount, ct);
+        var lexical = await SearchMemoriesLexicalAsync(query, scopeProject, validatedCategory, nowStr, candidateCount, includeHistory, ct);
 
         if (!db.VectorEnabled || queryEmbedding is not { Length: KnowledgeDb.EmbeddingDimensions } vec)
         {
@@ -312,7 +354,7 @@ public sealed class MemoryRepository(KnowledgeDb db)
             return lexical.Count <= limit ? lexical : [.. lexical.Take(limit)];
         }
 
-        return FuseRecallResults(lexical, semantic, scopeProject, limit);
+        return FuseRecallResults(lexical, semantic, scopeProject, limit, now);
     }
 
     public async Task<IReadOnlyList<MemoryItem>> RecallAsync(
@@ -321,6 +363,7 @@ public sealed class MemoryRepository(KnowledgeDb db)
         string? project = null,
         string? category = null,
         int limit = 5,
+        bool includeHistory = false,
         CancellationToken ct = default)
     {
         var validatedCategory = NormalizeOptionalCategory(category);
@@ -331,12 +374,13 @@ public sealed class MemoryRepository(KnowledgeDb db)
         }
 
         var scopeProject = ResolveRecallProjectFilter(project);
-        var nowStr = KnowledgeRepository.FormatUtc(DateTimeOffset.UtcNow);
+        var now = DateTimeOffset.UtcNow;
+        var nowStr = KnowledgeRepository.FormatUtc(now);
 
         await PruneExpiredThrottledAsync(nowStr, ct);
 
         var candidateCount = Math.Max(limit * 3, 20);
-        var lexicalTask = SearchMemoriesLexicalAsync(query, scopeProject, validatedCategory, nowStr, candidateCount, ct);
+        var lexicalTask = SearchMemoriesLexicalAsync(query, scopeProject, validatedCategory, nowStr, candidateCount, includeHistory, ct);
         var embedTask = db.VectorEnabled && embedQueryAsync is not null
             ? embedQueryAsync(ct)
             : null;
@@ -364,18 +408,46 @@ public sealed class MemoryRepository(KnowledgeDb db)
             return lexical.Count <= limit ? lexical : [.. lexical.Take(limit)];
         }
 
-        return FuseRecallResults(lexical, semantic, scopeProject, limit);
+        return FuseRecallResults(lexical, semantic, scopeProject, limit, now);
+    }
+
+    internal static double ComputeRecencyBoost(string category, string updatedAtIso, DateTimeOffset now)
+    {
+        var tauDays = category.ToLowerInvariant() switch
+        {
+            "handoff" or "todo" or "checkpoint" => 7.0,
+            "gotcha" => 90.0,
+            "decision" => 180.0,
+            "preference" => 0.0,
+            _ => 90.0
+        };
+
+        if (tauDays <= 0.0)
+        {
+            return RecencyWeight;
+        }
+
+        if (!DateTimeOffset.TryParse(
+                updatedAtIso,
+                CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
+                out var updatedAt))
+        {
+            return 0.0;
+        }
+
+        var ageDays = Math.Max(0.0, (now - updatedAt).TotalDays);
+        return RecencyWeight * Math.Exp(-ageDays / tauDays);
     }
 
     private static IReadOnlyList<MemoryItem> FuseRecallResults(
         IReadOnlyList<MemoryItem> lexical,
         IReadOnlyList<MemoryItem> semantic,
         string? scopeProject,
-        int limit)
+        int limit,
+        DateTimeOffset now)
     {
-        Func<MemoryItem, double>? boost = scopeProject is not null and not "global"
-            ? item => string.Equals(item.Project, scopeProject, StringComparison.Ordinal) ? ProjectRecallBoost : 0.0
-            : null;
+        var applyProjectBoost = scopeProject is not null and not "global";
 
         return RankFusion.Fuse(
             lexical,
@@ -383,7 +455,16 @@ public sealed class MemoryRepository(KnowledgeDb db)
             static x => x.Id,
             static x => x.UpdatedAt,
             limit,
-            boost);
+            item =>
+            {
+                var extra = ComputeRecencyBoost(item.Category, item.UpdatedAt, now);
+                if (applyProjectBoost && string.Equals(item.Project, scopeProject, StringComparison.Ordinal))
+                {
+                    extra += ProjectRecallBoost;
+                }
+
+                return extra;
+            });
     }
 
     public async Task<ProjectContextResult> GetProjectContextAsync(
@@ -400,7 +481,7 @@ public sealed class MemoryRepository(KnowledgeDb db)
         await using var connection = db.OpenConnection();
         var globalPrefs = await QuerySectionAsync(
             connection,
-            "SELECT id, project, category, fact, updated_at, expires_at, related_files FROM agent_memories WHERE project = 'global' AND category != 'checkpoint' AND (expires_at IS NULL OR expires_at > $now) ORDER BY updated_at DESC LIMIT $limit;",
+            $"SELECT {MemorySelectColumns} FROM agent_memories m WHERE m.project = 'global' AND m.category != 'checkpoint' AND m.valid_to IS NULL AND (m.expires_at IS NULL OR m.expires_at > $now) ORDER BY m.updated_at DESC LIMIT $limit;",
             normalizedProject,
             nowStr,
             limit,
@@ -408,7 +489,7 @@ public sealed class MemoryRepository(KnowledgeDb db)
 
         var checkpoints = await QuerySectionAsync(
             connection,
-            "SELECT id, project, category, fact, updated_at, expires_at, related_files FROM agent_memories WHERE project = $project AND category = 'checkpoint' AND (expires_at IS NULL OR expires_at > $now) ORDER BY updated_at DESC LIMIT $limit;",
+            $"SELECT {MemorySelectColumns} FROM agent_memories m WHERE m.project = $project AND m.category = 'checkpoint' AND m.valid_to IS NULL AND (m.expires_at IS NULL OR m.expires_at > $now) ORDER BY m.updated_at DESC LIMIT $limit;",
             normalizedProject,
             nowStr,
             limit,
@@ -421,7 +502,7 @@ public sealed class MemoryRepository(KnowledgeDb db)
 
         var handoffs = await QuerySectionAsync(
             connection,
-            "SELECT id, project, category, fact, updated_at, expires_at, related_files FROM agent_memories WHERE project = $project AND category IN ('handoff', 'todo') AND (expires_at IS NULL OR expires_at > $now) ORDER BY updated_at DESC LIMIT $limit;",
+            $"SELECT {MemorySelectColumns} FROM agent_memories m WHERE m.project = $project AND m.category IN ('handoff', 'todo') AND m.valid_to IS NULL AND (m.expires_at IS NULL OR m.expires_at > $now) ORDER BY m.updated_at DESC LIMIT $limit;",
             normalizedProject,
             nowStr,
             limit,
@@ -429,7 +510,7 @@ public sealed class MemoryRepository(KnowledgeDb db)
 
         var decisions = await QuerySectionAsync(
             connection,
-            "SELECT id, project, category, fact, updated_at, expires_at, related_files FROM agent_memories WHERE project = $project AND category IN ('decision', 'gotcha', 'preference') AND (expires_at IS NULL OR expires_at > $now) ORDER BY updated_at DESC LIMIT $limit;",
+            $"SELECT {MemorySelectColumns} FROM agent_memories m WHERE m.project = $project AND m.category IN ('decision', 'gotcha', 'preference') AND m.valid_to IS NULL AND (m.expires_at IS NULL OR m.expires_at > $now) ORDER BY m.updated_at DESC LIMIT $limit;",
             normalizedProject,
             nowStr,
             limit,
@@ -445,11 +526,12 @@ public sealed class MemoryRepository(KnowledgeDb db)
 
         await using var connection = db.OpenConnection();
         await using var cmd = connection.CreateCommand();
-        cmd.CommandText = """
-            SELECT id, project, category, fact, updated_at, expires_at, related_files
-            FROM agent_memories
-            WHERE expires_at IS NULL OR expires_at > $now
-            ORDER BY project ASC, category ASC, updated_at DESC;
+        cmd.CommandText = $"""
+            SELECT {MemorySelectColumns}
+            FROM agent_memories m
+            WHERE m.valid_to IS NULL
+              AND (m.expires_at IS NULL OR m.expires_at > $now)
+            ORDER BY m.project ASC, m.category ASC, m.updated_at DESC;
             """;
         cmd.Parameters.AddWithValue("$now", nowStr);
         return await ReadMemoryItemsAsync(cmd, ct);
@@ -482,18 +564,20 @@ public sealed class MemoryRepository(KnowledgeDb db)
         await using var connection = db.OpenConnection();
         await using var cmd = connection.CreateCommand();
         cmd.CommandText = onlyMissing && db.VectorEnabled
-            ? """
-              SELECT m.id, m.project, m.category, m.fact, m.updated_at, m.expires_at, m.related_files
+            ? $"""
+              SELECT {MemorySelectColumns}
               FROM agent_memories m
               LEFT JOIN agent_memories_vec v ON v.mem_rowid = m.rowid
               WHERE v.mem_rowid IS NULL
+                AND m.valid_to IS NULL
                 AND (m.expires_at IS NULL OR m.expires_at > $now)
               ORDER BY m.updated_at DESC;
               """
-            : """
-              SELECT m.id, m.project, m.category, m.fact, m.updated_at, m.expires_at, m.related_files
+            : $"""
+              SELECT {MemorySelectColumns}
               FROM agent_memories m
-              WHERE m.expires_at IS NULL OR m.expires_at > $now
+              WHERE m.valid_to IS NULL
+                AND (m.expires_at IS NULL OR m.expires_at > $now)
               ORDER BY m.updated_at DESC;
               """;
         cmd.Parameters.AddWithValue("$now", nowStr);
@@ -553,7 +637,7 @@ public sealed class MemoryRepository(KnowledgeDb db)
     {
         await using var connection = db.OpenConnection();
         await using var cmd = connection.CreateCommand();
-        cmd.CommandText = "SELECT COUNT(*) FROM agent_memories;";
+        cmd.CommandText = "SELECT COUNT(*) FROM agent_memories WHERE valid_to IS NULL;";
         var result = await cmd.ExecuteScalarAsync(ct);
         return Convert.ToInt32(result, CultureInfo.InvariantCulture);
     }
@@ -650,6 +734,80 @@ public sealed class MemoryRepository(KnowledgeDb db)
         return await delMem.ExecuteNonQueryAsync(ct) > 0;
     }
 
+    private async Task<bool> ArchiveMemoryCoreAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        string id,
+        string validTo,
+        string supersededBy,
+        string? renameToId,
+        CancellationToken ct)
+    {
+        if (db.VectorEnabled)
+        {
+            await using var delVec = connection.CreateCommand();
+            delVec.Transaction = transaction;
+            delVec.CommandText = """
+                DELETE FROM agent_memories_vec
+                WHERE mem_rowid IN (SELECT rowid FROM agent_memories WHERE id = $id AND valid_to IS NULL);
+                """;
+            delVec.Parameters.AddWithValue("$id", id);
+            await delVec.ExecuteNonQueryAsync(ct);
+        }
+
+        await using var cmd = connection.CreateCommand();
+        cmd.Transaction = transaction;
+        cmd.CommandText = renameToId is not null
+            ? """
+              UPDATE agent_memories
+              SET id = $newId,
+                  valid_to = $validTo,
+                  superseded_by = $supersededBy
+              WHERE id = $id AND valid_to IS NULL;
+              """
+            : """
+              UPDATE agent_memories
+              SET valid_to = $validTo,
+                  superseded_by = $supersededBy
+              WHERE id = $id AND valid_to IS NULL;
+              """;
+        cmd.Parameters.AddWithValue("$id", id);
+        cmd.Parameters.AddWithValue("$validTo", validTo);
+        cmd.Parameters.AddWithValue("$supersededBy", supersededBy);
+        if (renameToId is not null)
+        {
+            cmd.Parameters.AddWithValue("$newId", renameToId);
+        }
+
+        return await cmd.ExecuteNonQueryAsync(ct) > 0;
+    }
+
+    private static async Task<string> BuildUniqueArchiveSlotIdAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        string slotId,
+        DateTimeOffset now,
+        CancellationToken ct)
+    {
+        var baseArchiveId = $"{slotId}@{now.UtcDateTime:yyyyMMddHHmmssfff}";
+        var candidate = baseArchiveId;
+        var suffix = 2;
+
+        while (true)
+        {
+            await using var check = connection.CreateCommand();
+            check.Transaction = transaction;
+            check.CommandText = "SELECT 1 FROM agent_memories WHERE id = $id LIMIT 1;";
+            check.Parameters.AddWithValue("$id", candidate);
+            if (await check.ExecuteScalarAsync(ct) is null)
+            {
+                return candidate;
+            }
+
+            candidate = $"{baseArchiveId}-{suffix++}";
+        }
+    }
+
     private static async Task<long?> FindRowIdByIdAsync(
         SqliteConnection connection,
         SqliteTransaction transaction,
@@ -658,7 +816,7 @@ public sealed class MemoryRepository(KnowledgeDb db)
     {
         await using var cmd = connection.CreateCommand();
         cmd.Transaction = transaction;
-        cmd.CommandText = "SELECT rowid FROM agent_memories WHERE id = $id LIMIT 1;";
+        cmd.CommandText = "SELECT rowid FROM agent_memories WHERE id = $id AND valid_to IS NULL LIMIT 1;";
         cmd.Parameters.AddWithValue("$id", id);
 
         var scalar = await cmd.ExecuteScalarAsync(ct);
@@ -677,7 +835,9 @@ public sealed class MemoryRepository(KnowledgeDb db)
         cmd.CommandText = """
             SELECT rowid, id, related_files
             FROM agent_memories
-            WHERE project = $project AND lower(fact) = lower($fact)
+            WHERE project = $project
+              AND lower(fact) = lower($fact)
+              AND valid_to IS NULL
             LIMIT 1;
             """;
         cmd.Parameters.AddWithValue("$project", project);
@@ -808,6 +968,7 @@ public sealed class MemoryRepository(KnowledgeDb db)
             ) v
             JOIN agent_memories m ON m.rowid = v.mem_rowid
             WHERE v.distance < $maxDistance
+              AND m.valid_to IS NULL
               AND m.project IN ($project, 'global')
             ORDER BY v.distance ASC
             LIMIT $limit;
@@ -845,6 +1006,7 @@ public sealed class MemoryRepository(KnowledgeDb db)
         string? category,
         string nowStr,
         int limit,
+        bool includeHistory,
         CancellationToken ct)
     {
         var terms = query.Trim()
@@ -860,14 +1022,16 @@ public sealed class MemoryRepository(KnowledgeDb db)
         await using var connection = db.OpenConnection();
         await using var cmd = connection.CreateCommand();
 
+        var activeFilter = includeHistory ? string.Empty : "\n  AND m.valid_to IS NULL";
+
         if (shortTerms.Length == 0)
         {
-            var sql = new StringBuilder("""
-                SELECT m.id, m.project, m.category, m.fact, m.updated_at, m.expires_at, m.related_files
+            var sql = new StringBuilder($"""
+                SELECT {MemorySelectColumns}
                 FROM agent_memories_fts f
                 JOIN agent_memories m ON m.rowid = f.rowid
                 WHERE agent_memories_fts MATCH $fts
-                  AND (m.expires_at IS NULL OR m.expires_at > $now)
+                  AND (m.expires_at IS NULL OR m.expires_at > $now){activeFilter}
                 """);
             cmd.Parameters.AddWithValue("$fts", KnowledgeRepository.BuildFtsPhraseExpression(longTerms));
             cmd.Parameters.AddWithValue("$now", nowStr);
@@ -878,10 +1042,10 @@ public sealed class MemoryRepository(KnowledgeDb db)
         }
         else
         {
-            var sql = new StringBuilder("""
-                SELECT m.id, m.project, m.category, m.fact, m.updated_at, m.expires_at, m.related_files
+            var sql = new StringBuilder($"""
+                SELECT {MemorySelectColumns}
                 FROM agent_memories m
-                WHERE (m.expires_at IS NULL OR m.expires_at > $now)
+                WHERE (m.expires_at IS NULL OR m.expires_at > $now){activeFilter}
                 """);
             cmd.Parameters.AddWithValue("$now", nowStr);
 
@@ -922,8 +1086,8 @@ public sealed class MemoryRepository(KnowledgeDb db)
 
         await using var connection = db.OpenConnection();
         await using var cmd = connection.CreateCommand();
-        var sql = new StringBuilder("""
-            SELECT m.id, m.project, m.category, m.fact, m.updated_at, m.expires_at, m.related_files
+        var sql = new StringBuilder($"""
+            SELECT {MemorySelectColumns}
             FROM (
                 SELECT mem_rowid, distance
                 FROM agent_memories_vec
@@ -933,6 +1097,7 @@ public sealed class MemoryRepository(KnowledgeDb db)
             ) v
             JOIN agent_memories m ON m.rowid = v.mem_rowid
             WHERE v.distance < $maxDistance
+              AND m.valid_to IS NULL
               AND (m.expires_at IS NULL OR m.expires_at > $now)
             """);
 
@@ -972,6 +1137,8 @@ public sealed class MemoryRepository(KnowledgeDb db)
         {
             var updatedAt = reader.GetString(4);
             var relatedFiles = reader.FieldCount > 6 && !reader.IsDBNull(6) ? reader.GetString(6) : null;
+            var validTo = reader.FieldCount > 7 && !reader.IsDBNull(7) ? reader.GetString(7) : null;
+            var supersededBy = reader.FieldCount > 8 && !reader.IsDBNull(8) ? reader.GetString(8) : null;
             results.Add(new MemoryItem(
                 Id: reader.GetString(0),
                 Project: reader.GetString(1),
@@ -980,7 +1147,9 @@ public sealed class MemoryRepository(KnowledgeDb db)
                 UpdatedAt: updatedAt,
                 ExpiresAt: reader.IsDBNull(5) ? null : reader.GetString(5),
                 RelatedFiles: relatedFiles,
-                IsStale: ComputeStaleFlag(relatedFiles, updatedAt)));
+                IsStale: ComputeStaleFlag(relatedFiles, updatedAt),
+                ValidTo: validTo,
+                SupersededBy: supersededBy));
         }
 
         return results;

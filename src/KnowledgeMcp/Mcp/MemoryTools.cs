@@ -47,24 +47,25 @@ public sealed class MemoryTools(
     }
 
     [McpServerTool(Name = "recall", ReadOnly = true, Idempotent = true, OpenWorld = false)]
-    [Description("Hybrid FTS5 + sqlite-vec (RRF) search over shared agent_memories. When project is set, returns both project-scoped and global memories with isStale checks. Supports English and Korean queries.")]
+    [Description("Hybrid FTS5 + sqlite-vec (RRF) search over shared agent_memories with category-aware recency scoring. When project is set, returns both project-scoped and global memories with isStale checks. Pass include_history=true to include archived/superseded history. Supports English and Korean queries.")]
     public async Task<IReadOnlyList<MemoryItem>> Recall(
         [Description("Search keywords or semantic query (English, Korean, or code terms)")] string query,
         [Description("Optional project slug (returns project + global; omit or pass '*' for all projects)")] string? project = null,
         [Description("Optional filter: preference | decision | gotcha | handoff | todo | checkpoint")] string? category = null,
         [Description("Max results to return (default 5, max 10)")] int limit = 5,
+        [Description("Optional: set true to include archived/superseded bitemporal history entries")] bool include_history = false,
         CancellationToken ct = default)
     {
         var clamped = Math.Clamp(limit, 1, 10);
         if (cache is null)
         {
-            return await ExecuteRecallAsync(query, project, category, clamped, ct);
+            return await ExecuteRecallAsync(query, project, category, clamped, include_history, ct);
         }
 
-        var cacheKey = $"recall:{TextFormatting.CollapseWhitespace(query).ToLowerInvariant()}|{project?.Trim().ToLowerInvariant() ?? "*"}|{category?.Trim().ToLowerInvariant() ?? "*"}|{clamped}|{(embeddingProvider is not null && repository.VectorEnabled ? 1 : 0)}";
+        var cacheKey = $"recall:{TextFormatting.CollapseWhitespace(query).ToLowerInvariant()}|{project?.Trim().ToLowerInvariant() ?? "*"}|{category?.Trim().ToLowerInvariant() ?? "*"}|{clamped}|{(include_history ? 1 : 0)}|{(embeddingProvider is not null && repository.VectorEnabled ? 1 : 0)}";
         var cached = await cache.GetOrAddAsync(
             cacheKey,
-            token => ExecuteRecallAsync(query, project, category, clamped, token),
+            token => ExecuteRecallAsync(query, project, category, clamped, include_history, token),
             ct);
         return MemoryRepository.RefreshStaleFlags(cached);
     }
@@ -74,6 +75,7 @@ public sealed class MemoryTools(
         string? project,
         string? category,
         int clamped,
+        bool includeHistory,
         CancellationToken ct)
     {
         if (embeddingProvider is not null && repository.VectorEnabled && !string.IsNullOrWhiteSpace(query))
@@ -84,10 +86,11 @@ public sealed class MemoryTools(
                 project,
                 category,
                 clamped,
+                includeHistory,
                 ct);
         }
 
-        return repository.RecallAsync(query, queryEmbedding: null, project, category, clamped, ct);
+        return repository.RecallAsync(query, queryEmbedding: null, project, category, clamped, includeHistory, ct);
     }
 
     [McpServerTool(Name = "get_project_context", ReadOnly = true, Idempotent = true, OpenWorld = false)]

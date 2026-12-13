@@ -1,6 +1,7 @@
 ﻿using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using KnowledgeMcp.Cli;
 using KnowledgeMcp.Collectors;
 using KnowledgeMcp.Embeddings;
@@ -50,7 +51,8 @@ static async Task<int> RunServeAsync(string dbPath)
 
     var toolJsonOptions = new JsonSerializerOptions(McpJsonUtilities.DefaultOptions)
     {
-        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
     };
     toolJsonOptions.TypeInfoResolverChain.Insert(0, KnowledgeJsonContext.Default);
 

@@ -8,7 +8,8 @@ namespace KnowledgeMcp.Serialization;
 
 [JsonSourceGenerationOptions(
     PropertyNameCaseInsensitive = true,
-    PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
+    PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
+    DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
 [JsonSerializable(typeof(HnAlgoliaCollector.AlgoliaResponse))]
 [JsonSerializable(typeof(GitHubSearchCollector.GitHubSearchResponse))]
 [JsonSerializable(typeof(List<GitHubReleaseCollector.GitHubReleaseItem>))]
