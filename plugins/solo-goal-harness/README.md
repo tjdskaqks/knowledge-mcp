@@ -1,4 +1,4 @@
-# Solo Goal Harness (`v2.0.0`)
+# Solo Goal Harness (`v2.1.0`)
 
 **English** | [한국어](README.ko.md)
 
@@ -13,7 +13,8 @@ A universal autonomous goal harness plugin for **Antigravity**, **Claude Code**,
 | **Compaction amnesia** (losing progress after context compact) | `SessionStart` hook injects a compact pointer to `.agents/goal-ledger.json` whenever a goal is active (silent otherwise). |
 | **Runaway retry loops** (burning tokens on identical failures) | `PostToolUse` + `PreInvocation` circuit breaker halts after repeated identical failing commands (default: 3). |
 | **Test cheating** (`--no-verify`, `.skip`, `Skip =`) | Anti-skip gate blocks test-bypass flags and test-skip edits during active goals. |
-| **Destructive blast radius** (`git reset --hard`, `rm -rf /`, `git push --force`) | `PreToolUse` firewall: `balanced` default prompts in interactive chat (1 click) and denies during unattended `/goal`. |
+| **Destructive blast radius** (`git reset --hard`, `rm -rf /`, `git push --force`) | `PreToolUse` / `BeforeTool` firewall: `balanced` default prompts in interactive chat (1 click) and denies during unattended `/goal`. |
+| **Hardcoded secret leaks** (AWS, GitHub, Anthropic, OpenAI, Google, Slack, PEM keys) | Static secret scan gate inspects file writes and shell commands (`balanced`: `force_ask`/`ask` interactively, `deny` in active `/goal`) without ever echoing the matched secret value. |
 
 ## Included Skills
 
@@ -33,7 +34,8 @@ A universal autonomous goal harness plugin for **Antigravity**, **Claude Code**,
   ```bash
   gemini extensions install https://github.com/tjdskaqks/knowledge-mcp --path plugins/solo-goal-harness
   ```
-- **Codex CLI**: Load the `skills/` directory via `.codex-plugin/plugin.json` or copy `skills/*` into `~/.codex/skills/`.
+  Native hook definitions (`SessionStart`, `BeforeTool`, `AfterTool`, `AfterAgent`, ms timeouts) are shipped in [`hooks/gemini-hooks.json`](hooks/gemini-hooks.json) (kept separate from Claude Code's `hooks/hooks.json` so seconds vs. milliseconds timeouts and event names never collide). Merge into `.gemini/settings.json` or replace `hooks/hooks.json` in a standalone Gemini extension install.
+- **Codex CLI**: Load via `.codex-plugin/plugin.json` (which auto-wires `skills/*` and native [`hooks/codex-hooks.json`](hooks/codex-hooks.json) using `${PLUGIN_ROOT}`), or copy `skills/*` into `~/.codex/skills/`.
 
 ## Configurable Policy Presets
 
@@ -46,6 +48,8 @@ The default preset is **`balanced`** (smart defaults with zero friction during i
 | `outsideWriteInteractive` | `allow` | `force_ask` / `ask` | `allow` |
 | `outsideWriteInGoal` | `force_ask` / `ask` | `deny` | `allow` |
 | `antiTestSkip` | `deny` | `deny` | `off` |
+| `secretScanInteractive` | `force_ask` / `ask` | `deny` | `off` |
+| `secretScanInGoal` | `deny` | `deny` | `force_ask` / `ask` |
 | `stopVerify` | `true` | `true` | `true` |
 | `maxIdenticalFailures` | `3` | `2` | `5` |
 

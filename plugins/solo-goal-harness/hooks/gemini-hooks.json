@@ -1,0 +1,54 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "name": "goal-session-recovery",
+            "type": "command",
+            "command": "python \"${extensionPath}/scripts/goal_guard.py\" || python3 \"${extensionPath}/scripts/goal_guard.py\" || py -3 \"${extensionPath}/scripts/goal_guard.py\"",
+            "timeout": 5000
+          }
+        ]
+      }
+    ],
+    "BeforeTool": [
+      {
+        "matcher": "run_shell_command|write_file|replace",
+        "hooks": [
+          {
+            "name": "goal-before-tool-guard",
+            "type": "command",
+            "command": "python \"${extensionPath}/scripts/goal_guard.py\" || python3 \"${extensionPath}/scripts/goal_guard.py\" || py -3 \"${extensionPath}/scripts/goal_guard.py\"",
+            "timeout": 10000
+          }
+        ]
+      }
+    ],
+    "AfterTool": [
+      {
+        "matcher": "run_shell_command",
+        "hooks": [
+          {
+            "name": "goal-after-tool-telemetry",
+            "type": "command",
+            "command": "python \"${extensionPath}/scripts/goal_guard.py\" || python3 \"${extensionPath}/scripts/goal_guard.py\" || py -3 \"${extensionPath}/scripts/goal_guard.py\"",
+            "timeout": 5000
+          }
+        ]
+      }
+    ],
+    "AfterAgent": [
+      {
+        "hooks": [
+          {
+            "name": "goal-after-agent-verify",
+            "type": "command",
+            "command": "python \"${extensionPath}/scripts/goal_guard.py\" || python3 \"${extensionPath}/scripts/goal_guard.py\" || py -3 \"${extensionPath}/scripts/goal_guard.py\"",
+            "timeout": 30000
+          }
+        ]
+      }
+    ]
+  }
+}

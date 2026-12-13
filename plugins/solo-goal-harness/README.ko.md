@@ -1,4 +1,4 @@
-# Solo Goal Harness (`v2.0.0`)
+# Solo Goal Harness (`v2.1.0`)
 
 [English](README.md) | **한국어**
 
@@ -14,6 +14,7 @@
 | **동일 오류 무한 재시도 루프** | `PostToolUse` + `PreInvocation` 회로 차단기가 동일 실패 명령 반복(기본 3회) 시 즉시 중단합니다. |
 | **테스트 우회/스킵** (`--no-verify`, `.skip`, `Skip =`) | 활성 목표 실행 중 테스트 스킵 플래그 및 스킵 코드 편집을 차단합니다. |
 | **파괴적 명령 폭발 반경** (`git reset --hard`, `rm -rf /`, `git push --force`) | `balanced` 기본 정책: 일반 대화에서는 1클릭 승인(`force_ask`/`ask`), 자율 `/goal` 실행 중에는 즉시 차단(`deny`). |
+| **하드코딩 시크릿 유출** (AWS, GitHub, Anthropic, OpenAI, Google, Slack, PEM 키) | 정적 시크릿 스캔 게이트가 파일 쓰기 및 셸 명령을 검사(`balanced`: 대화형 `force_ask`/`ask`, 활성 `/goal` 중 `deny`)하며, 사유 메시지에 실제 시크릿 값을 절대 노출하지 않습니다. |
 
 ## 포함 스킬 (3종)
 
@@ -33,7 +34,8 @@
   ```bash
   gemini extensions install https://github.com/tjdskaqks/knowledge-mcp --path plugins/solo-goal-harness
   ```
-- **Codex CLI**: `.codex-plugin/plugin.json` 또는 `skills/*`를 `~/.codex/skills/`에 복사해 사용.
+  네이티브 훅 정의(`SessionStart`, `BeforeTool`, `AfterTool`, `AfterAgent`, 밀리초 타임아웃)는 [`hooks/gemini-hooks.json`](hooks/gemini-hooks.json)에 제공됩니다(Claude Code의 `hooks/hooks.json`과 초/밀리초 단위 및 이벤트명 충돌을 피하기 위해 분리). `.gemini/settings.json`에 병합하거나 단독 Gemini 확장 설치 시 `hooks/hooks.json`으로 교체해 사용하세요.
+- **Codex CLI**: `.codex-plugin/plugin.json`으로 로드하면 `skills/*`와 네이티브 [`hooks/codex-hooks.json`](hooks/codex-hooks.json)(`${PLUGIN_ROOT}` 사용)이 함께 연결됩니다. 또는 `skills/*`를 `~/.codex/skills/`에 복사해 사용할 수 있습니다.
 
 ## 선택형 정책 프리셋 (`balanced` 기본)
 
@@ -46,6 +48,8 @@
 | `outsideWriteInteractive` | `allow` | `force_ask` / `ask` | `allow` |
 | `outsideWriteInGoal` | `force_ask` / `ask` | `deny` | `allow` |
 | `antiTestSkip` | `deny` | `deny` | `off` |
+| `secretScanInteractive` | `force_ask` / `ask` | `deny` | `off` |
+| `secretScanInGoal` | `deny` | `deny` | `force_ask` / `ask` |
 | `stopVerify` | `true` | `true` | `true` |
 | `maxIdenticalFailures` | `3` | `2` | `5` |
 

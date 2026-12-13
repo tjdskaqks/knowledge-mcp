@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """
-Solo Goal Harness v2.0.0 — Universal Deterministic Hook Engine & Ledger CLI.
+Solo Goal Harness v2.1.0 — Universal Deterministic Hook Engine & Ledger CLI.
 
-Supports Antigravity (camelCase protojson), Claude Code / Gemini CLI / Codex (snake_case):
-  - SessionStart : Compaction-proof lightweight pointer when .agents/goal-ledger.json is active (0 tokens when idle).
-  - PreToolUse   : Context-aware destructive command firewall (interactive=force_ask/ask, active /goal=deny),
-                   outside-workspace write guard, repeated failing command circuit breaker,
-                   and active-goal test-skip (Verifier Theater) prevention.
-  - PostToolUse  : Consecutive error & command-signature failure telemetry.
-  - PreInvocation: Hard runaway invocation & consecutive error circuit breaker (zero prompt bloat).
-  - Stop         : Session-isolated (ownerSessionId) deterministic slice & verifyCommand exit gate.
-  - CLI          : init | pass-slice | status | cancel | config.
+Supports Antigravity (camelCase protojson), Claude Code, Gemini CLI, and OpenAI Codex CLI (snake_case):
+  - SessionStart         : Compaction-proof lightweight pointer when .agents/goal-ledger.json is active (0 tokens when idle).
+  - PreToolUse/BeforeTool: Context-aware destructive command firewall (interactive=force_ask/ask, active /goal=deny),
+                           static secret scan gate (never leaks matched secret in reason),
+                           outside-workspace write guard, repeated failing command circuit breaker,
+                           and active-goal test-skip (Verifier Theater) prevention.
+  - PostToolUse/AfterTool: Consecutive error & command-signature failure telemetry.
+  - PreInvocation        : Hard runaway invocation & consecutive error circuit breaker (zero prompt bloat).
+  - Stop/AfterAgent      : Session-isolated (ownerSessionId) deterministic slice & verifyCommand exit gate.
+  - CLI                  : init | pass-slice | status | cancel | config.
 """
 
 from __future__ import annotations
@@ -34,6 +35,8 @@ PRESETS: dict[str, dict[str, Any]] = {
         "outsideWriteInGoal": "force_ask",
         "outsideWriteInteractive": "allow",
         "antiTestSkip": "deny",
+        "secretScanInteractive": "force_ask",
+        "secretScanInGoal": "deny",
         "stopVerify": True,
         "maxIdenticalFailures": 3,
         "maxConsecutiveErrors": 8,
@@ -48,6 +51,8 @@ PRESETS: dict[str, dict[str, Any]] = {
         "outsideWriteInGoal": "deny",
         "outsideWriteInteractive": "force_ask",
         "antiTestSkip": "deny",
+        "secretScanInteractive": "deny",
+        "secretScanInGoal": "deny",
         "stopVerify": True,
         "maxIdenticalFailures": 2,
         "maxConsecutiveErrors": 5,
@@ -62,6 +67,8 @@ PRESETS: dict[str, dict[str, Any]] = {
         "outsideWriteInGoal": "allow",
         "outsideWriteInteractive": "allow",
         "antiTestSkip": "off",
+        "secretScanInteractive": "off",
+        "secretScanInGoal": "force_ask",
         "stopVerify": True,
         "maxIdenticalFailures": 5,
         "maxConsecutiveErrors": 12,
@@ -77,6 +84,8 @@ OPTION_VALIDATORS: dict[str, tuple[str, tuple[str, ...] | None]] = {
     "outsideWriteInGoal": ("enum", ("deny", "force_ask", "allow")),
     "outsideWriteInteractive": ("enum", ("deny", "force_ask", "allow")),
     "antiTestSkip": ("enum", ("deny", "force_ask", "off")),
+    "secretScanInteractive": ("enum", ("deny", "force_ask", "off")),
+    "secretScanInGoal": ("enum", ("deny", "force_ask", "off")),
     "stopVerify": ("bool", None),
     "maxIdenticalFailures": ("int", None),
     "maxConsecutiveErrors": ("int", None),
@@ -112,6 +121,47 @@ TEST_SKIP_RE = re.compile(
     r"(\[(?:Fact|Theory)\s*\([^\]]*\bSkip\s*=|\bSkip\s*=\s*\"|@Disabled\b|\b(?:it|test|describe)\.skip\s*\(|@pytest\.mark\.skip\b)",
     re.IGNORECASE,
 )
+
+SECRET_SCAN_RULES: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"AKIA[0-9A-Z]{16}"), "AWS Access Key"),
+    (re.compile(r"gh[pousr]_[A-Za-z0-9]{36,}"), "GitHub Classic/OAuth Token"),
+    (re.compile(r"github_pat_[A-Za-z0-9_]{60,}"), "GitHub Fine-Grained PAT"),
+    (re.compile(r"sk-ant-[A-Za-z0-9_-]{20,}"), "Anthropic API Key"),
+    (re.compile(r"sk-(proj-)?[A-Za-z0-9_-]{32,}"), "OpenAI API Key"),
+    (re.compile(r"AIza[0-9A-Za-z_-]{35}"), "Google API Key"),
+    (re.compile(r"xox[baprs]-[A-Za-z0-9-]{10,}"), "Slack Token"),
+    (re.compile(r"-----BEGIN ([A-Z]+ )?PRIVATE KEY-----"), "Private Key PEM"),
+]
+
+GEMINI_ONLY_EVENTS = frozenset(
+    {
+        "BeforeTool",
+        "AfterTool",
+        "AfterAgent",
+        "BeforeAgent",
+        "BeforeModel",
+        "AfterModel",
+        "BeforeToolSelection",
+        "PreCompress",
+        "SessionEnd",
+        "Notification",
+    }
+)
+
+PATCH_FILE_HEADER_RE = re.compile(
+    r"^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s+(.+?)\s*$",
+    re.MULTILINE,
+)
+
+
+def detect_secret_pattern(text: str) -> str | None:
+    """Return the matched secret pattern name without ever exposing the matched secret value."""
+    if not text:
+        return None
+    for pattern, label in SECRET_SCAN_RULES:
+        if pattern.search(text):
+            return label
+    return None
 
 
 def utc_now_iso() -> str:
@@ -221,6 +271,15 @@ def save_state(conversation_id: str, state: dict[str, Any]) -> None:
 
 
 def detect_harness(payload: dict[str, Any]) -> str:
+    snake_event = str(payload.get("hook_event_name") or "")
+    if snake_event in GEMINI_ONLY_EVENTS:
+        return "gemini"
+    if snake_event == "SessionStart" and "timestamp" in payload:
+        return "gemini"
+    if "turn_id" in payload:
+        return "codex"
+    if snake_event == "SessionStart" and "model" in payload and "permission_mode" in payload:
+        return "codex"
     if "hook_event_name" in payload or "tool_name" in payload or "tool_input" in payload:
         return "claude"
     return "antigravity"
@@ -280,7 +339,12 @@ def is_allowed_write_path(target_path: str, payload: dict[str, Any]) -> bool:
     if not target_path or not target_path.strip():
         return True
     try:
-        target_norm = os.path.normcase(str(Path(target_path.strip()).resolve()))
+        candidate = Path(target_path.strip())
+        if not candidate.is_absolute():
+            cwd = payload.get("cwd")
+            if isinstance(cwd, str) and cwd.strip():
+                candidate = Path(cwd.strip()) / candidate
+        target_norm = os.path.normcase(str(candidate.resolve()))
     except OSError:
         return True
 
@@ -288,11 +352,12 @@ def is_allowed_write_path(target_path: str, payload: dict[str, Any]) -> bool:
     cwd = payload.get("cwd")
     if isinstance(cwd, str) and cwd.strip():
         roots.append(cwd.strip())
-    ws_list = payload.get("workspacePaths")
-    if isinstance(ws_list, list):
-        for item in ws_list:
-            if isinstance(item, str) and item.strip():
-                roots.append(item.strip())
+    for key in ("workspacePaths", "workspace_roots"):
+        ws_list = payload.get(key)
+        if isinstance(ws_list, list):
+            for item in ws_list:
+                if isinstance(item, str) and item.strip():
+                    roots.append(item.strip())
     art_dir = payload.get("artifactDirectoryPath")
     if isinstance(art_dir, str) and art_dir.strip():
         roots.append(art_dir.strip())
@@ -309,16 +374,54 @@ def is_allowed_write_path(target_path: str, payload: dict[str, Any]) -> bool:
     return False
 
 
+def extract_patch_paths(patch_text: str) -> list[str]:
+    return [m.group(1).strip() for m in PATCH_FILE_HEADER_RE.finditer(patch_text) if m.group(1).strip()]
+
+
 def parse_tool_invocation(payload: dict[str, Any], harness: str) -> tuple[str, str, str, str]:
     """Return normalized (kind, command, file_path, written_text)."""
-    if harness == "claude":
+    if harness == "gemini":
         tname = str(payload.get("tool_name") or "")
         tinput = payload.get("tool_input") or {}
-        if tname in ("Bash", "run_command"):
+        if not isinstance(tinput, dict):
+            tinput = {}
+        if tname in ("run_shell_command", "shell", "Bash"):
             return "shell", str(tinput.get("command") or ""), "", ""
-        if tname in ("Write", "Edit", "MultiEdit"):
+        if tname in ("write_file", "replace"):
             fp = str(tinput.get("file_path") or tinput.get("path") or "")
             chunks: list[str] = []
+            for k in ("content", "new_string"):
+                v = tinput.get(k)
+                if isinstance(v, str):
+                    chunks.append(v)
+            return "write", "", fp, "\n".join(chunks)
+        return "other", "", "", ""
+
+    if harness in ("claude", "codex"):
+        tname = str(payload.get("tool_name") or "")
+        raw_input = payload.get("tool_input")
+        tinput = raw_input if isinstance(raw_input, dict) else {}
+        if tname in ("Bash", "run_command", "shell", "shell_command", "exec_command"):
+            raw_cmd = tinput.get("command")
+            if isinstance(raw_cmd, list):
+                cmd_str = " ".join(str(x) for x in raw_cmd)
+            else:
+                cmd_str = str(raw_cmd or "")
+            return "shell", cmd_str, "", ""
+        if tname == "apply_patch":
+            if isinstance(raw_input, str):
+                patch_text = raw_input
+            else:
+                patch_text = str(tinput.get("patch") or tinput.get("input") or tinput.get("content") or "")
+            fp = str(tinput.get("file_path") or tinput.get("path") or "")
+            if not fp and patch_text:
+                paths = extract_patch_paths(patch_text)
+                if paths:
+                    fp = paths[0]
+            return "write", "", fp, patch_text
+        if tname in ("Write", "Edit", "MultiEdit"):
+            fp = str(tinput.get("file_path") or tinput.get("path") or "")
+            chunks = []
             for k in ("content", "new_string"):
                 v = tinput.get(k)
                 if isinstance(v, str):
@@ -364,6 +467,27 @@ def format_pretool_response(harness: str, decision: str, reason: str = "") -> di
                 "permissionDecisionReason": reason,
             }
         }
+    if harness == "codex":
+        # Codex output_parser.rs rejects permissionDecision:allow without updatedInput and rejects permissionDecision:ask.
+        if decision == "allow":
+            return {}
+        codex_reason = (
+            f"{reason} (Codex CLI는 ask 결정을 지원하지 않아 안전하게 차단했습니다.)"
+            if decision == "force_ask"
+            else reason
+        )
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": codex_reason,
+            }
+        }
+    if harness == "gemini":
+        if decision == "allow":
+            return {"decision": "allow"}
+        gemini_decision = "ask" if decision == "force_ask" else decision
+        return {"decision": gemini_decision, "reason": reason}
     if decision == "allow":
         return {"decision": "allow"}
     return {"decision": decision, "reason": reason}
@@ -387,7 +511,7 @@ def handle_session_start(payload: dict[str, Any], harness: str) -> dict[str, Any
         f"[Solo Goal Harness] Active goal: {ledger.get('goal')} ({done}/{len(slices)} passed). "
         f"Next slice: {next_slice}. Call knowledge MCP `get_project_context` to restore active checkpoint and gotchas."
     )
-    if harness == "claude":
+    if harness in ("claude", "codex", "gemini"):
         return {
             "hookSpecificOutput": {
                 "hookEventName": "SessionStart",
@@ -414,6 +538,8 @@ def handle_pre_tool_use(payload: dict[str, Any], harness: str) -> dict[str, Any]
     goal_active = bool(ledger and ledger.get("status") == "active")
     opts = load_effective_options(ledger)
 
+    secret_action = str(opts["secretScanInGoal"] if goal_active else opts["secretScanInteractive"])
+
     if kind == "shell":
         destructive_action = str(opts["destructiveInGoal"] if goal_active else opts["destructiveInteractive"])
         if destructive_action != "off":
@@ -430,6 +556,21 @@ def handle_pre_tool_use(payload: dict[str, Any], harness: str) -> dict[str, Any]
                         destructive_action,
                         f"[Goal Harness PreToolUse Firewall] {mode_label} 중 위험 명령 패턴({label})이 감지되었습니다. {hint}",
                     )
+
+        if secret_action != "off":
+            secret_label = detect_secret_pattern(cmd)
+            if secret_label is not None:
+                mode_label = "활성 /goal 자율 실행" if goal_active else "대화형 세션"
+                hint = (
+                    "실제 키를 명령어에 직접 포함하지 말고 환경 변수나 시크릿 저장소를 사용하세요."
+                    if secret_action == "deny"
+                    else "테스트용 더미 값이거나 의도한 작업이라면 승인 버튼으로 진행할 수 있습니다."
+                )
+                return format_pretool_response(
+                    harness,
+                    secret_action,
+                    f"[Goal Harness Secret Scan] {mode_label} 중 시크릿 패턴({secret_label})이 감지되었습니다. {hint}",
+                )
 
         max_identical = int(opts.get("maxIdenticalFailures", 3))
         if max_identical > 0 and cmd.strip():
@@ -449,16 +590,39 @@ def handle_pre_tool_use(payload: dict[str, Any], harness: str) -> dict[str, Any]
         return format_pretool_response(harness, "allow")
 
     if kind == "write":
+        write_paths = [target_path] if target_path else []
+        if str(payload.get("tool_name") or "") == "apply_patch":
+            for p in extract_patch_paths(written):
+                if p not in write_paths:
+                    write_paths.append(p)
+
         outside_action = str(opts["outsideWriteInGoal"] if goal_active else opts["outsideWriteInteractive"])
-        if outside_action != "allow" and not is_allowed_write_path(target_path, payload):
-            return format_pretool_response(
-                harness,
-                outside_action,
-                f"[Goal Harness Workspace Boundary] 워크스페이스 및 아티팩트 폴더 외부 경로 쓰기가 감지되었습니다: {target_path}",
-            )
+        if outside_action != "allow":
+            for wp in write_paths:
+                if not is_allowed_write_path(wp, payload):
+                    return format_pretool_response(
+                        harness,
+                        outside_action,
+                        f"[Goal Harness Workspace Boundary] 워크스페이스 및 아티팩트 폴더 외부 경로 쓰기가 감지되었습니다: {wp}",
+                    )
+
+        if secret_action != "off":
+            secret_label = detect_secret_pattern(written)
+            if secret_label is not None:
+                mode_label = "활성 /goal 자율 실행" if goal_active else "대화형 세션"
+                hint = (
+                    "실제 키를 파일에 직접 하드코딩하지 말고 환경 변수나 시크릿 저장소를 사용하세요."
+                    if secret_action == "deny"
+                    else "테스트용 더미 값이거나 의도한 작업이라면 승인 버튼으로 진행할 수 있습니다."
+                )
+                return format_pretool_response(
+                    harness,
+                    secret_action,
+                    f"[Goal Harness Secret Scan] {mode_label} 중 시크릿 패턴({secret_label})이 감지되었습니다. {hint}",
+                )
 
         anti_skip_action = str(opts.get("antiTestSkip", "deny"))
-        if goal_active and anti_skip_action != "off" and TEST_FILE_RE.search(target_path):
+        if goal_active and anti_skip_action != "off" and any(TEST_FILE_RE.search(wp) for wp in write_paths):
             if TEST_SKIP_RE.search(written):
                 return format_pretool_response(
                     harness,
@@ -480,13 +644,27 @@ def handle_post_tool_use(payload: dict[str, Any], harness: str) -> dict[str, Any
         return {}
 
     conv_id = get_session_id(payload) or "default"
-    if harness == "claude":
+    if harness in ("claude", "codex", "gemini"):
         resp = payload.get("tool_response")
         is_err = False
         err_text = ""
         if isinstance(resp, dict):
-            is_err = bool(resp.get("is_error")) or int(resp.get("exit_code") or 0) != 0
-            err_text = str(resp.get("stderr") or resp.get("error") or "")
+            raw_exit = resp.get("exit_code")
+            if raw_exit is None:
+                raw_exit = resp.get("Exit Code")
+            try:
+                exit_nonzero = int(raw_exit or 0) != 0
+            except (TypeError, ValueError):
+                exit_nonzero = False
+            raw_err = resp.get("error")
+            has_err_obj = bool(raw_err)
+            is_err = bool(resp.get("is_error")) or exit_nonzero or has_err_obj
+            if isinstance(raw_err, dict):
+                err_text = str(raw_err.get("message") or raw_err)
+            else:
+                err_text = str(resp.get("stderr") or raw_err or "")
+            if is_err and not err_text.strip():
+                err_text = f"exit status {raw_exit}" if exit_nonzero else "tool error"
         error = err_text.strip() if is_err else ""
     else:
         error = str(payload.get("error") or "").strip()
@@ -609,7 +787,12 @@ def handle_stop(payload: dict[str, Any], harness: str) -> dict[str, Any]:
     if max_continuations <= 0 or int(payload.get("executionNum") or 0) >= max_continuations:
         return {}
 
-    continue_decision = "continue" if harness == "antigravity" else "block"
+    if harness == "antigravity":
+        continue_decision = "continue"
+    elif harness == "gemini":
+        continue_decision = "deny"
+    else:
+        continue_decision = "block"
 
     slices = ledger.get("slices") or []
     pending = [
@@ -726,18 +909,18 @@ def run_hook_mode() -> int:
     try:
         if event == "SessionStart":
             response = handle_session_start(payload, harness)
-        elif event == "PreToolUse":
+        elif event in ("PreToolUse", "BeforeTool"):
             response = handle_pre_tool_use(payload, harness)
-        elif event == "PostToolUse":
+        elif event in ("PostToolUse", "AfterTool"):
             response = handle_post_tool_use(payload, harness)
         elif event == "PreInvocation":
             response = handle_pre_invocation(payload)
-        elif event == "Stop":
+        elif event in ("Stop", "AfterAgent"):
             response = handle_stop(payload, harness)
         else:
             response = {}
     except Exception:
-        response = format_pretool_response(harness, "allow") if event == "PreToolUse" else {}
+        response = format_pretool_response(harness, "allow") if event in ("PreToolUse", "BeforeTool") else {}
 
     sys.stdout.buffer.write((json.dumps(response, ensure_ascii=False) + "\n").encode("utf-8"))
     sys.stdout.buffer.flush()
@@ -758,6 +941,7 @@ def run_cli_mode(argv: list[str]) -> int:
     p_init.add_argument("--destructive-goal", choices=("deny", "force_ask", "off"), default=None)
     p_init.add_argument("--outside-write-goal", choices=("deny", "force_ask", "allow"), default=None)
     p_init.add_argument("--anti-test-skip", choices=("deny", "force_ask", "off"), default=None)
+    p_init.add_argument("--secret-scan-goal", choices=("deny", "force_ask", "off"), default=None)
     p_init.add_argument("--no-stop-verify", action="store_true")
     p_init.add_argument("--max-invocations", type=int, default=None)
     p_init.add_argument("--max-errors", type=int, default=None)
@@ -839,6 +1023,8 @@ def run_cli_mode(argv: list[str]) -> int:
             options["outsideWriteInGoal"] = ns.outside_write_goal
         if ns.anti_test_skip:
             options["antiTestSkip"] = ns.anti_test_skip
+        if ns.secret_scan_goal:
+            options["secretScanInGoal"] = ns.secret_scan_goal
         if ns.no_stop_verify:
             options["stopVerify"] = False
         if ns.max_invocations is not None:
@@ -893,7 +1079,7 @@ def run_cli_mode(argv: list[str]) -> int:
         lines = [
             f"Goal   : {ledger.get('goal')}",
             f"Status : {ledger.get('status')} ({done}/{len(slices)} slices passed)",
-            f"Policy : preset={eff.get('preset')} (destructiveInGoal={eff.get('destructiveInGoal')}, outsideWriteInGoal={eff.get('outsideWriteInGoal')}, antiTestSkip={eff.get('antiTestSkip')}, stopVerify={eff.get('stopVerify')})",
+            f"Policy : preset={eff.get('preset')} (destructiveInGoal={eff.get('destructiveInGoal')}, outsideWriteInGoal={eff.get('outsideWriteInGoal')}, antiTestSkip={eff.get('antiTestSkip')}, secretScanInGoal={eff.get('secretScanInGoal')}, stopVerify={eff.get('stopVerify')})",
             f"Verify : {ledger.get('verifyCommand') or '(none)'}",
         ]
         for s in slices:

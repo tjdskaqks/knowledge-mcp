@@ -712,6 +712,582 @@ class GoalGuardTests(unittest.TestCase):
         )
         self.assertEqual(parent_stop.get("decision"), "continue")
 
+    def test_secret_scan_gate_modes_patterns_and_no_secret_leak(self) -> None:
+        # Build synthetic test tokens dynamically so fixtures test exact patterns safely
+        samples = [
+            ("AWS Access Key", "AKIA" + "0123456789ABCDEF"),
+            ("GitHub Classic/OAuth Token", "ghp_" + "A1b2C3d4E5f6" * 3),
+            ("GitHub Fine-Grained PAT", "github_pat_" + "a1B2c3D4e5_" * 6),
+            ("Anthropic API Key", "sk-ant-" + "api03_ABCDEFGHIJKLMN1234567890"),
+            ("OpenAI API Key", "sk-proj-" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6"),
+            ("Google API Key", "AIza" + "SyA1B2C3D4E5F6G7H8I9J0K1L2M3N4O5P6Q"),
+            ("Slack Token", "xoxb-" + "1234567890-abcdef123456"),
+            ("Private Key PEM", "-----BEGIN RSA PRIVATE KEY-----\nMIIEfakekeydata"),
+        ]
+        aws_label, aws_token = samples[0]
+
+        # 1. Interactive (balanced default) -> Antigravity force_ask, Claude ask; never leak secret
+        agy_write = self._run_hook(
+            {
+                "hookEventName": "PreToolUse",
+                "conversationId": "conv-sec-scan",
+                "cwd": str(self.workspace),
+                "toolCall": {
+                    "name": "write_file",
+                    "args": {
+                        "Path": str(self.workspace / "config.py"),
+                        "Content": f'AWS_KEY = "{aws_token}"\n',
+                    },
+                },
+            }
+        )
+        self.assertEqual(agy_write.get("decision"), "force_ask")
+        self.assertIn(aws_label, agy_write.get("reason", ""))
+        self.assertNotIn(aws_token, agy_write.get("reason", ""))
+
+        agy_shell = self._run_hook(
+            {
+                "hookEventName": "PreToolUse",
+                "conversationId": "conv-sec-scan",
+                "cwd": str(self.workspace),
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": f"export AWS_ACCESS_KEY_ID={aws_token}"},
+                },
+            }
+        )
+        self.assertEqual(agy_shell.get("decision"), "force_ask")
+        self.assertIn(aws_label, agy_shell.get("reason", ""))
+        self.assertNotIn(aws_token, agy_shell.get("reason", ""))
+
+        cc_write = self._run_hook(
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": "cc-sec-1",
+                "cwd": str(self.workspace),
+                "tool_name": "Write",
+                "tool_input": {
+                    "file_path": str(self.workspace / "config.py"),
+                    "content": f'AWS_KEY = "{aws_token}"\n',
+                },
+            }
+        )
+        cc_out = cc_write.get("hookSpecificOutput", {})
+        self.assertEqual(cc_out.get("permissionDecision"), "ask")
+        self.assertIn(aws_label, cc_out.get("permissionDecisionReason", ""))
+        self.assertNotIn(aws_token, cc_out.get("permissionDecisionReason", ""))
+
+        # 2. Normal text and normal command -> allow
+        self.assertEqual(
+            self._run_hook(
+                {
+                    "hookEventName": "PreToolUse",
+                    "conversationId": "conv-sec-scan",
+                    "cwd": str(self.workspace),
+                    "toolCall": {
+                        "name": "write_file",
+                        "args": {
+                            "Path": str(self.workspace / "app.py"),
+                            "Content": 'API_KEY = os.environ["AWS_ACCESS_KEY_ID"]\n',
+                        },
+                    },
+                }
+            ).get("decision"),
+            "allow",
+        )
+        self.assertEqual(
+            self._run_hook(
+                {
+                    "hookEventName": "PreToolUse",
+                    "conversationId": "conv-sec-scan",
+                    "cwd": str(self.workspace),
+                    "toolCall": {
+                        "name": "run_command",
+                        "args": {"CommandLine": "python -m unittest"},
+                    },
+                }
+            ).get("decision"),
+            "allow",
+        )
+
+        # 3. Permissive preset -> interactive off (allow), active goal force_ask
+        self.assertEqual(self._run_cli("config", "--preset", "permissive").returncode, 0)
+        perm_interactive = self._run_hook(
+            {
+                "hookEventName": "PreToolUse",
+                "conversationId": "conv-sec-perm",
+                "cwd": str(self.workspace),
+                "toolCall": {
+                    "name": "write_file",
+                    "args": {
+                        "Path": str(self.workspace / "config.py"),
+                        "Content": f'AWS_KEY = "{aws_token}"\n',
+                    },
+                },
+            }
+        )
+        self.assertEqual(perm_interactive.get("decision"), "allow")
+
+        # 4. Active /goal (balanced default) -> deny for all 8 patterns, never leaking secret value
+        self.assertEqual(self._run_cli("config", "--reset").returncode, 0)
+        self._init_active_goal()
+        for label, token in samples:
+            with self.subTest(kind="write", label=label):
+                resp = self._run_hook(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "conversationId": "conv-sec-goal",
+                        "cwd": str(self.workspace),
+                        "toolCall": {
+                            "name": "write_file",
+                            "args": {
+                                "Path": str(self.workspace / "secrets.txt"),
+                                "Content": f"value={token}\n",
+                            },
+                        },
+                    }
+                )
+                self.assertEqual(resp.get("decision"), "deny")
+                self.assertIn(label, resp.get("reason", ""))
+                self.assertNotIn(token, resp.get("reason", ""))
+            with self.subTest(kind="shell", label=label):
+                resp = self._run_hook(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "conversationId": "conv-sec-goal",
+                        "cwd": str(self.workspace),
+                        "toolCall": {
+                            "name": "run_command",
+                            "args": {"CommandLine": f'echo "{token}"'},
+                        },
+                    }
+                )
+                self.assertEqual(resp.get("decision"), "deny")
+                self.assertIn(label, resp.get("reason", ""))
+                self.assertNotIn(token, resp.get("reason", ""))
+
+        # 5. CLI init --secret-scan-goal off overrides active goal behavior
+        self._init_active_goal("--secret-scan-goal", "off")
+        override_resp = self._run_hook(
+            {
+                "hookEventName": "PreToolUse",
+                "conversationId": "conv-sec-off",
+                "cwd": str(self.workspace),
+                "toolCall": {
+                    "name": "write_file",
+                    "args": {
+                        "Path": str(self.workspace / "fixture.txt"),
+                        "Content": f"dummy={aws_token}\n",
+                    },
+                },
+            }
+        )
+        self.assertEqual(override_resp.get("decision"), "allow")
+
+    def test_gemini_cli_native_hooks_lifecycle(self) -> None:
+        aws_token = "AKIA" + "0123456789ABCDEF"
+
+        # 1. Idle SessionStart with Gemini timestamp -> {}
+        self.assertEqual(
+            self._run_hook(
+                {
+                    "hook_event_name": "SessionStart",
+                    "session_id": "gem-owner-1",
+                    "transcript_path": str(self.root / "transcript.json"),
+                    "cwd": str(self.workspace),
+                    "timestamp": "2026-12-13T08:00:00Z",
+                    "source": "startup",
+                }
+            ),
+            {},
+        )
+
+        # 2. Interactive BeforeTool destructive shell -> {"decision": "ask", "reason": ...}
+        gem_ask = self._run_hook(
+            {
+                "hook_event_name": "BeforeTool",
+                "session_id": "gem-owner-1",
+                "transcript_path": str(self.root / "transcript.json"),
+                "cwd": str(self.workspace),
+                "timestamp": "2026-12-13T08:00:01Z",
+                "tool_name": "run_shell_command",
+                "tool_input": {"command": "git reset --hard HEAD~1"},
+            }
+        )
+        self.assertEqual(gem_ask.get("decision"), "ask")
+        self.assertTrue(gem_ask.get("reason"))
+
+        # 3. Safe BeforeTool -> {"decision": "allow"}
+        gem_allow = self._run_hook(
+            {
+                "hook_event_name": "BeforeTool",
+                "session_id": "gem-owner-1",
+                "cwd": str(self.workspace),
+                "timestamp": "2026-12-13T08:00:02Z",
+                "tool_name": "run_shell_command",
+                "tool_input": {"command": "git status"},
+            }
+        )
+        self.assertEqual(gem_allow, {"decision": "allow"})
+
+        # 4. Active goal bound to gem-owner-1
+        self._init_active_goal("--session-id", "gem-owner-1")
+
+        # Active SessionStart -> hookSpecificOutput.additionalContext
+        gem_start = self._run_hook(
+            {
+                "hook_event_name": "SessionStart",
+                "session_id": "gem-owner-1",
+                "cwd": str(self.workspace),
+                "timestamp": "2026-12-13T08:00:03Z",
+                "source": "resume",
+            }
+        )
+        self.assertIn("Build MVP", gem_start["hookSpecificOutput"]["additionalContext"])
+
+        # Active BeforeTool write_file secret -> {"decision": "deny"} without leaking secret
+        gem_secret = self._run_hook(
+            {
+                "hook_event_name": "BeforeTool",
+                "session_id": "gem-owner-1",
+                "cwd": str(self.workspace),
+                "timestamp": "2026-12-13T08:00:04Z",
+                "tool_name": "write_file",
+                "tool_input": {
+                    "file_path": "src/config.py",
+                    "content": f'KEY = "{aws_token}"\n',
+                },
+            }
+        )
+        self.assertEqual(gem_secret.get("decision"), "deny")
+        self.assertIn("AWS Access Key", gem_secret.get("reason", ""))
+        self.assertNotIn(aws_token, gem_secret.get("reason", ""))
+
+        # Active BeforeTool replace inserting @Disabled -> {"decision": "deny"}
+        gem_skip = self._run_hook(
+            {
+                "hook_event_name": "BeforeTool",
+                "session_id": "gem-owner-1",
+                "cwd": str(self.workspace),
+                "timestamp": "2026-12-13T08:00:05Z",
+                "tool_name": "replace",
+                "tool_input": {
+                    "file_path": "tests/OrderTest.kt",
+                    "old_string": "@Test",
+                    "new_string": "@Disabled\n@Test",
+                },
+            }
+        )
+        self.assertEqual(gem_skip.get("decision"), "deny")
+
+        # AfterTool error tracking triggers circuit breaker on 4th identical BeforeTool
+        for _ in range(3):
+            self.assertEqual(
+                self._run_hook(
+                    {
+                        "hook_event_name": "AfterTool",
+                        "session_id": "gem-owner-1",
+                        "cwd": str(self.workspace),
+                        "timestamp": "2026-12-13T08:00:06Z",
+                        "tool_name": "run_shell_command",
+                        "tool_input": {"command": "pytest -q"},
+                        "tool_response": {"error": "Command failed with exit code 1"},
+                    }
+                ),
+                {},
+            )
+        gem_breaker = self._run_hook(
+            {
+                "hook_event_name": "BeforeTool",
+                "session_id": "gem-owner-1",
+                "cwd": str(self.workspace),
+                "timestamp": "2026-12-13T08:00:07Z",
+                "tool_name": "run_shell_command",
+                "tool_input": {"command": "pytest -q"},
+            }
+        )
+        self.assertEqual(gem_breaker.get("decision"), "deny")
+        self.assertIn("Circuit Breaker", gem_breaker.get("reason", ""))
+
+        # AfterAgent owner incomplete -> {"decision": "deny", "reason": ...}
+        gem_after = self._run_hook(
+            {
+                "hook_event_name": "AfterAgent",
+                "session_id": "gem-owner-1",
+                "cwd": str(self.workspace),
+                "timestamp": "2026-12-13T08:00:08Z",
+                "prompt": "Finish MVP",
+                "prompt_response": "Done!",
+                "stop_hook_active": False,
+            }
+        )
+        self.assertEqual(gem_after.get("decision"), "deny")
+        self.assertIn("S1", gem_after.get("reason", ""))
+
+        # AfterAgent with stop_hook_active=True or non-owner session -> {}
+        self.assertEqual(
+            self._run_hook(
+                {
+                    "hook_event_name": "AfterAgent",
+                    "session_id": "gem-owner-1",
+                    "cwd": str(self.workspace),
+                    "timestamp": "2026-12-13T08:00:09Z",
+                    "stop_hook_active": True,
+                }
+            ),
+            {},
+        )
+        self.assertEqual(
+            self._run_hook(
+                {
+                    "hook_event_name": "AfterAgent",
+                    "session_id": "gem-subagent-2",
+                    "cwd": str(self.workspace),
+                    "timestamp": "2026-12-13T08:00:10Z",
+                    "stop_hook_active": False,
+                }
+            ),
+            {},
+        )
+
+        # Pass S1 -> AfterAgent allows cleanly and marks completed
+        self.assertEqual(
+            self._run_cli("pass-slice", "--workspace", str(self.workspace), "--id", "S1").returncode,
+            0,
+        )
+        self.assertEqual(
+            self._run_hook(
+                {
+                    "hook_event_name": "AfterAgent",
+                    "session_id": "gem-owner-1",
+                    "cwd": str(self.workspace),
+                    "timestamp": "2026-12-13T08:00:11Z",
+                    "stop_hook_active": False,
+                }
+            ),
+            {},
+        )
+        ledger = json.loads((self.workspace / ".agents" / "goal-ledger.json").read_text(encoding="utf-8"))
+        self.assertEqual(ledger["status"], "completed")
+
+    def test_codex_cli_native_hooks_lifecycle(self) -> None:
+        openai_token = "sk-proj-" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6"
+
+        # 1. Idle SessionStart (Codex schema with model & permission_mode) -> {}
+        self.assertEqual(
+            self._run_hook(
+                {
+                    "hook_event_name": "SessionStart",
+                    "session_id": "codex-owner-1",
+                    "transcript_path": None,
+                    "cwd": str(self.workspace),
+                    "model": "gpt-5-codex",
+                    "permission_mode": "default",
+                    "source": "startup",
+                }
+            ),
+            {},
+        )
+
+        # 2. Safe PreToolUse (with turn_id) -> {} (Codex rejects permissionDecision:allow without updatedInput)
+        codex_allow = self._run_hook(
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": "codex-owner-1",
+                "turn_id": "turn-1",
+                "cwd": str(self.workspace),
+                "model": "gpt-5-codex",
+                "permission_mode": "default",
+                "tool_name": "Bash",
+                "tool_input": {"command": "git status"},
+                "tool_use_id": "call-1",
+            }
+        )
+        self.assertEqual(codex_allow, {})
+
+        # 3. Interactive destructive Bash -> permissionDecision: "deny" (Codex explicitly rejects "ask")
+        codex_interactive_deny = self._run_hook(
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": "codex-owner-1",
+                "turn_id": "turn-1",
+                "cwd": str(self.workspace),
+                "model": "gpt-5-codex",
+                "permission_mode": "default",
+                "tool_name": "Bash",
+                "tool_input": {"command": "git reset --hard HEAD~1"},
+                "tool_use_id": "call-2",
+            }
+        )
+        self.assertEqual(
+            codex_interactive_deny.get("hookSpecificOutput", {}).get("permissionDecision"),
+            "deny",
+        )
+        self.assertTrue(
+            codex_interactive_deny.get("hookSpecificOutput", {}).get("permissionDecisionReason")
+        )
+
+        # 4. Active goal bound to codex-owner-1
+        self._init_active_goal("--session-id", "codex-owner-1")
+
+        # Active SessionStart -> hookSpecificOutput.additionalContext
+        codex_start = self._run_hook(
+            {
+                "hook_event_name": "SessionStart",
+                "session_id": "codex-owner-1",
+                "cwd": str(self.workspace),
+                "model": "gpt-5-codex",
+                "permission_mode": "default",
+                "source": "compact",
+            }
+        )
+        self.assertIn("Build MVP", codex_start["hookSpecificOutput"]["additionalContext"])
+
+        # Active PreToolUse apply_patch with hardcoded secret -> deny, no secret leakage
+        codex_secret = self._run_hook(
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": "codex-owner-1",
+                "turn_id": "turn-2",
+                "cwd": str(self.workspace),
+                "tool_name": "apply_patch",
+                "tool_input": {
+                    "patch": (
+                        "*** Begin Patch\n"
+                        "*** Update File: src/client.py\n"
+                        f'+API_KEY = "{openai_token}"\n'
+                        "*** End Patch\n"
+                    )
+                },
+                "tool_use_id": "call-3",
+            }
+        )
+        codex_secret_out = codex_secret.get("hookSpecificOutput", {})
+        self.assertEqual(codex_secret_out.get("permissionDecision"), "deny")
+        self.assertIn("OpenAI API Key", codex_secret_out.get("permissionDecisionReason", ""))
+        self.assertNotIn(openai_token, codex_secret_out.get("permissionDecisionReason", ""))
+
+        # Active PreToolUse apply_patch adding test skip -> deny
+        codex_skip = self._run_hook(
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": "codex-owner-1",
+                "turn_id": "turn-2",
+                "cwd": str(self.workspace),
+                "tool_name": "apply_patch",
+                "tool_input": {
+                    "patch": (
+                        "*** Begin Patch\n"
+                        "*** Update File: tests/SampleTests.cs\n"
+                        '+[Fact(Skip = "broken")]\n'
+                        "*** End Patch\n"
+                    )
+                },
+                "tool_use_id": "call-4",
+            }
+        )
+        self.assertEqual(
+            codex_skip.get("hookSpecificOutput", {}).get("permissionDecision"),
+            "deny",
+        )
+
+        # PostToolUse error tracking triggers circuit breaker
+        for idx in range(3):
+            self.assertEqual(
+                self._run_hook(
+                    {
+                        "hook_event_name": "PostToolUse",
+                        "session_id": "codex-owner-1",
+                        "turn_id": "turn-2",
+                        "cwd": str(self.workspace),
+                        "tool_name": "Bash",
+                        "tool_input": {"command": "dotnet test"},
+                        "tool_response": {"exit_code": 1, "stderr": "1 test failed"},
+                        "tool_use_id": f"call-fail-{idx}",
+                    }
+                ),
+                {},
+            )
+        codex_breaker = self._run_hook(
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": "codex-owner-1",
+                "turn_id": "turn-2",
+                "cwd": str(self.workspace),
+                "tool_name": "Bash",
+                "tool_input": {"command": "dotnet test"},
+                "tool_use_id": "call-fail-4",
+            }
+        )
+        self.assertEqual(
+            codex_breaker.get("hookSpecificOutput", {}).get("permissionDecision"),
+            "deny",
+        )
+        self.assertIn(
+            "Circuit Breaker",
+            codex_breaker.get("hookSpecificOutput", {}).get("permissionDecisionReason", ""),
+        )
+
+        # Stop owner incomplete -> {"decision": "block", "reason": ...}
+        codex_stop = self._run_hook(
+            {
+                "hook_event_name": "Stop",
+                "session_id": "codex-owner-1",
+                "turn_id": "turn-2",
+                "cwd": str(self.workspace),
+                "stop_hook_active": False,
+                "last_assistant_message": "All done",
+            }
+        )
+        self.assertEqual(codex_stop.get("decision"), "block")
+        self.assertIn("S1", codex_stop.get("reason", ""))
+
+        # Stop with stop_hook_active=True or non-owner session -> {}
+        self.assertEqual(
+            self._run_hook(
+                {
+                    "hook_event_name": "Stop",
+                    "session_id": "codex-owner-1",
+                    "turn_id": "turn-2",
+                    "cwd": str(self.workspace),
+                    "stop_hook_active": True,
+                }
+            ),
+            {},
+        )
+        self.assertEqual(
+            self._run_hook(
+                {
+                    "hook_event_name": "Stop",
+                    "session_id": "codex-child-2",
+                    "turn_id": "turn-2",
+                    "cwd": str(self.workspace),
+                    "stop_hook_active": False,
+                }
+            ),
+            {},
+        )
+
+        # Pass S1 -> Stop allows cleanly and marks completed
+        self.assertEqual(
+            self._run_cli("pass-slice", "--workspace", str(self.workspace), "--id", "S1").returncode,
+            0,
+        )
+        self.assertEqual(
+            self._run_hook(
+                {
+                    "hook_event_name": "Stop",
+                    "session_id": "codex-owner-1",
+                    "turn_id": "turn-3",
+                    "cwd": str(self.workspace),
+                    "stop_hook_active": False,
+                }
+            ),
+            {},
+        )
+        ledger = json.loads((self.workspace / ".agents" / "goal-ledger.json").read_text(encoding="utf-8"))
+        self.assertEqual(ledger["status"], "completed")
+
     def test_polyglot_run_py_cmd_executes_goal_guard(self) -> None:
         launcher = SCRIPT_PATH.parent / "run-py.cmd"
         self.assertTrue(launcher.is_file(), f"Missing polyglot launcher at {launcher}")
