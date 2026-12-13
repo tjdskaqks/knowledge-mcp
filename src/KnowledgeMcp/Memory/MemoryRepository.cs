@@ -138,12 +138,25 @@ public sealed class MemoryRepository(KnowledgeDb db)
         if (!string.IsNullOrWhiteSpace(supersedeId))
         {
             var trimmedSupersede = supersedeId.Trim();
-            var superseded = isCheckpoint
-                ? await DeleteMemoryCoreAsync(connection, transaction, trimmedSupersede, ct)
-                : await ArchiveMemoryCoreAsync(connection, transaction, trimmedSupersede, nowStr, plannedNewId, renameToId: null, ct);
-            if (superseded)
+            var isSameAsSlot = normalizedSlot is not null
+                && string.Equals(trimmedSupersede, plannedNewId, StringComparison.Ordinal);
+
+            if (isSameAsSlot)
             {
-                actualSupersededId = trimmedSupersede;
+                // Handled atomically by the slot-overwrite archive branch below so id=slotId never collides.
+                actualSupersededId = await FindRowIdByIdAsync(connection, transaction, trimmedSupersede, ct) is not null
+                    ? trimmedSupersede
+                    : null;
+            }
+            else
+            {
+                var superseded = isCheckpoint
+                    ? await DeleteMemoryCoreAsync(connection, transaction, trimmedSupersede, ct)
+                    : await ArchiveMemoryCoreAsync(connection, transaction, trimmedSupersede, nowStr, plannedNewId, renameToId: null, ct);
+                if (superseded)
+                {
+                    actualSupersededId = trimmedSupersede;
+                }
             }
         }
 
@@ -243,6 +256,11 @@ public sealed class MemoryRepository(KnowledgeDb db)
                 embedding,
                 ct);
 
+            if (actualSupersededId is not null && !isCheckpoint)
+            {
+                await UpdateSupersededByAsync(connection, transaction, actualSupersededId, exactMatch.Value.Id, ct);
+            }
+
             await transaction.CommitAsync(ct);
             return new RememberResult(
                 Status: "merged_duplicate",
@@ -273,6 +291,11 @@ public sealed class MemoryRepository(KnowledgeDb db)
                         normalizedFiles ?? closest.Item.RelatedFiles,
                         vec,
                         ct);
+
+                    if (actualSupersededId is not null && !isCheckpoint)
+                    {
+                        await UpdateSupersededByAsync(connection, transaction, actualSupersededId, closest.Item.Id, ct);
+                    }
 
                     await transaction.CommitAsync(ct);
                     var mergedFiles = normalizedFiles ?? closest.Item.RelatedFiles;
@@ -780,6 +803,21 @@ public sealed class MemoryRepository(KnowledgeDb db)
         }
 
         return await cmd.ExecuteNonQueryAsync(ct) > 0;
+    }
+
+    private static async Task UpdateSupersededByAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        string archivedId,
+        string finalTargetId,
+        CancellationToken ct)
+    {
+        await using var cmd = connection.CreateCommand();
+        cmd.Transaction = transaction;
+        cmd.CommandText = "UPDATE agent_memories SET superseded_by = $target WHERE id = $id AND valid_to IS NOT NULL;";
+        cmd.Parameters.AddWithValue("$target", finalTargetId);
+        cmd.Parameters.AddWithValue("$id", archivedId);
+        await cmd.ExecuteNonQueryAsync(ct);
     }
 
     private static async Task<string> BuildUniqueArchiveSlotIdAsync(

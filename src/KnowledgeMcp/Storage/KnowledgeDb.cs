@@ -194,6 +194,7 @@ public sealed class KnowledgeDb : IDisposable
         using var pragma = connection.CreateCommand();
         pragma.CommandText = """
             PRAGMA busy_timeout = 5000;
+            PRAGMA synchronous = NORMAL;
             PRAGMA cache_size = -16384;
             PRAGMA mmap_size = 268435456;
             PRAGMA temp_store = MEMORY;

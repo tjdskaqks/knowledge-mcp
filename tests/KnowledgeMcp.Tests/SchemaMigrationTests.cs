@@ -151,6 +151,12 @@ public sealed class SchemaMigrationTests : IDisposable
                 mRidCmd.CommandText = "SELECT rid FROM agent_memories WHERE id = 'mem:legacy-7';";
                 Assert.Equal(7L, Convert.ToInt64(await mRidCmd.ExecuteScalarAsync()));
             }
+
+            await using (var idxCmd = conn.CreateCommand())
+            {
+                idxCmd.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_knowledge_docs_published';";
+                Assert.Equal(1, Convert.ToInt32(await idxCmd.ExecuteScalarAsync()));
+            }
         }
 
         var docsRepo = new KnowledgeRepository(db);

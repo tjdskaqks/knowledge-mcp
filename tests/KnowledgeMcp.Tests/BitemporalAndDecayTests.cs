@@ -106,6 +106,16 @@ public sealed class BitemporalAndDecayTests : IDisposable
         var cpHistory = await tools.Recall("Checkpoint", project: "app", include_history: true);
         Assert.Single(cpHistory);
         Assert.Contains("step 2", cpHistory[0].Fact);
+
+        // 4. Passing same slotId as both slot and supersede_id archives cleanly without UNIQUE collision
+        var sameSlotSuperseded = await repo.RememberAsync(
+            "API uses cursor v3 pagination.",
+            "decision",
+            "app",
+            supersedeId: "mem:app:decision:api-style",
+            slot: "api-style");
+        Assert.Equal("updated_slot", sameSlotSuperseded.Status);
+        Assert.Equal("mem:app:decision:api-style", sameSlotSuperseded.SupersededId);
     }
 
     [Fact]

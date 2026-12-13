@@ -90,5 +90,15 @@ public sealed class ReadCacheTests : IDisposable
         var ctx2 = await memToolsA.GetProjectContext("app");
         Assert.Equal(4, cacheA.HitCount);
         Assert.Equal(true, Assert.Single(ctx2.ProjectDecisionsAndGotchas).IsStale);
+
+        // 5. Short TTL expiry forces cache miss even when write_gen is unchanged
+        var shortTtlCache = new ReadCache(dbA, ttl: TimeSpan.FromMilliseconds(25));
+        var shortTools = new KnowledgeTools(docsRepoA, embeddingProvider: null, cache: shortTtlCache);
+        _ = await shortTools.GetRecent(since_days: 7, limit: 5);
+        _ = await shortTools.GetRecent(since_days: 7, limit: 5);
+        Assert.Equal(1, shortTtlCache.HitCount);
+        await Task.Delay(50);
+        _ = await shortTools.GetRecent(since_days: 7, limit: 5);
+        Assert.Equal(1, shortTtlCache.HitCount);
     }
 }
