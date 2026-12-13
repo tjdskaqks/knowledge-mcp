@@ -323,6 +323,28 @@ public static partial class SetupService
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
     }
 
+    private sealed record ClientTarget(
+        string Name,
+        string Label,
+        string[] ConfigSegments,
+        string[] DetectDirSegments,
+        string Marker,
+        bool IsToml,
+        bool IncludeTrust,
+        bool DetectByConfigFile = false)
+    {
+        public string ResolveConfigPath(string home) => Path.Combine([home, .. ConfigSegments]);
+        public string ResolveDetectDir(string home) => Path.Combine([home, .. DetectDirSegments]);
+    }
+
+    private static readonly ClientTarget[] Targets =
+    [
+        new("antigravity", "Antigravity", [".gemini", "config", "mcp_config.json"], [".gemini", "config"], "\"knowledge\"", IsToml: false, IncludeTrust: false),
+        new("gemini", "Gemini CLI", [".gemini", "settings.json"], [".gemini"], "\"knowledge\"", IsToml: false, IncludeTrust: true),
+        new("claude", "Claude Code", [".claude.json"], [], "\"knowledge\"", IsToml: false, IncludeTrust: false, DetectByConfigFile: true),
+        new("codex", "Codex CLI", [".codex", "config.toml"], [".codex"], "[mcp_servers.knowledge]", IsToml: true, IncludeTrust: false)
+    ];
+
     private static async Task ConfigureClientsAsync(
         HashSet<string> selected,
         string exePath,
@@ -333,18 +355,12 @@ public static partial class SetupService
         var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         var onlyDetected = selected.Contains("detected");
 
-        var targets = new (string Name, string ConfigPath, string DetectDir, bool IsToml, bool IncludeTrust)[]
+        foreach (var target in Targets)
         {
-            ("antigravity", Path.Combine(home, ".gemini", "config", "mcp_config.json"), Path.Combine(home, ".gemini", "config"), false, false),
-            ("gemini", Path.Combine(home, ".gemini", "settings.json"), Path.Combine(home, ".gemini"), false, true),
-            ("claude", Path.Combine(home, ".claude.json"), home, false, false),
-            ("codex", Path.Combine(home, ".codex", "config.toml"), Path.Combine(home, ".codex"), true, false)
-        };
-
-        foreach (var target in targets)
-        {
+            var configPath = target.ResolveConfigPath(home);
+            var detectDir = target.ResolveDetectDir(home);
             var shouldConfigure = onlyDetected
-                ? (target.Name == "claude" ? File.Exists(target.ConfigPath) : Directory.Exists(target.DetectDir))
+                ? (target.DetectByConfigFile ? File.Exists(configPath) : Directory.Exists(detectDir))
                 : selected.Contains(target.Name);
 
             if (!shouldConfigure)
@@ -354,31 +370,31 @@ public static partial class SetupService
 
             if (dryRun)
             {
-                Console.WriteLine($"[Setup] (dry-run) Would register 'knowledge' in {target.Name}: {target.ConfigPath}");
+                Console.WriteLine($"[Setup] (dry-run) Would register 'knowledge' in {target.Name}: {configPath}");
                 continue;
             }
 
-            var parentDir = Path.GetDirectoryName(target.ConfigPath);
+            var parentDir = Path.GetDirectoryName(configPath);
             if (!string.IsNullOrEmpty(parentDir))
             {
                 Directory.CreateDirectory(parentDir);
             }
 
-            var existing = File.Exists(target.ConfigPath)
-                ? await File.ReadAllTextAsync(target.ConfigPath, Encoding.UTF8, ct)
+            var existing = File.Exists(configPath)
+                ? await File.ReadAllTextAsync(configPath, Encoding.UTF8, ct)
                 : string.Empty;
 
-            if (File.Exists(target.ConfigPath))
+            if (File.Exists(configPath))
             {
-                File.Copy(target.ConfigPath, target.ConfigPath + ".bak", overwrite: true);
+                File.Copy(configPath, configPath + ".bak", overwrite: true);
             }
 
             var updated = target.IsToml
                 ? MergeCodexTomlConfig(existing, exePath, dbPath)
                 : MergeJsonMcpConfig(existing, exePath, dbPath, target.IncludeTrust);
 
-            await File.WriteAllTextAsync(target.ConfigPath, updated, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), ct);
-            Console.WriteLine($"[Setup] Registered 'knowledge' in {target.Name}: {target.ConfigPath}");
+            await File.WriteAllTextAsync(configPath, updated, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), ct);
+            Console.WriteLine($"[Setup] Registered 'knowledge' in {target.Name}: {configPath}");
         }
     }
 
@@ -432,12 +448,12 @@ public static partial class SetupService
     private static List<string> DetectRegisteredClients()
     {
         var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        var found = new List<string>();
+        var found = new List<string>(Targets.Length);
 
-        CheckFile(Path.Combine(home, ".gemini", "config", "mcp_config.json"), "\"knowledge\"", "Antigravity", found);
-        CheckFile(Path.Combine(home, ".gemini", "settings.json"), "\"knowledge\"", "Gemini CLI", found);
-        CheckFile(Path.Combine(home, ".claude.json"), "\"knowledge\"", "Claude Code", found);
-        CheckFile(Path.Combine(home, ".codex", "config.toml"), "[mcp_servers.knowledge]", "Codex CLI", found);
+        foreach (var target in Targets)
+        {
+            CheckFile(target.ResolveConfigPath(home), target.Marker, target.Label, found);
+        }
 
         return found;
     }

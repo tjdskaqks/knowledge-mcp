@@ -75,8 +75,26 @@ static async Task<int> RunServeAsync(string dbPath)
         .WithTools<KnowledgeTools>(toolJsonOptions)
         .WithTools<MemoryTools>(toolJsonOptions);
 
-    await builder.Build().RunAsync();
+    var app = builder.Build();
+    if (embedder is not null)
+    {
+        _ = WarmupEmbedderInBackgroundAsync(embedder);
+    }
+
+    await app.RunAsync();
     return 0;
+}
+
+static async Task WarmupEmbedderInBackgroundAsync(LocalOnnxEmbeddingProvider embedder)
+{
+    try
+    {
+        await embedder.WarmupAsync();
+    }
+    catch (Exception ex) when (ex is not OperationCanceledException)
+    {
+        Console.Error.WriteLine($"[Warmup] Local ONNX warmup warning: {ex.Message}");
+    }
 }
 
 static async Task<int> RunCollectAsync(string dbPath)
@@ -156,7 +174,12 @@ static async Task<int> RunImportNotesAsync(string dbPath, string? targetDirector
     if (notes.Count > 0)
     {
         await repository.UpsertBatchAsync(notes);
-        await EmbedDocumentsAsync(db, repository, notes);
+        await EmbedBatchAsync(
+            db,
+            notes,
+            static d => d.Id,
+            LocalOnnxEmbeddingProvider.BuildDocumentEmbeddingText,
+            (batch, ct) => repository.UpsertVectorBatchAsync(batch, ct));
     }
 
     var totalCount = await repository.CountAsync();
@@ -229,10 +252,20 @@ static async Task<int> RunEmbedAsync(string dbPath, bool reindex)
     var repository = new KnowledgeRepository(db);
     var memoryRepository = new MemoryRepository(db);
     var targets = await repository.GetDocumentsForEmbeddingAsync(onlyMissing: !reindex);
-    var embeddedDocs = await EmbedDocumentsAsync(db, repository, targets);
+    var embeddedDocs = await EmbedBatchAsync(
+        db,
+        targets,
+        static d => d.Id,
+        LocalOnnxEmbeddingProvider.BuildDocumentEmbeddingText,
+        (batch, ct) => repository.UpsertVectorBatchAsync(batch, ct));
 
     var memoryTargets = await memoryRepository.GetMemoriesForEmbeddingAsync(onlyMissing: !reindex);
-    var embeddedMemories = await EmbedMemoriesAsync(db, memoryRepository, memoryTargets);
+    var embeddedMemories = await EmbedBatchAsync(
+        db,
+        memoryTargets,
+        static m => m.Id,
+        static m => $"[{m.Project}/{m.Category}] {m.Fact}",
+        (batch, ct) => memoryRepository.UpsertMemoryVectorBatchAsync(batch, ct));
 
     var totalDocs = await repository.CountAsync();
     var totalVectors = await repository.VectorCountAsync();
@@ -241,32 +274,6 @@ static async Task<int> RunEmbedAsync(string dbPath, bool reindex)
 
     Console.WriteLine($"[Embed] docs={embeddedDocs} ({totalVectors}/{totalDocs}), memories={embeddedMemories} ({totalMemoryVectors}/{totalMemories}), reindex={reindex}, db={db.DbPath}");
     return 0;
-}
-
-static async Task<int> EmbedMemoriesAsync(
-    KnowledgeDb db,
-    MemoryRepository repository,
-    IReadOnlyList<MemoryItem> memories)
-{
-    if (memories.Count == 0)
-    {
-        return 0;
-    }
-
-    using var embedder = TryCreateLocalEmbedder(db);
-    if (embedder is null)
-    {
-        return 0;
-    }
-
-    var batch = new List<(string MemoryId, ReadOnlyMemory<float> Embedding)>(memories.Count);
-    foreach (var memory in memories)
-    {
-        var vec = await embedder.EmbedPassageAsync($"[{memory.Project}/{memory.Category}] {memory.Fact}");
-        batch.Add((memory.Id, vec));
-    }
-
-    return await repository.UpsertMemoryVectorBatchAsync(batch);
 }
 
 static async Task EmbedMissingVectorsAsync(KnowledgeDb db, KnowledgeRepository repository)
@@ -282,15 +289,23 @@ static async Task EmbedMissingVectorsAsync(KnowledgeDb db, KnowledgeRepository r
         return;
     }
 
-    await EmbedDocumentsAsync(db, repository, missing);
+    await EmbedBatchAsync(
+        db,
+        missing,
+        static d => d.Id,
+        LocalOnnxEmbeddingProvider.BuildDocumentEmbeddingText,
+        (batch, ct) => repository.UpsertVectorBatchAsync(batch, ct));
 }
 
-static async Task<int> EmbedDocumentsAsync(
+static async Task<int> EmbedBatchAsync<T>(
     KnowledgeDb db,
-    KnowledgeRepository repository,
-    IReadOnlyList<KnowledgeDocument> docs)
+    IReadOnlyList<T> items,
+    Func<T, string> idSelector,
+    Func<T, string> textSelector,
+    Func<IReadOnlyList<(string Id, ReadOnlyMemory<float> Embedding)>, CancellationToken, Task<int>> upsertBatchAsync,
+    CancellationToken ct = default)
 {
-    if (docs.Count == 0)
+    if (items.Count == 0)
     {
         return 0;
     }
@@ -301,15 +316,20 @@ static async Task<int> EmbedDocumentsAsync(
         return 0;
     }
 
-    var batch = new List<(string DocId, ReadOnlyMemory<float> Embedding)>(docs.Count);
-    foreach (var doc in docs)
+    var texts = new string[items.Count];
+    for (var i = 0; i < items.Count; i++)
     {
-        var text = LocalOnnxEmbeddingProvider.BuildDocumentEmbeddingText(doc);
-        var vec = await embedder.EmbedPassageAsync(text);
-        batch.Add((doc.Id, vec));
+        texts[i] = textSelector(items[i]);
     }
 
-    return await repository.UpsertVectorBatchAsync(batch);
+    var vectors = await embedder.EmbedPassagesAsync(texts, ct: ct);
+    var batch = new List<(string Id, ReadOnlyMemory<float> Embedding)>(items.Count);
+    for (var i = 0; i < items.Count; i++)
+    {
+        batch.Add((idSelector(items[i]), vectors[i]));
+    }
+
+    return await upsertBatchAsync(batch, ct);
 }
 
 static LocalOnnxEmbeddingProvider? TryCreateLocalEmbedder(KnowledgeDb db)
