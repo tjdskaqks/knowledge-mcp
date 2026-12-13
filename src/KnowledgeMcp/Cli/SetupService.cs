@@ -482,7 +482,7 @@ public static partial class SetupService
     private static void PrintDoctorReport(DoctorReport report)
     {
         Console.WriteLine("============================================================");
-        Console.WriteLine($" KnowledgeMcp Doctor — v2.0.0 ({RuntimeInformation.RuntimeIdentifier})");
+        Console.WriteLine($" KnowledgeMcp Doctor — v{AppInfo.Version} ({RuntimeInformation.RuntimeIdentifier})");
         Console.WriteLine("============================================================");
         Console.WriteLine($" DB Path        : {report.DbPath}");
         Console.WriteLine($" SQLite WAL     : {(report.DbOk ? "OK" : "ERROR")}");

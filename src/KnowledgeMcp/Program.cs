@@ -2,6 +2,7 @@
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using KnowledgeMcp;
 using KnowledgeMcp.Cli;
 using KnowledgeMcp.Collectors;
 using KnowledgeMcp.Embeddings;
@@ -71,7 +72,7 @@ static async Task<int> RunServeAsync(string dbPath)
             options.ServerInfo = new Implementation
             {
                 Name = "knowledge-mcp",
-                Version = "2.0.0"
+                Version = AppInfo.Version
             };
         })
         .WithStdioServerTransport()

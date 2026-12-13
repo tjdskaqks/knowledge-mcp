@@ -103,9 +103,12 @@ try
     using var embedder = CreateEmbedder(hasRealModel, modelDir);
     var docsRepository = new KnowledgeRepository(db);
     var memoryRepository = new MemoryRepository(db);
-    var docTools = new KnowledgeTools(docsRepository, embedder);
-    var lexicalOnlyTools = new KnowledgeTools(docsRepository, embeddingProvider: null);
-    var memTools = new MemoryTools(memoryRepository, embedder);
+    var readCache = new ReadCache(db);
+    var docTools = new KnowledgeTools(docsRepository, embedder, cache: null);
+    var lexicalOnlyTools = new KnowledgeTools(docsRepository, embeddingProvider: null, cache: null);
+    var memTools = new MemoryTools(memoryRepository, embedder, cache: null);
+    var cachedDocTools = new KnowledgeTools(docsRepository, embedder, cache: readCache);
+    var cachedMemTools = new MemoryTools(memoryRepository, embedder, cache: readCache);
 
     var coldResults = await docTools.SearchTechRadar("SQLite WAL 하이브리드 검색", limit: 5);
     swCold.Stop();
@@ -119,77 +122,96 @@ try
     var shortQueries = new[] { "AI", "C#", "검색", "메모", "DB", "쿼리", "캐시", "로그" };
     var projects = new[] { "alpha-api", "beta-web", "gamma-cli", "delta-worker", "global" };
     var largeDocId = corpus.LargeDocIds[0];
+    var repeatQuery = distinctQueries[0];
 
-    // 2. query_embed (unique queries so pure ONNX query embedding latency is measured)
-    var queryEmbedSamples = await MeasureAsync(opts.Iterations, async i =>
+    // Warm single-pass primitives
+    _ = await docTools.SearchTechRadar(repeatQuery, limit: 5);
+    _ = await cachedDocTools.SearchTechRadar(repeatQuery, limit: 5);
+    _ = await cachedDocTools.GetRecent(since_days: 30, limit: 10);
+    _ = await cachedMemTools.Recall(repeatQuery, project: projects[0], limit: 5);
+    _ = await cachedMemTools.GetProjectContext(projects[0], limit_per_section: 5);
+
+    var repeatCount = Math.Max(1, opts.Repeat);
+    var queryEmbedStats = await MeasureRepeatedMedianAsync(repeatCount, opts.Iterations, async (run, i) =>
     {
-        var q = $"{distinctQueries[i % distinctQueries.Length]} probe-{i}";
+        var q = $"{distinctQueries[i % distinctQueries.Length]} probe-{run}-{i}";
         _ = await embedder.EmbedQueryAsync(q);
     });
 
-    // 3. search_hybrid_warm (50 distinct queries repeated)
-    var searchHybridWarmSamples = await MeasureAsync(opts.Iterations, async i =>
+    var searchHybridWarmStats = await MeasureRepeatedMedianAsync(repeatCount, opts.Iterations, async (run, i) =>
     {
         var q = distinctQueries[i % distinctQueries.Length];
-        _ = await docTools.SearchTechRadar(q, limit: 5);
+        await docTools.SearchTechRadar(q, limit: 5);
     });
 
-    // 4. search_repeat_same_query
-    var repeatQuery = distinctQueries[0];
-    _ = await docTools.SearchTechRadar(repeatQuery, limit: 5); // warm once
-    var searchRepeatSameSamples = await MeasureAsync(opts.Iterations, async i =>
+    var searchRepeatSameStats = await MeasureRepeatedMedianAsync(repeatCount, opts.Iterations, async (run, i) =>
     {
-        _ = await docTools.SearchTechRadar(repeatQuery, limit: 5);
+        await docTools.SearchTechRadar(repeatQuery, limit: 5);
     });
 
-    // 5. search_lexical_only (no embedder)
-    var searchLexicalSamples = await MeasureAsync(opts.Iterations, async i =>
+    var searchLexicalStats = await MeasureRepeatedMedianAsync(repeatCount, opts.Iterations, async (run, i) =>
     {
         var q = distinctQueries[i % distinctQueries.Length];
-        _ = await lexicalOnlyTools.SearchTechRadar(q, limit: 5);
+        await lexicalOnlyTools.SearchTechRadar(q, limit: 5);
     });
 
-    // 6. short_query_like (2-char queries, lexical path to isolate LIKE performance)
-    var shortQuerySamples = await MeasureAsync(opts.Iterations, async i =>
+    var shortQueryStats = await MeasureRepeatedMedianAsync(repeatCount, opts.Iterations, async (run, i) =>
     {
         var q = shortQueries[i % shortQueries.Length];
-        _ = await lexicalOnlyTools.SearchTechRadar(q, limit: 5);
+        await lexicalOnlyTools.SearchTechRadar(q, limit: 5);
     });
 
-    // 7. get_item_30kb
-    var getItem30KbSamples = await MeasureAsync(opts.Iterations, async i =>
+    var getItem30KbStats = await MeasureRepeatedMedianAsync(repeatCount, opts.Iterations, async (run, i) =>
     {
-        _ = await docTools.GetItem(largeDocId);
+        await docTools.GetItem(largeDocId);
     });
 
-    // 8. get_recent
-    var getRecentSamples = await MeasureAsync(opts.Iterations, async i =>
+    var getRecentStats = await MeasureRepeatedMedianAsync(repeatCount, opts.Iterations, async (run, i) =>
     {
-        _ = await docTools.GetRecent(since_days: 30, limit: 10);
+        await docTools.GetRecent(since_days: 30, limit: 10);
     });
 
-    // 9. recall
-    var recallSamples = await MeasureAsync(opts.Iterations, async i =>
+    var recallStats = await MeasureRepeatedMedianAsync(repeatCount, opts.Iterations, async (run, i) =>
     {
         var q = distinctQueries[i % distinctQueries.Length];
         var proj = projects[i % projects.Length];
-        _ = await memTools.Recall(q, project: proj, limit: 5);
+        await memTools.Recall(q, project: proj, limit: 5);
     });
 
-    // 10. get_project_context
-    var contextSamples = await MeasureAsync(opts.Iterations, async i =>
+    var contextStats = await MeasureRepeatedMedianAsync(repeatCount, opts.Iterations, async (run, i) =>
     {
         var proj = projects[i % (projects.Length - 1)];
-        _ = await memTools.GetProjectContext(proj, limit_per_section: 5);
+        await memTools.GetProjectContext(proj, limit_per_section: 5);
+    });
+
+    // Cached repeat metrics (measured BEFORE remember writes so cache stays hot across reads)
+    var searchCachedRepeatStats = await MeasureRepeatedMedianAsync(repeatCount, opts.Iterations, async (run, i) =>
+    {
+        await cachedDocTools.SearchTechRadar(repeatQuery, limit: 5);
+    });
+
+    var getRecentCachedStats = await MeasureRepeatedMedianAsync(repeatCount, opts.Iterations, async (run, i) =>
+    {
+        await cachedDocTools.GetRecent(since_days: 30, limit: 10);
+    });
+
+    var recallCachedStats = await MeasureRepeatedMedianAsync(repeatCount, opts.Iterations, async (run, i) =>
+    {
+        await cachedMemTools.Recall(repeatQuery, project: projects[0], limit: 5);
+    });
+
+    var contextCachedStats = await MeasureRepeatedMedianAsync(repeatCount, opts.Iterations, async (run, i) =>
+    {
+        await cachedMemTools.GetProjectContext(projects[0], limit_per_section: 5);
     });
 
     // 11. remember
     var rememberIterations = Math.Min(opts.Iterations, 60);
-    var rememberSamples = await MeasureAsync(rememberIterations, async i =>
+    var rememberStats = await MeasureRepeatedMedianAsync(repeatCount, rememberIterations, async (run, i) =>
     {
         var proj = projects[i % (projects.Length - 1)];
         _ = await memTools.Remember(
-            fact: $"Bench checkpoint #{i}: SQLite WAL 트랜잭션 처리량과 캐시 적중률 검증 기록 {i}.",
+            fact: $"Bench checkpoint #{run}-{i}: SQLite WAL 트랜잭션 처리량과 캐시 적중률 검증 기록 {i}.",
             category: "checkpoint",
             project: proj,
             slot: $"bench-slot-{i % 10}");
@@ -213,19 +235,24 @@ try
         Docs: opts.Docs,
         Memories: opts.Memories,
         Iterations: opts.Iterations,
+        Repeat: repeatCount,
         RealOnnx: hasRealModel,
         VecEnabled: vecEnabled,
         ColdFirstSearchMs: Math.Round(coldFirstSearchMs, 3),
-        QueryEmbed: Summarize(queryEmbedSamples),
-        SearchHybridWarm: Summarize(searchHybridWarmSamples),
-        SearchRepeatSameQuery: Summarize(searchRepeatSameSamples),
-        SearchLexicalOnly: Summarize(searchLexicalSamples),
-        ShortQueryLike: Summarize(shortQuerySamples),
-        GetItem30Kb: Summarize(getItem30KbSamples),
-        GetRecent: Summarize(getRecentSamples),
-        Recall: Summarize(recallSamples),
-        GetProjectContext: Summarize(contextSamples),
-        Remember: Summarize(rememberSamples),
+        QueryEmbed: queryEmbedStats,
+        SearchHybridWarm: searchHybridWarmStats,
+        SearchRepeatSameQuery: searchRepeatSameStats,
+        SearchLexicalOnly: searchLexicalStats,
+        ShortQueryLike: shortQueryStats,
+        GetItem30Kb: getItem30KbStats,
+        GetRecent: getRecentStats,
+        Recall: recallStats,
+        GetProjectContext: contextStats,
+        Remember: rememberStats,
+        SearchCachedRepeat: searchCachedRepeatStats,
+        GetRecentCached: getRecentCachedStats,
+        RecallCached: recallCachedStats,
+        ContextCached: contextCachedStats,
         OpenConnectionUs: Summarize(openConnUs),
         EmbedThroughputDocsPerSec: Math.Round(embedThroughputDocsPerSec, 2),
         Embed200ElapsedMs: Math.Round(embed200ElapsedMs, 1),
@@ -294,18 +321,28 @@ static async Task<float[][]> EmbedMemoriesHelperAsync(IDisposableEmbeddingProvid
     return await embedder.EmbedPassagesBulkAsync(texts);
 }
 
-static async Task<double[]> MeasureAsync(int iterations, Func<int, Task> action)
+static async Task<MetricStats> MeasureRepeatedMedianAsync(int repeat, int iterations, Func<int, int, Task> action)
 {
-    var samples = new double[iterations];
-    for (var i = 0; i < iterations; i++)
+    var runs = new MetricStats[repeat];
+    for (var r = 0; r < repeat; r++)
     {
-        var sw = Stopwatch.StartNew();
-        await action(i);
-        sw.Stop();
-        samples[i] = sw.Elapsed.TotalMilliseconds;
+        var samples = new double[iterations];
+        for (var i = 0; i < iterations; i++)
+        {
+            var sw = Stopwatch.StartNew();
+            await action(r, i);
+            sw.Stop();
+            samples[i] = sw.Elapsed.TotalMilliseconds;
+        }
+
+        runs[r] = Summarize(samples);
     }
 
-    return samples;
+    var p50s = runs.Select(static s => s.P50).OrderBy(static x => x).ToArray();
+    var p95s = runs.Select(static s => s.P95).OrderBy(static x => x).ToArray();
+    var avgs = runs.Select(static s => s.Avg).OrderBy(static x => x).ToArray();
+    var mid = repeat / 2;
+    return new MetricStats(p50s[mid], p95s[mid], avgs[mid]);
 }
 
 static MetricStats Summarize(double[] samples)
@@ -337,7 +374,7 @@ static void PrintTable(BenchReport r)
 {
     Console.WriteLine();
     Console.WriteLine("======================================================================");
-    Console.WriteLine($" KnowledgeMcp Benchmark (docs={r.Docs}, memories={r.Memories}, iters={r.Iterations}, onnx={r.RealOnnx}, vec={r.VecEnabled})");
+    Console.WriteLine($" KnowledgeMcp Benchmark (docs={r.Docs}, memories={r.Memories}, iters={r.Iterations}, repeat={r.Repeat}, onnx={r.RealOnnx}, vec={r.VecEnabled})");
     Console.WriteLine("======================================================================");
     Console.WriteLine($" {"Metric",-32} {"p50",10} {"p95",10} {"avg/val",12}");
     Console.WriteLine("----------------------------------------------------------------------");
@@ -352,6 +389,10 @@ static void PrintTable(BenchReport r)
     PrintRow("recall (ms)", r.Recall);
     PrintRow("get_project_context (ms)", r.GetProjectContext);
     PrintRow("remember (ms)", r.Remember);
+    PrintRow("search_cached_repeat (ms)", r.SearchCachedRepeat);
+    PrintRow("get_recent_cached (ms)", r.GetRecentCached);
+    PrintRow("recall_cached (ms)", r.RecallCached);
+    PrintRow("context_cached (ms)", r.ContextCached);
     Console.WriteLine($" {"open_connection (µs)",-32} {r.OpenConnectionUs.P50,10:F1} {r.OpenConnectionUs.P95,10:F1} {r.OpenConnectionUs.Avg,9:F1} µs");
     Console.WriteLine($" {"embed_throughput (docs/s)",-32} {"-",10} {"-",10} {r.EmbedThroughputDocsPerSec,8:F2} /s");
     Console.WriteLine($" {"working_set_mb",-32} {"-",10} {"-",10} {r.WorkingSetMb,9:F1} MB");
@@ -495,6 +536,7 @@ static BenchOptions ParseArgs(string[] cliArgs)
     var docs = 2000;
     var memories = 500;
     var iterations = 200;
+    var repeat = 1;
     string? outPath = null;
     var fake = false;
 
@@ -511,6 +553,9 @@ static BenchOptions ParseArgs(string[] cliArgs)
             case "--iterations" when i + 1 < cliArgs.Length:
                 iterations = int.Parse(cliArgs[++i], CultureInfo.InvariantCulture);
                 break;
+            case "--repeat" when i + 1 < cliArgs.Length:
+                repeat = Math.Max(1, int.Parse(cliArgs[++i], CultureInfo.InvariantCulture));
+                break;
             case "--out" when i + 1 < cliArgs.Length:
                 outPath = cliArgs[++i];
                 break;
@@ -520,7 +565,7 @@ static BenchOptions ParseArgs(string[] cliArgs)
         }
     }
 
-    return new BenchOptions(docs, memories, iterations, outPath, fake);
+    return new BenchOptions(docs, memories, iterations, repeat, outPath, fake);
 }
 
 internal interface IDisposableEmbeddingProvider : IEmbeddingProvider, IDisposable
@@ -590,7 +635,7 @@ internal sealed class FakeEmbeddingProvider(int seed) : IDisposableEmbeddingProv
     }
 }
 
-internal sealed record BenchOptions(int Docs, int Memories, int Iterations, string? OutPath, bool FakeEmbeddings);
+internal sealed record BenchOptions(int Docs, int Memories, int Iterations, int Repeat, string? OutPath, bool FakeEmbeddings);
 internal sealed record SeedMemory(string Project, string Category, string Fact);
 internal sealed record SyntheticCorpus(List<KnowledgeDocument> Docs, List<SeedMemory> Memories, List<string> LargeDocIds);
 internal sealed record MetricStats(double P50, double P95, double Avg);
@@ -600,6 +645,7 @@ internal sealed record BenchReport(
     int Docs,
     int Memories,
     int Iterations,
+    int Repeat,
     bool RealOnnx,
     bool VecEnabled,
     double ColdFirstSearchMs,
@@ -613,6 +659,10 @@ internal sealed record BenchReport(
     MetricStats Recall,
     MetricStats GetProjectContext,
     MetricStats Remember,
+    MetricStats SearchCachedRepeat,
+    MetricStats GetRecentCached,
+    MetricStats RecallCached,
+    MetricStats ContextCached,
     MetricStats OpenConnectionUs,
     double EmbedThroughputDocsPerSec,
     double Embed200ElapsedMs,
