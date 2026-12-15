@@ -1,4 +1,4 @@
-# Solo Goal Harness (`v2.2.0`)
+# Solo Goal Harness (`v2.3.0`)
 
 [English](README.md) | **한국어**
 
@@ -10,11 +10,11 @@
 |---|---|
 | **거짓 완료** (테스트 깨진 채 "완료했습니다") | `Stop` 훅이 `.agents/goal-ledger.json`, Git 충돌 마커, `verifyCommand`를 결정론적으로 검증하며 한도 소진 시 `status: "incomplete"`와 `unverifiedReason`을 명시 기록합니다. |
 | **서브에이전트 트랩** (남은 슬라이스 때문에 서브에이전트가 종료 불가) | `.agents/goal-ledger.json`에 `ownerSessionId`를 기록해 오케스트레이터 세션에만 `Stop` 게이트를 적용합니다. |
-| **컨텍스트 압축 후 기억 상실** | `SessionStart` + Gemini `PreCompress`→`BeforeAgent`가 활성 목표 시 시각 없는 `<= 2,048 B` 인라인 `<solo_goal_state>` 블록(진행률·남은 슬라이스·`--evidence`·`dirtySinceLastVerify`·미해결 에러)을 주입합니다(평소 완전 무음). |
-| **동일 오류 무한 재시도 루프** | `PostToolUse` + `PreInvocation` 회로 차단기가 동일 실패 반복(기본 3회) 시 중단하며, 동일 명령 성공 시 `openErrors`를 구조적으로 자동 해소합니다. |
+| **컨텍스트 압축 후 기억 상실** | `SessionStart` + Gemini `PreCompress`→`BeforeAgent`가 활성 목표 시 시각 없는 우선순위 가중 `<= 2,048 B` 인라인 `<solo_goal_state>` 블록(`open_errors` > `pending_slices` + `dirtySinceLastVerify` > `last_passed` `--evidence` > `recent_edits`)을 주입합니다(평소 완전 무음). |
+| **동일 오류 무한 재시도 루프** | `PostToolUse` + `PreInvocation` 회로 차단기가 동일 실패 반복(기본 3회) 시 중단하며, 동일 명령 성공 시 `openErrors`를 구조적으로 자동 해소하고 상태 저장 전 `<private>`·시크릿을 마스킹합니다. |
 | **테스트 우회/스킵** (`--no-verify`, `git commit -n`, `--skip-tests`, `-DskipTests`, `gradle -x test`, `.skip`) | 활성 목표 실행 중 셸 테스트 우회 플래그와 테스트 스킵 코드 편집을 모두 차단합니다. |
-| **파괴적 명령 폭발 반경** (`git reset --hard`, `rm -rf /`, `git push --force`) | `balanced` 기본 정책: 일반 대화에서는 1클릭 승인(`force_ask`/`ask`), 자율 `/goal` 실행 중에는 즉시 차단(`deny`). |
-| **하드코딩 시크릿 유출** (AWS, GitHub, Anthropic, OpenAI, Google, Slack, PEM 키) | 정적 시크릿 스캔 게이트가 파일 쓰기 및 셸 명령을 검사(`balanced`: 대화형 `force_ask`/`ask`, 활성 `/goal` 중 `deny`)하며, 사유 메시지에 실제 시크릿 값을 절대 노출하지 않습니다. |
+| **파괴적 명령 & 악성 레포 `verifyCommand`** (`git reset --hard`, 오염된 `goal-ledger.json`) | `PreToolUse` 방화벽 + `init`/`Stop` 양쪽 `verifyCommand` 인젝션 방화벽(네트워크 유출, `$(...)`/백틱, 인코딩 PowerShell, `| sh`, `eval` 실행 차단). |
+| **하드코딩 시크릿 유출** (12종: AWS, GitHub, Anthropic, OpenAI, Google, Slack, PEM, Stripe, HuggingFace, npm, DB URI) | 정적 시크릿 스캔 게이트가 파일 쓰기 및 셸 명령을 검사(`balanced`: 대화형 `force_ask`/`ask`, 활성 `/goal` 중 `deny`)하며, 사유 메시지에 실제 시크릿 값을 절대 노출하지 않습니다. |
 
 ## 포함 스킬 (3종)
 

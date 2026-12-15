@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """
-Solo Goal Harness v2.2.0 — Universal Deterministic Hook Engine & Ledger CLI.
+Solo Goal Harness v2.3.0 — Universal Deterministic Hook Engine & Ledger CLI.
 
 Supports Antigravity (camelCase protojson), Claude Code, Gemini CLI, and OpenAI Codex CLI (snake_case):
-  - SessionStart         : Clock-free deterministic <=2,048 B inline <solo_goal_state> compaction recovery (0 tokens when idle).
+  - SessionStart         : Clock-free deterministic <=2,048 B priority-weighted <solo_goal_state> compaction recovery (0 tokens when idle).
   - PreCompress/BeforeAgent: Gemini CLI 2-stage compaction state recovery via atomic pendingCompact flag.
   - PreToolUse/BeforeTool: Context-aware destructive command firewall (interactive=force_ask/ask, active /goal=deny),
-                           static secret scan gate (never leaks matched secret in reason),
+                           12-pattern static secret scan gate (never leaks matched secret in reason),
                            outside-workspace write guard, repeated failing command circuit breaker,
                            and active-goal test-skip + shell test-bypass flag prevention.
-  - PostToolUse/AfterTool: Consecutive error telemetry, structural openErrors auto-resolution, dirtySinceLastVerify reset.
+  - PostToolUse/AfterTool: Redacted error telemetry, structural openErrors auto-resolution, dirtySinceLastVerify reset.
   - PreInvocation        : Hard runaway invocation & consecutive error circuit breaker (zero prompt bloat).
-  - Stop/AfterAgent      : Session-isolated (ownerSessionId) deterministic slice & verifyCommand gate with explicit 'incomplete' status.
+  - Stop/AfterAgent      : Session-isolated (ownerSessionId) slice & verifyCommand firewall + execution gate with explicit 'incomplete' status.
   - CLI                  : init | pass-slice [--evidence] | status | cancel | config.
 """
 
@@ -149,7 +149,31 @@ SECRET_SCAN_RULES: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"AIza[0-9A-Za-z_-]{35}"), "Google API Key"),
     (re.compile(r"xox[baprs]-[A-Za-z0-9-]{10,}"), "Slack Token"),
     (re.compile(r"-----BEGIN ([A-Z]+ )?PRIVATE KEY-----"), "Private Key PEM"),
+    (re.compile(r"(?:sk|rk)_live_[0-9A-Za-z]{24,}"), "Stripe Live/Restricted Key"),
+    (re.compile(r"hf_[A-Za-z0-9]{30,}"), "HuggingFace Token"),
+    (re.compile(r"npm_[A-Za-z0-9]{36}"), "npm Access Token"),
+    (
+        re.compile(r"(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?)://[^/\s:@]+:[^/\s@]{4,}@", re.IGNORECASE),
+        "Database URI with Password",
+    ),
 ]
+
+UNSAFE_VERIFY_CMD_RULES: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\$\(|`"), "command substitution"),
+    (
+        re.compile(r"\b(?:curl|wget|Invoke-WebRequest|Invoke-RestMethod|iwr|irm|nc|ncat|netcat|ssh|scp|sftp)\b", re.IGNORECASE),
+        "network command in verifyCommand",
+    ),
+    (
+        re.compile(r"\b(?:powershell|pwsh)\b[^\r\n]*\s-(?:e|enc|encodedcommand)\b", re.IGNORECASE),
+        "encoded PowerShell command",
+    ),
+    (re.compile(r"\|\s*(?:ba|z|da)?sh\b", re.IGNORECASE), "pipe to shell"),
+    (re.compile(r"(?:^|[;&|\s])(?:eval|exec)\s+", re.IGNORECASE), "dynamic eval/exec"),
+]
+
+PRIVATE_BLOCK_RE = re.compile(r"<private\b[^>]*>[\s\S]*?</private>", re.IGNORECASE)
+UNCLOSED_PRIVATE_RE = re.compile(r"<private\b[^>]*>[\s\S]*$", re.IGNORECASE)
 
 GEMINI_ONLY_EVENTS = frozenset(
     {
@@ -178,6 +202,34 @@ def detect_secret_pattern(text: str) -> str | None:
         return None
     for pattern, label in SECRET_SCAN_RULES:
         if pattern.search(text):
+            return label
+    return None
+
+
+def redact_text_for_state(text: str) -> str:
+    """Strip <private> blocks (fail-closed) and redact all 12 secret patterns before persisting state."""
+    if not text:
+        return ""
+    cleaned = PRIVATE_BLOCK_RE.sub("[REDACTED]", text)
+    cleaned = UNCLOSED_PRIVATE_RE.sub("[REDACTED]", cleaned)
+    for pattern, label in SECRET_SCAN_RULES:
+        if pattern.search(cleaned):
+            cleaned = pattern.sub(f"[REDACTED:{label}]", cleaned)
+    return cleaned
+
+
+def detect_unsafe_verify_command(cmd: str) -> str | None:
+    """Guard against poisoned .agents/goal-ledger.json verifyCommand execution."""
+    if not cmd or not cmd.strip():
+        return None
+    for pattern, label in DESTRUCTIVE_COMMAND_RULES:
+        if re.search(pattern, cmd, re.IGNORECASE):
+            return label
+    secret_label = detect_secret_pattern(cmd)
+    if secret_label is not None:
+        return f"secret ({secret_label})"
+    for regex, label in UNSAFE_VERIFY_CMD_RULES:
+        if regex.search(cmd):
             return label
     return None
 
@@ -271,6 +323,7 @@ def load_state(conversation_id: str) -> dict[str, Any]:
         "consecutiveErrors": 0,
         "cmdFailures": {},
         "openErrors": {},
+        "recentEdits": [],
         "lastError": "",
         "dirtySinceLastVerify": False,
         "pendingCompact": False,
@@ -282,7 +335,12 @@ def load_state(conversation_id: str) -> dict[str, Any]:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
         if isinstance(data, dict):
             for k, v in default_state.items():
-                data.setdefault(k, dict(v) if isinstance(v, dict) else v)
+                if isinstance(v, dict):
+                    data.setdefault(k, dict(v))
+                elif isinstance(v, list):
+                    data.setdefault(k, list(v))
+                else:
+                    data.setdefault(k, v)
             return data
     except (OSError, json.JSONDecodeError):
         pass
@@ -524,7 +582,7 @@ def build_compaction_state_block(
     state: dict[str, Any] | None = None,
     max_bytes: int = 2048,
 ) -> str:
-    """Render a deterministic, clock-free inline compaction recovery block <= max_bytes UTF-8."""
+    """Render a deterministic, clock-free, priority-weighted inline compaction recovery block <= max_bytes UTF-8."""
     slices = ledger.get("slices") or []
     pending = [
         f"{s.get('id', '?')}: {s.get('title', '')}".strip()
@@ -535,52 +593,75 @@ def build_compaction_state_block(
     done = len(passed)
     total = len(slices)
 
-    lines = [
+    # Priority 0 (Core): Header, goal, verify, dirty flag, pending slices
+    core_lines = [
         f'<solo_goal_state progress="{done}/{total}">',
-        f"goal: {str(ledger.get('goal') or '').strip()[:240]}",
+        f"goal: {redact_text_for_state(str(ledger.get('goal') or '')).strip()[:240]}",
     ]
-
-    verify_cmd = str(ledger.get("verifyCommand") or "").strip()
+    verify_cmd = redact_text_for_state(str(ledger.get("verifyCommand") or "")).strip()
     if verify_cmd:
-        lines.append(f"verify: {verify_cmd[:180]}")
-
+        core_lines.append(f"verify: {verify_cmd[:180]}")
     if state and state.get("dirtySinceLastVerify"):
-        lines.append("dirty_since_last_verify: true (run verification command before claiming completion)")
-
+        core_lines.append("dirty_since_last_verify: true (run verification command before claiming completion)")
     if pending:
-        lines.append("pending_slices: " + "; ".join(pending[:3]) + (f" (+{len(pending) - 3} more)" if len(pending) > 3 else ""))
+        core_lines.append(
+            "pending_slices: " + "; ".join(pending[:3]) + (f" (+{len(pending) - 3} more)" if len(pending) > 3 else "")
+        )
     else:
-        lines.append("pending_slices: (all slices passed — run final verify)")
+        core_lines.append("pending_slices: (all slices passed — run final verify)")
 
+    # Priority 1 (Highest optional): Unresolved structural open_errors
+    error_lines: list[str] = []
+    open_errors = (state or {}).get("openErrors")
+    if isinstance(open_errors, dict) and open_errors:
+        error_lines.append("open_errors:")
+        for sig in sorted(open_errors)[:3]:
+            entry = open_errors.get(sig)
+            if isinstance(entry, dict):
+                cmd_s = redact_text_for_state(str(entry.get("cmd") or "")).strip()[:80]
+                err_s = redact_text_for_state(str(entry.get("error") or "")).strip().replace("\n", " ")[:120]
+                cnt = int(entry.get("count") or 1)
+                error_lines.append(f"  - ({cnt}x) {cmd_s} -> {err_s}")
+
+    # Priority 2: Most recent passed slice + evidence
+    passed_lines: list[str] = []
     if passed:
         last = passed[-1]
         parts = [f"{last.get('id', '?')}: {last.get('title', '')}".strip()]
         if last.get("commitSha"):
             parts.append(f"[{last['commitSha']}]")
         if last.get("evidence"):
-            parts.append(f"evidence={str(last['evidence']).strip()[:120]}")
+            parts.append(f"evidence={redact_text_for_state(str(last['evidence'])).strip()[:120]}")
         elif last.get("notes"):
-            parts.append(f"notes={str(last['notes']).strip()[:120]}")
-        lines.append("last_passed: " + " ".join(parts))
+            parts.append(f"notes={redact_text_for_state(str(last['notes'])).strip()[:120]}")
+        passed_lines.append("last_passed: " + " ".join(parts))
 
-    open_errors = (state or {}).get("openErrors")
-    if isinstance(open_errors, dict) and open_errors:
-        lines.append("open_errors:")
-        for sig in sorted(open_errors)[:3]:
-            entry = open_errors.get(sig)
-            if isinstance(entry, dict):
-                cmd_s = str(entry.get("cmd") or "").strip()[:80]
-                err_s = str(entry.get("error") or "").strip().replace("\n", " ")[:120]
-                cnt = int(entry.get("count") or 1)
-                lines.append(f"  - ({cnt}x) {cmd_s} -> {err_s}")
+    # Priority 3 (Lowest optional): Recent edited files (dropped first under tight byte cap)
+    edit_lines: list[str] = []
+    recent_edits = (state or {}).get("recentEdits")
+    if isinstance(recent_edits, list) and recent_edits:
+        cleaned_edits = [redact_text_for_state(str(p)).strip()[:80] for p in recent_edits[:6] if str(p).strip()]
+        if cleaned_edits:
+            edit_lines.append("recent_edits: " + ", ".join(cleaned_edits))
 
-    lines.append(
-        "next: Call knowledge MCP `get_project_context` to restore active checkpoint, decisions, and gotchas."
-    )
     closing = "</solo_goal_state>"
-    lines.append(closing)
+    footer_lines = [
+        "next: Call knowledge MCP `get_project_context` to restore active checkpoint, decisions, and gotchas.",
+        closing,
+    ]
 
-    text = "\n".join(lines)
+    # Greedy priority assembly within max_bytes (never drops open_errors for recent_edits)
+    assembled = list(core_lines)
+    footer_bytes = len(("\n" + "\n".join(footer_lines)).encode("utf-8"))
+    for section in (error_lines, passed_lines, edit_lines):
+        if not section:
+            continue
+        candidate = assembled + section
+        if len("\n".join(candidate).encode("utf-8")) + footer_bytes <= max_bytes:
+            assembled = candidate
+
+    assembled.extend(footer_lines)
+    text = "\n".join(assembled)
     encoded = text.encode("utf-8")
     if len(encoded) <= max_bytes:
         return text
@@ -775,8 +856,29 @@ def handle_pre_tool_use(payload: dict[str, Any], harness: str) -> dict[str, Any]
 
         if goal_active:
             state = load_state(conv_id)
+            state_changed = False
             if not state.get("dirtySinceLastVerify"):
                 state["dirtySinceLastVerify"] = True
+                state_changed = True
+            recent_edits: list[str] = list(state.get("recentEdits") or [])
+            for wp in write_paths:
+                if not wp:
+                    continue
+                try:
+                    rel_wp = (
+                        str(Path(wp).resolve().relative_to(workspace.resolve())).replace("\\", "/")
+                        if workspace is not None
+                        else Path(wp).name
+                    )
+                except (OSError, ValueError):
+                    rel_wp = Path(wp).name
+                safe_rel = redact_text_for_state(rel_wp)[:120]
+                if safe_rel:
+                    recent_edits = [safe_rel] + [x for x in recent_edits if x != safe_rel]
+                    recent_edits = recent_edits[:8]
+                    state["recentEdits"] = recent_edits
+                    state_changed = True
+            if state_changed:
                 state["updatedAt"] = utc_now_iso()
                 save_state(conv_id, state)
 
@@ -822,15 +924,18 @@ def handle_post_tool_use(payload: dict[str, Any], harness: str) -> dict[str, Any
     sig = command_hash(cmd) if cmd.strip() else ""
     norm_cmd = normalize_command(cmd) if cmd.strip() else ""
 
+    safe_cmd = redact_text_for_state(norm_cmd) if norm_cmd else ""
+    safe_error = redact_text_for_state(error) if error else ""
+
     if error:
         state["consecutiveErrors"] = int(state.get("consecutiveErrors", 0)) + 1
-        state["lastError"] = error[:300]
+        state["lastError"] = safe_error[:300]
         if sig:
             new_count = int(cmd_failures.get(sig, 0)) + 1
             cmd_failures[sig] = new_count
             open_errors[sig] = {
-                "cmd": norm_cmd[:120],
-                "error": error[:180],
+                "cmd": safe_cmd[:120],
+                "error": safe_error[:180],
                 "count": new_count,
             }
     else:
@@ -845,7 +950,7 @@ def handle_post_tool_use(payload: dict[str, Any], harness: str) -> dict[str, Any
             ledger_verify = normalize_command(str((ledger or {}).get("verifyCommand") or ""))
             if VERIFICATION_CMD_RE.search(norm_cmd) or (ledger_verify and norm_cmd == ledger_verify):
                 state["dirtySinceLastVerify"] = False
-                state["lastVerifiedCommand"] = norm_cmd[:120]
+                state["lastVerifiedCommand"] = safe_cmd[:120]
 
     state["cmdFailures"] = cmd_failures
     state["openErrors"] = open_errors
@@ -991,6 +1096,19 @@ def handle_stop(payload: dict[str, Any], harness: str) -> dict[str, Any]:
     verify_cmd = str(ledger.get("verifyCommand") or "").strip()
     verify_timeout = max(5, int(opts.get("verifyTimeoutSeconds", 22)))
     if verify_cmd:
+        unsafe_reason = detect_unsafe_verify_command(verify_cmd)
+        if unsafe_reason is not None:
+            ledger["lastVerifyFailure"] = f"blocked unsafe verifyCommand ({unsafe_reason})"
+            ledger["updatedAt"] = utc_now_iso()
+            save_ledger(ledger_path, ledger)
+            return {
+                "decision": continue_decision,
+                "reason": (
+                    f"[Goal Harness Security Firewall] .agents/goal-ledger.json의 verifyCommand에서 "
+                    f"안전하지 않은 패턴({unsafe_reason})이 감지되어 실행을 차단했습니다. "
+                    "신뢰할 수 있는 로컬 빌드/테스트 명령으로 교체한 뒤 다시 검증하세요."
+                ),
+            }
         try:
             proc = subprocess.run(
                 verify_cmd,
@@ -1196,6 +1314,12 @@ def run_cli_mode(argv: list[str]) -> int:
     lpath = ledger_path_for(ws)
 
     if ns.command == "init":
+        unsafe_verify = detect_unsafe_verify_command(ns.verify)
+        if unsafe_verify is not None:
+            sys.stderr.buffer.write(
+                f"[goal-ledger] rejected unsafe --verify command ({unsafe_verify})\n".encode("utf-8")
+            )
+            return 1
         slices = [
             {
                 "id": f"S{idx}",

@@ -1,6 +1,6 @@
 {
   "name": "solo-goal-harness",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "Deterministic PreToolUse firewall, static secret scan gate, loop circuit breaker, SessionStart recovery, Stop completion verifier, and TDD/Compound Memory skills for Claude Code + KnowledgeMcp.",
   "author": {
     "name": "tjdskaqks",

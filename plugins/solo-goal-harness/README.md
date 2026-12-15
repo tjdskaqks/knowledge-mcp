@@ -1,4 +1,4 @@
-# Solo Goal Harness (`v2.2.0`)
+# Solo Goal Harness (`v2.3.0`)
 
 **English** | [한국어](README.ko.md)
 
@@ -10,11 +10,11 @@ A universal autonomous goal harness plugin for **Antigravity**, **Claude Code**,
 |---|---|
 | **False completion** ("All done!" with broken tests) | Deterministic `Stop` hook verifies `.agents/goal-ledger.json`, checks Git conflict markers, runs `verifyCommand`, and marks `status: "incomplete"` (with `unverifiedReason`) if continuations exhaust. |
 | **Subagent trap** (`Stop` hook blocking helper subagents) | Binds `ownerSessionId` in `.agents/goal-ledger.json` so subagents finishing 1 slice are never blocked by remaining slices. |
-| **Compaction amnesia** (losing progress after context compact) | `SessionStart` + Gemini `PreCompress`->`BeforeAgent` inject a deterministic, clock-free `<= 2,048 B` inline `<solo_goal_state>` block (progress, pending slices, last passed `--evidence`, `dirtySinceLastVerify`, and open errors; silent when idle). |
-| **Runaway retry loops** (burning tokens on identical failures) | `PostToolUse` + `PreInvocation` circuit breaker halts after repeated identical failing commands (default: 3) and structurally resolves `openErrors` on command success. |
+| **Compaction amnesia** (losing progress after context compact) | `SessionStart` + Gemini `PreCompress`->`BeforeAgent` inject a deterministic, clock-free, priority-weighted `<= 2,048 B` inline `<solo_goal_state>` block (`open_errors` > `pending_slices` + `dirtySinceLastVerify` > `last_passed` `--evidence` > `recent_edits`; silent when idle). |
+| **Runaway retry loops** (burning tokens on identical failures) | `PostToolUse` + `PreInvocation` circuit breaker halts after repeated identical failing commands (default: 3), structurally resolves `openErrors` on command success, and redacts `<private>` + secrets before writing state. |
 | **Test cheating** (`--no-verify`, `git commit -n`, `--skip-tests`, `-DskipTests`, `gradle -x test`, `.skip`) | Anti-skip gate blocks both shell test-bypass flags and test-skip file edits during active goals. |
-| **Destructive blast radius** (`git reset --hard`, `rm -rf /`, `git push --force`) | `PreToolUse` / `BeforeTool` firewall: `balanced` default prompts in interactive chat (1 click) and denies during unattended `/goal`. |
-| **Hardcoded secret leaks** (AWS, GitHub, Anthropic, OpenAI, Google, Slack, PEM keys) | Static secret scan gate inspects file writes and shell commands (`balanced`: `force_ask`/`ask` interactively, `deny` in active `/goal`) without ever echoing the matched secret value. |
+| **Destructive blast radius & poisoned repo ledgers** (`git reset --hard`, malicious `verifyCommand`) | `PreToolUse` / `BeforeTool` firewall + `verifyCommand` injection firewall in both `init` and `Stop` (blocks network exfil, command substitution, encoded PowerShell, `| sh`, `eval`). |
+| **Hardcoded secret leaks** (12 classes: AWS, GitHub, Anthropic, OpenAI, Google, Slack, PEM, Stripe, HuggingFace, npm, DB URIs) | Static secret scan gate inspects file writes and shell commands (`balanced`: `force_ask`/`ask` interactively, `deny` in active `/goal`) without ever echoing the matched secret value. |
 
 ## Included Skills
 
