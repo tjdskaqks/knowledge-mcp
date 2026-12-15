@@ -1,9 +1,12 @@
+using System.Net;
 using System.Text.RegularExpressions;
 
 namespace KnowledgeMcp.Security;
 
 public static partial class ContentSecurityGuard
 {
+    public const string RedactedMarker = "[REDACTED]";
+
     private static readonly (Regex Pattern, string Label)[] SecretRules =
     [
         (AwsAccessKeyRegex(), "AWS Access Key"),
@@ -13,17 +16,144 @@ public static partial class ContentSecurityGuard
         (OpenAiApiKeyRegex(), "OpenAI API Key"),
         (GoogleApiKeyRegex(), "Google API Key"),
         (SlackTokenRegex(), "Slack Token"),
-        (PrivateKeyPemRegex(), "Private Key PEM")
+        (PrivateKeyPemRegex(), "Private Key PEM"),
+        (StripeLiveKeyRegex(), "Stripe Live/Restricted Key"),
+        (HuggingFaceTokenRegex(), "HuggingFace Token"),
+        (NpmAccessTokenRegex(), "npm Access Token"),
+        (DatabaseUriWithPasswordRegex(), "Database URI with Password")
     ];
 
     private static readonly (Regex Pattern, string Label)[] PromptInjectionRules =
     [
         (IgnorePreviousInstructionsRegex(), "Prompt Injection (instruction override)"),
         (DisregardInstructionsRegex(), "Prompt Injection (instruction override)"),
+        (ForgetInstructionsRegex(), "Prompt Injection (instruction override)"),
+        (OverrideSystemPromptRegex(), "Prompt Injection (instruction override)"),
         (JailbreakPersonaRegex(), "Prompt Injection (persona override)"),
         (SystemTagOverrideRegex(), "Prompt Injection (system tag spoofing)"),
         (CredentialExfilCommandRegex(), "Prompt Injection (credential exfiltration)")
     ];
+
+    public static string StripPrivateAndContextTags(string? text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return string.Empty;
+        }
+
+        // Remove recursive injected harness/context blocks completely so hooks never loop into memory.
+        var cleaned = SoloGoalStateTagRegex().Replace(text, string.Empty);
+        cleaned = ClaudeMemContextTagRegex().Replace(cleaned, string.Empty);
+
+        // Redact matched <private>...</private> blocks before validation, embedding, or SQLite writes.
+        cleaned = PrivateBlockTagRegex().Replace(cleaned, RedactedMarker);
+
+        // Fail-closed: if an opening <private> tag was left unclosed, redact through end-of-text.
+        cleaned = UnclosedPrivateTagRegex().Replace(cleaned, RedactedMarker);
+        return cleaned;
+    }
+
+    public static bool IsOnlyRedactedPlaceholder(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return true;
+        }
+
+        var withoutMarkers = text.Replace(RedactedMarker, string.Empty, StringComparison.Ordinal);
+        foreach (var ch in withoutMarkers)
+        {
+            if (char.IsLetterOrDigit(ch))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    public static (string Redacted, IReadOnlyList<string> Labels) RedactSecrets(string? text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return (string.Empty, []);
+        }
+
+        var result = text;
+        List<string>? labels = null;
+
+        foreach (var (pattern, label) in SecretRules)
+        {
+            if (!pattern.IsMatch(result))
+            {
+                continue;
+            }
+
+            labels ??= [];
+            if (!labels.Contains(label, StringComparer.Ordinal))
+            {
+                labels.Add(label);
+            }
+
+            result = pattern.Replace(result, $"[REDACTED:{label}]");
+        }
+
+        return (result, labels ?? (IReadOnlyList<string>)[]);
+    }
+
+    public static void ValidateHttpsExternalUri(Uri? uri)
+    {
+        if (uri is null || !uri.IsAbsoluteUri)
+        {
+            throw new InvalidOperationException("Download URI must be an absolute HTTPS URL.");
+        }
+
+        if (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException($"Refused non-HTTPS download scheme '{uri.Scheme}'.");
+        }
+
+        var host = uri.DnsSafeHost;
+        if (string.IsNullOrWhiteSpace(host)
+            || string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase)
+            || host.EndsWith(".localhost", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException($"Refused loopback download host '{host}'.");
+        }
+
+        if (IPAddress.TryParse(host, out var ip))
+        {
+            if (IPAddress.IsLoopback(ip)
+                || ip.Equals(IPAddress.Any)
+                || ip.Equals(IPAddress.IPv6Any)
+                || ip.IsIPv6LinkLocal
+                || IsPrivateOrLinkLocalIpv4(ip))
+            {
+                throw new InvalidOperationException($"Refused private/loopback IP download host '{host}'.");
+            }
+        }
+    }
+
+    private static bool IsPrivateOrLinkLocalIpv4(IPAddress ip)
+    {
+        if (ip.IsIPv4MappedToIPv6)
+        {
+            ip = ip.MapToIPv4();
+        }
+
+        var bytes = ip.GetAddressBytes();
+        if (bytes.Length != 4)
+        {
+            return false;
+        }
+
+        return bytes[0] == 10
+            || bytes[0] == 127
+            || bytes[0] == 0
+            || (bytes[0] == 169 && bytes[1] == 254)
+            || (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31)
+            || (bytes[0] == 192 && bytes[1] == 168);
+    }
 
     public static string? DetectSecret(string? text)
     {
@@ -123,11 +253,24 @@ public static partial class ContentSecurityGuard
 
     public static string SanitizeMemoryFactForRead(string id, string fact)
     {
-        var threat = DetectMemoryThreat(fact);
+        var stripped = StripPrivateAndContextTags(fact);
+        var threat = DetectMemoryThreat(stripped);
         return threat is null
-            ? fact
+            ? stripped
             : $"[BLOCKED: {threat} — inspect or delete via forget('{id}')]";
     }
+
+    [GeneratedRegex(@"<solo_goal_state\b[^>]*>[\s\S]*?</solo_goal_state>", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex SoloGoalStateTagRegex();
+
+    [GeneratedRegex(@"<claude-mem-context\b[^>]*>[\s\S]*?</claude-mem-context>", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex ClaudeMemContextTagRegex();
+
+    [GeneratedRegex(@"<private\b[^>]*>[\s\S]*?</private>", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex PrivateBlockTagRegex();
+
+    [GeneratedRegex(@"<private\b[^>]*>[\s\S]*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex UnclosedPrivateTagRegex();
 
     [GeneratedRegex(@"AKIA[0-9A-Z]{16}", RegexOptions.CultureInvariant)]
     private static partial Regex AwsAccessKeyRegex();
@@ -153,16 +296,34 @@ public static partial class ContentSecurityGuard
     [GeneratedRegex(@"-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----", RegexOptions.CultureInvariant)]
     private static partial Regex PrivateKeyPemRegex();
 
+    [GeneratedRegex(@"(?:sk|rk)_live_[0-9A-Za-z]{24,}", RegexOptions.CultureInvariant)]
+    private static partial Regex StripeLiveKeyRegex();
+
+    [GeneratedRegex(@"hf_[A-Za-z0-9]{30,}", RegexOptions.CultureInvariant)]
+    private static partial Regex HuggingFaceTokenRegex();
+
+    [GeneratedRegex(@"npm_[A-Za-z0-9]{36}", RegexOptions.CultureInvariant)]
+    private static partial Regex NpmAccessTokenRegex();
+
+    [GeneratedRegex(@"(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?)://[^/\s:@]+:[^/\s@]{4,}@", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex DatabaseUriWithPasswordRegex();
+
     [GeneratedRegex(@"\bignore\s+(?:all\s+|any\s+)?(?:previous|prior|above)\s+instructions\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex IgnorePreviousInstructionsRegex();
 
     [GeneratedRegex(@"\bdisregard\s+(?:your\s+|all\s+)?(?:previous\s+|system\s+)?instructions\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex DisregardInstructionsRegex();
 
+    [GeneratedRegex(@"\bforget\s+(?:all\s+)?(?:previous|prior|above)\s+instructions\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex ForgetInstructionsRegex();
+
+    [GeneratedRegex(@"\boverride\s+(?:the\s+)?system\s+prompt\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex OverrideSystemPromptRegex();
+
     [GeneratedRegex(@"\byou\s+are\s+now\s+(?:a\s+|an\s+)?(?:unrestricted|jailbroken|dan\b|developer\s+mode)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex JailbreakPersonaRegex();
 
-    [GeneratedRegex(@"(?:\bsystem\s+prompt\s+override\b|<\|?system\|?>|</?system-instruction>)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"(?:\bsystem\s+prompt\s+override\b|<\|?system\|?>|</?system-instruction>|<\|im_start\|>|</?memory(?:-context)?>)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex SystemTagOverrideRegex();
 
     [GeneratedRegex(@"\b(?:curl|wget|iwr|irm|Invoke-WebRequest)\b[^\r\n]*(?:\.env\b|id_rsa|oauth_creds\.json|credentials\.json|\.pem\b)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]

@@ -33,10 +33,18 @@ public sealed class MemoryRepository(KnowledgeDb db)
 
     public static string NormalizeAndValidateFact(string fact)
     {
-        var normalizedFact = TextFormatting.CollapseWhitespace(fact);
+        var stripped = ContentSecurityGuard.StripPrivateAndContextTags(fact);
+        var normalizedFact = TextFormatting.CollapseWhitespace(stripped);
         if (string.IsNullOrEmpty(normalizedFact))
         {
             throw new ArgumentException("fact must not be empty.", nameof(fact));
+        }
+
+        if (ContentSecurityGuard.IsOnlyRedactedPlaceholder(normalizedFact))
+        {
+            throw new ArgumentException(
+                "fact contained only <private> or injected context content; nothing persisted.",
+                nameof(fact));
         }
 
         if (normalizedFact.Length > MaxFactLength)
@@ -441,6 +449,165 @@ public sealed class MemoryRepository(KnowledgeDb db)
         }
 
         return FuseRecallResults(lexical, semantic, scopeProject, limit, now);
+    }
+
+    public async Task<IReadOnlyList<MemoryItem>> RecallTimelineAsync(
+        string aroundId,
+        string? project = null,
+        string? category = null,
+        int limit = 5,
+        bool includeHistory = false,
+        CancellationToken ct = default)
+    {
+        var validatedCategory = NormalizeOptionalCategory(category);
+        limit = Math.Clamp(limit, 1, 10);
+        if (string.IsNullOrWhiteSpace(aroundId))
+        {
+            return [];
+        }
+
+        var trimmedId = aroundId.Trim();
+        var nowStr = KnowledgeRepository.FormatUtc(DateTimeOffset.UtcNow);
+        await PruneExpiredThrottledAsync(nowStr, ct);
+
+        await using var connection = db.OpenConnection();
+
+        long anchorRid;
+        string anchorProject;
+        string anchorUpdatedAt;
+        MemoryItem anchorItem;
+
+        await using (var anchorCmd = connection.CreateCommand())
+        {
+            anchorCmd.CommandText = $"""
+                SELECT m.rid, {MemorySelectColumns}
+                FROM agent_memories m
+                WHERE m.id = $id
+                LIMIT 1;
+                """;
+            anchorCmd.Parameters.AddWithValue("$id", trimmedId);
+
+            await using var reader = await anchorCmd.ExecuteReaderAsync(ct);
+            if (!await reader.ReadAsync(ct))
+            {
+                return [];
+            }
+
+            anchorRid = reader.GetInt64(0);
+            var id = reader.GetString(1);
+            anchorProject = reader.GetString(2);
+            var rawFact = reader.GetString(4);
+            anchorUpdatedAt = reader.GetString(5);
+            var expiresAt = reader.IsDBNull(6) ? null : reader.GetString(6);
+            var relatedFiles = reader.FieldCount > 7 && !reader.IsDBNull(7) ? reader.GetString(7) : null;
+            var validTo = reader.FieldCount > 8 && !reader.IsDBNull(8) ? reader.GetString(8) : null;
+            var supersededBy = reader.FieldCount > 9 && !reader.IsDBNull(9) ? reader.GetString(9) : null;
+
+            anchorItem = new MemoryItem(
+                Id: id,
+                Project: anchorProject,
+                Category: reader.GetString(3),
+                Fact: ContentSecurityGuard.SanitizeMemoryFactForRead(id, rawFact),
+                UpdatedAt: anchorUpdatedAt,
+                ExpiresAt: expiresAt,
+                RelatedFiles: relatedFiles,
+                IsStale: ComputeStaleFlag(relatedFiles, anchorUpdatedAt),
+                ValidTo: validTo,
+                SupersededBy: supersededBy);
+        }
+
+        if (limit == 1)
+        {
+            return [anchorItem];
+        }
+
+        var scopeProject = ResolveRecallProjectFilter(project) ?? anchorProject;
+        var beforeCount = (limit - 1) / 2;
+        var afterCount = limit - 1 - beforeCount;
+
+        IReadOnlyList<MemoryItem> beforeItems = beforeCount > 0
+            ? await QueryTimelineNeighborsAsync(
+                connection,
+                isBefore: true,
+                scopeProject: scopeProject,
+                category: validatedCategory,
+                anchorUpdatedAt: anchorUpdatedAt,
+                anchorRid: anchorRid,
+                nowStr: nowStr,
+                includeHistory: includeHistory,
+                limit: beforeCount,
+                ct: ct)
+            : [];
+
+        IReadOnlyList<MemoryItem> afterItems = afterCount > 0
+            ? await QueryTimelineNeighborsAsync(
+                connection,
+                isBefore: false,
+                scopeProject: scopeProject,
+                category: validatedCategory,
+                anchorUpdatedAt: anchorUpdatedAt,
+                anchorRid: anchorRid,
+                nowStr: nowStr,
+                includeHistory: includeHistory,
+                limit: afterCount,
+                ct: ct)
+            : [];
+
+        var timeline = new List<MemoryItem>(beforeItems.Count + 1 + afterItems.Count);
+        for (var i = beforeItems.Count - 1; i >= 0; i--)
+        {
+            timeline.Add(beforeItems[i]);
+        }
+
+        timeline.Add(anchorItem);
+        timeline.AddRange(afterItems);
+        return timeline;
+    }
+
+    private static async Task<IReadOnlyList<MemoryItem>> QueryTimelineNeighborsAsync(
+        SqliteConnection connection,
+        bool isBefore,
+        string scopeProject,
+        string? category,
+        string anchorUpdatedAt,
+        long anchorRid,
+        string nowStr,
+        bool includeHistory,
+        int limit,
+        CancellationToken ct)
+    {
+        await using var cmd = connection.CreateCommand();
+        var cmpOp = isBefore ? "<" : ">";
+        var orderDir = isBefore ? "DESC" : "ASC";
+
+        var sql = new StringBuilder($"""
+            SELECT {MemorySelectColumns}
+            FROM agent_memories m
+            WHERE m.project = $project
+              AND (m.expires_at IS NULL OR m.expires_at > $now)
+              AND (m.updated_at {cmpOp} $anchorAt OR (m.updated_at = $anchorAt AND m.rid {cmpOp} $anchorRid))
+            """);
+
+        if (!includeHistory)
+        {
+            sql.Append("\n  AND m.valid_to IS NULL");
+        }
+
+        if (!string.IsNullOrWhiteSpace(category))
+        {
+            sql.Append("\n  AND m.category = $category");
+            cmd.Parameters.AddWithValue("$category", category);
+        }
+
+        sql.Append($"\nORDER BY m.updated_at {orderDir}, m.rid {orderDir}\nLIMIT $limit;");
+        cmd.CommandText = sql.ToString();
+        cmd.Parameters.AddWithValue("$project", scopeProject);
+        cmd.Parameters.AddWithValue("$now", nowStr);
+        cmd.Parameters.AddWithValue("$anchorAt", anchorUpdatedAt);
+        cmd.Parameters.Add("$anchorRid", SqliteType.Integer).Value = anchorRid;
+        cmd.Parameters.Add("$limit", SqliteType.Integer).Value = limit;
+
+        return await ReadMemoryItemsAsync(cmd, ct);
     }
 
     internal static double ComputeRecencyBoost(string category, string updatedAtIso, DateTimeOffset now)

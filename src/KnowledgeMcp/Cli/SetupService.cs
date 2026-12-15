@@ -9,6 +9,7 @@ using System.Text.RegularExpressions;
 using KnowledgeMcp.Diagnostics;
 using KnowledgeMcp.Embeddings;
 using KnowledgeMcp.Memory;
+using KnowledgeMcp.Security;
 using KnowledgeMcp.Serialization;
 using KnowledgeMcp.Storage;
 
@@ -387,10 +388,13 @@ public static partial class SetupService
             Console.WriteLine($"[Setup] Existing {Path.GetFileName(targetPath)} checksum mismatch; re-downloading...");
         }
 
+        ContentSecurityGuard.ValidateHttpsExternalUri(new Uri(url));
+
         Console.WriteLine($"[Setup] Downloading {Path.GetFileName(targetPath)} from HuggingFace...");
         var partPath = targetPath + ".part";
 
         using var response = await httpClient.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
+        ContentSecurityGuard.ValidateHttpsExternalUri(response.RequestMessage?.RequestUri);
         response.EnsureSuccessStatusCode();
 
         await using (var source = await response.Content.ReadAsStreamAsync(ct))

@@ -1,4 +1,5 @@
 using System.Text;
+using KnowledgeMcp.Security;
 using KnowledgeMcp.Storage;
 
 namespace KnowledgeMcp.Collectors;
@@ -28,8 +29,15 @@ public static class MarkdownNoteImporter
         {
             ct.ThrowIfCancellationRequested();
 
-            var content = await File.ReadAllTextAsync(file, Encoding.UTF8, ct);
+            var rawContent = await File.ReadAllTextAsync(file, Encoding.UTF8, ct);
             var relative = Path.GetRelativePath(rootFull, file);
+            var stripped = ContentSecurityGuard.StripPrivateAndContextTags(rawContent);
+            var (content, redactedLabels) = ContentSecurityGuard.RedactSecrets(stripped);
+            if (redactedLabels.Count > 0)
+            {
+                Console.Error.WriteLine($"[Import Notes][Security] Redacted {string.Join(", ", redactedLabels)} in '{relative}'.");
+            }
+
             var relativeWithoutExt = Path.ChangeExtension(relative, null);
             var id = $"note:{TextFormatting.Slugify(relativeWithoutExt)}";
 

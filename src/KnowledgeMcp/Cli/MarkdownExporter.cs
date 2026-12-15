@@ -1,5 +1,6 @@
 using System.Text;
 using KnowledgeMcp.Memory;
+using KnowledgeMcp.Security;
 using KnowledgeMcp.Storage;
 
 namespace KnowledgeMcp.Cli;
@@ -28,7 +29,7 @@ public static class MarkdownExporter
                 ? note.Id["note:".Length..]
                 : note.Id;
             var fileName = $"{SanitizeFileName(rawSlug)}.md";
-            var filePath = Path.Combine(notesDir, fileName);
+            var filePath = ResolveSafeChildPath(notesDir, fileName);
 
             var sb = new StringBuilder();
             sb.AppendLine("---");
@@ -42,7 +43,9 @@ public static class MarkdownExporter
             }
 
             sb.AppendLine("---");
-            var body = StripLeadingFrontmatter(note.BodyMd).Trim();
+            var safeRawBody = ContentSecurityGuard.RedactSecrets(
+                ContentSecurityGuard.StripPrivateAndContextTags(note.BodyMd)).Redacted;
+            var body = StripLeadingFrontmatter(safeRawBody).Trim();
             if (!body.StartsWith("# ", StringComparison.Ordinal))
             {
                 sb.AppendLine($"# {note.Title}");
@@ -65,7 +68,7 @@ public static class MarkdownExporter
 
                 foreach (var group in memories.GroupBy(static m => m.Project, StringComparer.OrdinalIgnoreCase))
                 {
-                    var projFile = Path.Combine(memDir, $"{SanitizeFileName(group.Key)}.md");
+                    var projFile = ResolveSafeChildPath(memDir, $"{SanitizeFileName(group.Key)}.md");
                     var sb = new StringBuilder();
                     sb.AppendLine("---");
                     sb.AppendLine($"project: {group.Key}");
@@ -131,16 +134,42 @@ public static class MarkdownExporter
         return markdown;
     }
 
-    private static string SanitizeFileName(string value)
+    internal static string ResolveSafeChildPath(string parentDirectory, string fileName)
+    {
+        var fullParent = Path.GetFullPath(parentDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var candidate = Path.GetFullPath(Path.Combine(fullParent, fileName));
+        var prefix = fullParent + Path.DirectorySeparatorChar;
+        if (!candidate.StartsWith(prefix, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException($"Refused unsafe export path escaping '{fullParent}': '{fileName}'.");
+        }
+
+        return candidate;
+    }
+
+    internal static string SanitizeFileName(string value)
     {
         var invalid = Path.GetInvalidFileNameChars();
         var sb = new StringBuilder(value.Length);
         foreach (var ch in value)
         {
-            sb.Append(Array.IndexOf(invalid, ch) >= 0 ? '-' : ch);
+            if (ch is '/' or '\\' or ':' || Array.IndexOf(invalid, ch) >= 0)
+            {
+                sb.Append('-');
+            }
+            else
+            {
+                sb.Append(ch);
+            }
         }
 
-        var cleaned = sb.ToString().Trim('.', '-', ' ');
+        var cleaned = sb.ToString();
+        while (cleaned.Contains("..", StringComparison.Ordinal))
+        {
+            cleaned = cleaned.Replace("..", "-", StringComparison.Ordinal);
+        }
+
+        cleaned = cleaned.Trim('.', '-', ' ');
         return string.IsNullOrEmpty(cleaned) ? "untitled" : cleaned;
     }
 }

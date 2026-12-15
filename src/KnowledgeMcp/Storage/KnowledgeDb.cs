@@ -242,12 +242,40 @@ public sealed class KnowledgeDb : IDisposable
             try
             {
                 MigrateCore();
+                EnsureOwnerOnlyPermissions();
                 return;
             }
             catch (SqliteException ex) when (ex.SqliteErrorCode is 5 or 6 && attempt < maxAttempts)
             {
                 Thread.Sleep(backoffMs);
                 backoffMs *= 2;
+            }
+        }
+    }
+
+    private void EnsureOwnerOnlyPermissions()
+    {
+        if (string.Equals(DbPath, ":memory:", StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
+        {
+            string[] candidates = [DbPath, DbPath + "-wal", DbPath + "-shm"];
+            foreach (var path in candidates)
+            {
+                try
+                {
+                    if (File.Exists(path))
+                    {
+                        File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+                {
+                    // Best-effort on filesystems without POSIX mode bits.
+                }
             }
         }
     }

@@ -1,0 +1,31 @@
+# Security Policy (`KnowledgeMcp` & `Solo Goal Harness`)
+
+## Security Architecture & Guarantees
+
+`KnowledgeMcp` is designed as a **100% local, zero-telemetry** memory and knowledge server shared across multiple AI coding agents. Security is enforced deterministically in code and verified in CI on every commit:
+
+1. **CI-Enforced Zero Telemetry (`SecurityEnforcementTests.cs`)**
+   - Automated static source audits run in CI (`ubuntu-latest`, `macos-15`, `windows-latest`) to verify that `KnowledgeMcp serve` (the MCP server process) and `plugins/solo-goal-harness/scripts/goal_guard.py` contain **zero outbound network imports or calls**.
+   - Only 5 explicit allowlisted files perform network I/O, strictly during user-invoked CLI commands (`setup` downloading SHA-256-verified HuggingFace ONNX weights over validated HTTPS, and `collect` querying HN/GitHub APIs).
+2. **`<private>` Pre-Embedding Redaction & Recursive Context Stripping**
+   - Content wrapped in `<private>...</private>` (case-insensitive, multiline, fail-closed if unclosed) is replaced with `[REDACTED]` **before** ONNX embedding, SQLite FTS5 indexing, `sqlite-vec` indexing, or Markdown export.
+   - Recursive hook blocks (`<solo_goal_state>`, `<claude-mem-context>`) are stripped automatically to prevent self-amplifying context loops.
+3. **12-Class Secret Defense + BiDi & Prompt-Injection Guard (`ContentSecurityGuard`)**
+   - Shared across both C# (`ContentSecurityGuard.cs`) and Python (`goal_guard.py`): detects AWS, GitHub Classic/Fine-Grained PAT, Anthropic, OpenAI, Google, Slack, PEM private keys, Stripe live/restricted keys, HuggingFace tokens, npm tokens, and database URIs with embedded passwords — **never echoing matched secret values** in errors, logs, or hook outputs.
+   - Rejects invisible/BiDi spoofing code points and strict prompt-injection payloads on `remember`; applies read-time `[BLOCKED: ... — inspect or delete via forget('<id>')]` neutralization on any pre-existing or externally modified DB row.
+4. **Untrusted Repository `verifyCommand` Firewall (`goal_guard.py`)**
+   - Both `goal_guard.py init --verify` and the `Stop` hook refuse to execute `verifyCommand` strings containing destructive operations, command substitution (`$(...)`, backticks), network download/exfiltration (`curl`, `wget`, `iwr`, `nc`, `ssh`), encoded PowerShell, or shell piping (`| sh`, `eval`).
+5. **Local Storage & Export Hardening**
+   - On Linux and macOS, `knowledge.sqlite` (plus `-wal`/`-shm` sidecars) is restricted to owner-only (`0600`) permissions.
+   - `export-notes` enforces strict path-containment (`ResolveSafeChildPath`) and strips `<private>` blocks / legacy secrets before writing Markdown files.
+   - `setup` validates HTTPS external URIs before and after redirects and verifies SHA-256 digests before moving downloaded model files into place.
+6. **Defense-in-Depth Limitations**
+   - Static regex scanning reduces accidental leaks and common prompt-injection vectors, but is not a substitute for OS-level sandboxing or secret managers. Never run coding agents with production root credentials in the environment.
+
+---
+
+## Reporting a Vulnerability
+
+Please **do not** open public GitHub issues for suspected security vulnerabilities.
+
+Instead, report vulnerabilities privately via [GitHub Private Security Advisories](https://github.com/tjdskaqks/knowledge-mcp/security/advisories/new). Include reproduction steps, affected version (`KnowledgeMcp doctor`), and impact assessment.

@@ -83,11 +83,12 @@ public sealed class KnowledgeTools(
     }
 
     [McpServerTool(Name = "get_item", ReadOnly = true, Idempotent = true, OpenWorld = false)]
-    [Description("Fetch markdown body (capped at max_chars, default 32,000), headings TOC, [[wikilink]] references, tags, and source URL for a document ID. Pass section to extract only a specific ##/### section and save tokens.")]
+    [Description("Fetch markdown body (capped at max_chars, default 32,000), headings TOC, [[wikilink]] references, tags, and source URL for a document ID. Pass section to extract a specific ##/### section, or pass query to extract only the highest-scoring matching excerpts and cut token usage.")]
     public async Task<KnowledgeItemResult> GetItem(
         [Description("Document ID (e.g. hn:123456, gh:owner/repo, rel:owner/repo@v1.0, note:slug)")] string id,
         [Description("Optional markdown heading (##/###) to extract (e.g. 'Breaking Changes'). Omit for full body.")] string? section = null,
         [Description("Optional body char budget clamped to [500, 32000] (default 32000)")] int max_chars = MaxItemBodyLength,
+        [Description("Optional focus query to extract only matching heading-aware excerpts within max_chars (Context-Mode style token reduction)")] string? query = null,
         CancellationToken ct = default)
     {
         var doc = await repository.GetByIdAsync(id, ct);
@@ -114,6 +115,19 @@ public sealed class KnowledgeTools(
         else
         {
             rawBody = doc.BodyMd;
+        }
+
+        if (rawBody is not null && !string.IsNullOrWhiteSpace(query))
+        {
+            var extracted = TextFormatting.ExtractQuerySnippets(rawBody, query, clampedMaxChars);
+            if (extracted is not null)
+            {
+                rawBody = extracted;
+            }
+            else
+            {
+                message = $"No excerpts matched query '{TextFormatting.CollapseWhitespace(query)}'; returning prefix.";
+            }
         }
 
         var bodyMd = rawBody is null || rawBody.Length <= clampedMaxChars
@@ -252,14 +266,22 @@ public sealed class KnowledgeTools(
         [Description("Optional comma-separated tags (e.g. adr,sqlite,dotnet)")] string? tags = null,
         CancellationToken ct = default)
     {
-        var normalizedTitle = TextFormatting.CollapseWhitespace(title);
-        if (string.IsNullOrEmpty(normalizedTitle))
+        var strippedTitle = ContentSecurityGuard.StripPrivateAndContextTags(title);
+        var strippedBody = ContentSecurityGuard.StripPrivateAndContextTags(body_md);
+
+        var normalizedTitle = TextFormatting.CollapseWhitespace(strippedTitle);
+        if (string.IsNullOrEmpty(normalizedTitle) || ContentSecurityGuard.IsOnlyRedactedPlaceholder(normalizedTitle))
         {
-            throw new ArgumentException("Title must not be empty.", nameof(title));
+            throw new ArgumentException("Title must not be empty or purely <private>.", nameof(title));
+        }
+
+        if (string.IsNullOrWhiteSpace(strippedBody) || ContentSecurityGuard.IsOnlyRedactedPlaceholder(strippedBody))
+        {
+            throw new ArgumentException("Note body must not be empty or purely <private>.", nameof(body_md));
         }
 
         var noteThreat = ContentSecurityGuard.DetectNoteWriteThreat(normalizedTitle)
-            ?? ContentSecurityGuard.DetectNoteWriteThreat(body_md);
+            ?? ContentSecurityGuard.DetectNoteWriteThreat(strippedBody);
         if (noteThreat is not null)
         {
             throw new ArgumentException(
@@ -270,7 +292,7 @@ public sealed class KnowledgeTools(
         var now = DateTimeOffset.UtcNow;
         var id = $"note:{TextFormatting.Slugify(normalizedTitle)}";
         var normalizedTags = string.IsNullOrWhiteSpace(tags) ? "note,adr" : TextFormatting.CollapseWhitespace(tags);
-        var summary = TextFormatting.ExtractSummaryFromMarkdown(body_md, normalizedTitle);
+        var summary = TextFormatting.ExtractSummaryFromMarkdown(strippedBody, normalizedTitle);
 
         var doc = new KnowledgeDocument(
             Id: id,
@@ -280,7 +302,7 @@ public sealed class KnowledgeTools(
             PublishedAt: now,
             OneLineSummary: summary,
             Tags: normalizedTags,
-            BodyMd: body_md,
+            BodyMd: strippedBody,
             CollectedAt: now);
 
         await repository.UpsertAsync(doc, ct);
