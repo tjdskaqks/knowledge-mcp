@@ -2,6 +2,7 @@ using System.Collections.Frozen;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
+using KnowledgeMcp.Security;
 using KnowledgeMcp.Storage;
 using Microsoft.Data.Sqlite;
 
@@ -42,6 +43,14 @@ public sealed class MemoryRepository(KnowledgeDb db)
         {
             throw new ArgumentException(
                 $"fact exceeds {MaxFactLength} characters ({normalizedFact.Length}). Pass a concise atomic memory to remember, or use add_note for long markdown documents.",
+                nameof(fact));
+        }
+
+        var threat = ContentSecurityGuard.DetectMemoryThreat(normalizedFact);
+        if (threat is not null)
+        {
+            throw new ArgumentException(
+                $"fact rejected by security guard ({threat}). Never store secrets, invisible BiDi characters, or prompt-injection payloads in shared memory.",
                 nameof(fact));
         }
 
@@ -1173,15 +1182,17 @@ public sealed class MemoryRepository(KnowledgeDb db)
         await using var reader = await cmd.ExecuteReaderAsync(ct);
         while (await reader.ReadAsync(ct))
         {
+            var id = reader.GetString(0);
+            var rawFact = reader.GetString(3);
             var updatedAt = reader.GetString(4);
             var relatedFiles = reader.FieldCount > 6 && !reader.IsDBNull(6) ? reader.GetString(6) : null;
             var validTo = reader.FieldCount > 7 && !reader.IsDBNull(7) ? reader.GetString(7) : null;
             var supersededBy = reader.FieldCount > 8 && !reader.IsDBNull(8) ? reader.GetString(8) : null;
             results.Add(new MemoryItem(
-                Id: reader.GetString(0),
+                Id: id,
                 Project: reader.GetString(1),
                 Category: reader.GetString(2),
-                Fact: reader.GetString(3),
+                Fact: ContentSecurityGuard.SanitizeMemoryFactForRead(id, rawFact),
                 UpdatedAt: updatedAt,
                 ExpiresAt: reader.IsDBNull(5) ? null : reader.GetString(5),
                 RelatedFiles: relatedFiles,

@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using KnowledgeMcp.Embeddings;
+using KnowledgeMcp.Security;
 using KnowledgeMcp.Storage;
 using ModelContextProtocol.Server;
 
@@ -255,6 +256,15 @@ public sealed class KnowledgeTools(
         if (string.IsNullOrEmpty(normalizedTitle))
         {
             throw new ArgumentException("Title must not be empty.", nameof(title));
+        }
+
+        var noteThreat = ContentSecurityGuard.DetectNoteWriteThreat(normalizedTitle)
+            ?? ContentSecurityGuard.DetectNoteWriteThreat(body_md);
+        if (noteThreat is not null)
+        {
+            throw new ArgumentException(
+                $"Note rejected by security guard ({noteThreat}). Remove secrets or invisible BiDi control characters before saving.",
+                nameof(body_md));
         }
 
         var now = DateTimeOffset.UtcNow;

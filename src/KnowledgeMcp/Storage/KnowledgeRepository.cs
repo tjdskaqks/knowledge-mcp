@@ -9,6 +9,7 @@ namespace KnowledgeMcp.Storage;
 public sealed class KnowledgeRepository(KnowledgeDb db)
 {
     private const string IsoUtcFormat = "yyyy-MM-dd'T'HH:mm:ss.fff'Z'";
+    private const double PersonalNoteBoost = 0.0005;
     private const string SummarySelectColumns =
         "d.id, d.kind, d.title, d.published_at, d.one_line_summary, d.tags, d.est_tokens, d.headings_preview";
 
@@ -276,7 +277,10 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
             semantic,
             static x => x.Id,
             static x => x.PublishedAt,
-            limit);
+            limit,
+            validatedKind is null
+                ? static x => string.Equals(x.Kind, "note", StringComparison.Ordinal) ? PersonalNoteBoost : 0.0
+                : null);
     }
 
     public async Task<IReadOnlyList<KnowledgeSummary>> SearchHybridAsync(
@@ -327,7 +331,10 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
             semantic,
             static x => x.Id,
             static x => x.PublishedAt,
-            limit);
+            limit,
+            validatedKind is null
+                ? static x => string.Equals(x.Kind, "note", StringComparison.Ordinal) ? PersonalNoteBoost : 0.0
+                : null);
     }
 
     public async Task<IReadOnlyList<KnowledgeDocument>> GetAllNotesAsync(CancellationToken ct = default)
