@@ -5,7 +5,7 @@
 `KnowledgeMcp` is designed as a **100% local, zero-telemetry** memory and knowledge server shared across multiple AI coding agents. Security is enforced deterministically in code and verified in CI on every commit:
 
 1. **CI-Enforced Zero Telemetry (`SecurityEnforcementTests.cs`)**
-   - Automated static source audits run in CI (`ubuntu-latest`, `macos-15`, `windows-latest`) to verify that `KnowledgeMcp serve` (the MCP server process) and `plugins/solo-goal-harness/scripts/goal_guard.py` contain **zero outbound network imports or calls**.
+   - Automated static source audits run in CI (`ubuntu-latest`, `macos-latest`, `windows-latest`) to verify that `KnowledgeMcp serve` (the MCP server process) and `plugins/solo-goal-harness/scripts/goal_guard.py` contain **zero outbound network imports or calls**.
    - Only 5 explicit allowlisted files perform network I/O, strictly during user-invoked CLI commands (`setup` downloading SHA-256-verified HuggingFace ONNX weights over validated HTTPS, and `collect` querying HN/GitHub APIs).
 2. **`<private>` Pre-Embedding Redaction & Ephemeral Context Stripping**
    - Content wrapped in `<private>...</private>` (case-insensitive, multiline, fail-closed if unclosed) is replaced with `[REDACTED]` **before** ONNX embedding, SQLite Dual-FTS5 indexing, `sqlite-vec` indexing, or Markdown export.
