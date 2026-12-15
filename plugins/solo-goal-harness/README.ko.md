@@ -1,4 +1,4 @@
-# Solo Goal Harness (`v2.1.0`)
+# Solo Goal Harness (`v2.2.0`)
 
 [English](README.md) | **한국어**
 
@@ -8,11 +8,11 @@
 
 | 자율 실행의 고질적 단점 | `solo-goal-harness` 해결 방식 |
 |---|---|
-| **거짓 완료** (테스트 깨진 채 "완료했습니다") | `Stop` 훅이 `.agents/goal-ledger.json` 미완료 슬라이스, Git 충돌 마커, `verifyCommand` 실행 결과를 결정론적으로 검증합니다. |
+| **거짓 완료** (테스트 깨진 채 "완료했습니다") | `Stop` 훅이 `.agents/goal-ledger.json`, Git 충돌 마커, `verifyCommand`를 결정론적으로 검증하며 한도 소진 시 `status: "incomplete"`와 `unverifiedReason`을 명시 기록합니다. |
 | **서브에이전트 트랩** (남은 슬라이스 때문에 서브에이전트가 종료 불가) | `.agents/goal-ledger.json`에 `ownerSessionId`를 기록해 오케스트레이터 세션에만 `Stop` 게이트를 적용합니다. |
-| **컨텍스트 압축 후 기억 상실** | `SessionStart` 훅이 활성 목표가 있을 때만 경량 `.agents/goal-ledger.json` 포인터를 주입합니다(평소에는 완전 무음). |
-| **동일 오류 무한 재시도 루프** | `PostToolUse` + `PreInvocation` 회로 차단기가 동일 실패 명령 반복(기본 3회) 시 즉시 중단합니다. |
-| **테스트 우회/스킵** (`--no-verify`, `.skip`, `Skip =`) | 활성 목표 실행 중 테스트 스킵 플래그 및 스킵 코드 편집을 차단합니다. |
+| **컨텍스트 압축 후 기억 상실** | `SessionStart` + Gemini `PreCompress`→`BeforeAgent`가 활성 목표 시 시각 없는 `<= 2,048 B` 인라인 `<solo_goal_state>` 블록(진행률·남은 슬라이스·`--evidence`·`dirtySinceLastVerify`·미해결 에러)을 주입합니다(평소 완전 무음). |
+| **동일 오류 무한 재시도 루프** | `PostToolUse` + `PreInvocation` 회로 차단기가 동일 실패 반복(기본 3회) 시 중단하며, 동일 명령 성공 시 `openErrors`를 구조적으로 자동 해소합니다. |
+| **테스트 우회/스킵** (`--no-verify`, `git commit -n`, `--skip-tests`, `-DskipTests`, `gradle -x test`, `.skip`) | 활성 목표 실행 중 셸 테스트 우회 플래그와 테스트 스킵 코드 편집을 모두 차단합니다. |
 | **파괴적 명령 폭발 반경** (`git reset --hard`, `rm -rf /`, `git push --force`) | `balanced` 기본 정책: 일반 대화에서는 1클릭 승인(`force_ask`/`ask`), 자율 `/goal` 실행 중에는 즉시 차단(`deny`). |
 | **하드코딩 시크릿 유출** (AWS, GitHub, Anthropic, OpenAI, Google, Slack, PEM 키) | 정적 시크릿 스캔 게이트가 파일 쓰기 및 셸 명령을 검사(`balanced`: 대화형 `force_ask`/`ask`, 활성 `/goal` 중 `deny`)하며, 사유 메시지에 실제 시크릿 값을 절대 노출하지 않습니다. |
 
@@ -34,7 +34,7 @@
   ```bash
   gemini extensions install https://github.com/tjdskaqks/knowledge-mcp --path plugins/solo-goal-harness
   ```
-  네이티브 훅 정의(`SessionStart`, `BeforeTool`, `AfterTool`, `AfterAgent`, 밀리초 타임아웃)는 [`hooks/gemini-hooks.json`](hooks/gemini-hooks.json)에 제공됩니다(Claude Code의 `hooks/hooks.json`과 초/밀리초 단위 및 이벤트명 충돌을 피하기 위해 분리). `.gemini/settings.json`에 병합하거나 단독 Gemini 확장 설치 시 `hooks/hooks.json`으로 교체해 사용하세요.
+  네이티브 훅 정의(`SessionStart`, `PreCompress`, `BeforeAgent`, `BeforeTool`, `AfterTool`, `AfterAgent`, 밀리초 타임아웃)는 [`hooks/gemini-hooks.json`](hooks/gemini-hooks.json)에 제공됩니다(Claude Code의 `hooks/hooks.json`과 초/밀리초 단위 및 이벤트명 충돌을 피하기 위해 분리). `.gemini/settings.json`에 병합하거나 단독 Gemini 확장 설치 시 `hooks/hooks.json`으로 교체해 사용하세요.
 - **Codex CLI**: `.codex-plugin/plugin.json`으로 로드하면 `skills/*`와 네이티브 [`hooks/codex-hooks.json`](hooks/codex-hooks.json)(`${PLUGIN_ROOT}` 사용)이 함께 연결됩니다. 또는 `skills/*`를 `~/.codex/skills/`에 복사해 사용할 수 있습니다.
 
 ## 선택형 정책 프리셋 (`balanced` 기본)

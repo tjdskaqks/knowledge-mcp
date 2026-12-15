@@ -40,8 +40,11 @@ irm https://raw.githubusercontent.com/tjdskaqks/knowledge-mcp/master/scripts/ins
 # Configure only specific clients (antigravity, claude, codex, gemini)
 ~/.knowledge-mcp/KnowledgeMcp setup --clients=claude,codex
 
-# Check DB, sqlite-vec, ONNX latency, and detected MCP clients anytime
-~/.knowledge-mcp/KnowledgeMcp doctor
+# Auto-select FTS5-only vs multilingual-e5-small based on host RAM/disk
+~/.knowledge-mcp/KnowledgeMcp setup --profile=auto
+
+# Check DB, hardware SIMD/RAM, Embedding Fit Matrix, cold/warm ONNX latency, & skill hygiene (or --json)
+~/.knowledge-mcp/KnowledgeMcp doctor --json
 ```
 </details>
 
@@ -51,7 +54,7 @@ irm https://raw.githubusercontent.com/tjdskaqks/knowledge-mcp/master/scripts/ins
 
 KnowledgeMcp combines the best ideas from top open-source agent memory MCPs and autonomous harnesses while removing their operational friction:
 
-| Capability | **KnowledgeMcp `v2.1`** | `claude-mem` | `OpenMemory` / `Mem0` | `Basic Memory` | Raw `/goal` / Ralph Loops |
+| Capability | **KnowledgeMcp `v2.2`** | `claude-mem` | `OpenMemory` / `Mem0` | `Basic Memory` | Raw `/goal` / Ralph Loops |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **Runtime footprint** | **1 binary (.NET 11) + 1 SQLite file** | Node + SQLite + Chroma | Python + Docker + Qdrant/Postgres | Python + SQLite + Markdown | Prompt-only / shell loop |
 | **Extra LLM cost for memory** | **$0** (host agent + local ONNX) | Extra API calls | Extra API calls per turn | $0 | Unbounded retry burn |
@@ -75,12 +78,13 @@ flowchart LR
         GC[Gemini CLI]
     end
 
-    subgraph Engine["KnowledgeMcp v2.1 (Single Binary)"]
-        MCP["9 MCP Tools + 2 Prompts\n+ 2 Resource Templates"]
+    subgraph Engine["KnowledgeMcp v2.2 (Single Binary)"]
+        MCP["9 MCP Tools + 3 Prompts\n+ 2 Resource Templates"]
+        SEC["ContentSecurityGuard\n(Secrets + BiDi + Injection)"]
         CACHE["Cross-Process ReadCache\n(SQLite write_gen invalidation)"]
         RRF["Hybrid Search\nFTS5 Trigram + sqlite-vec RRF (k=60)"]
-        ONNX["Local ONNX Runtime\nmultilingual-e5-small (384d, $0)"]
-        CLI["CLI: setup · doctor · collect\nimport-notes · export-notes · embed"]
+        ONNX["Local ONNX Runtime\nAuto-Tuned CPU Threads ($0)"]
+        CLI["CLI: setup --profile · doctor --json\ncollect · import/export-notes · embed"]
     end
 
     subgraph Storage["~/.knowledge-mcp/knowledge.sqlite (WAL, Schema v1)"]
@@ -104,22 +108,22 @@ flowchart LR
 
 ---
 
-## Key Features (`v2.1.0`)
+## Key Features (`v2.2.0`)
 
-- **3-Tier Progressive Disclosure, `detail="compact"`, & Token Telemetry**
-  - Search/list tools support `detail="standard"` (<= 240-char summary + `estTokens` + `headings` preview) and **`detail="compact"`** (120-char summary, omits `headings` & `tags`) — plus `WhenWritingNull` JSON omission to cut response token overhead.
-  - `get_item(id, section?, max_chars?)` fetches only the requested `##`/`###` section, clamps body budget to `[500, 32000]` chars, and returns **`linkedIds`** parsed from `[[wikilinks]]` (code fences ignored).
-- **MCP Prompts & Resource Templates (Zero Tool Bloat — Still 9 Tools)**
-  - Exposes 2 built-in MCP prompts (**`session_bootstrap`**, **`capture_decision`**) and 2 URI resource templates (**`knowledge://item/{id}`**, **`knowledge://context/{project}`**) without adding any extra tools.
-- **Zero-Cost Multi-Agent Memory (`OpenMemory-Lite`) with Bitemporal History & Decay**
-  - Local ONNX cosine deduplication (`distance < 0.08` auto-merges; `0.08..0.22` returns conflict hints) with **zero extra LLM calls**.
-  - **Bitemporal History (`validTo`, `supersededBy`)**: `supersede_id` and non-checkpoint `slot` overwrites archive prior versions instead of deleting them; query active rows by default or pass `include_history=true` to `recall`.
-  - **Category-Aware Recency Decay**: `recall` RRF scoring weights recency (`tau`: `handoff`/`todo`/`checkpoint` = 7d, `gotcha` = 90d, `decision` = 180d, `preference` = no decay) without writing on reads.
-  - **Code-Bound Freshness Tracking:** Pass comma-separated `related_files` to `remember(...)`; `recall` and `get_project_context` automatically flag `isStale: true` if any referenced file was modified after `updatedAt` (refreshed live even on cache hits).
-- **Schema v1 Storage & Cross-Process Invalidated `ReadCache`**
-  - Automatic zero-downtime migration with online SQLite backup (`<db>.pre-schema-v1.bak`), `VACUUM`-safe `rid INTEGER PRIMARY KEY`, trailing `body_md` (eliminates overflow-page walks on summary reads), `published_at` index, and `kv_meta(write_gen)` triggers that invalidate in-process `ReadCache` across concurrent MCP clients.
-- **Bidirectional Plain-Text Markdown Vault & Zero-Friction Setup/Doctor**
-  - `import-notes` / `export-notes` for plain-text Markdown portability; `setup` (SHA-256 verified ONNX download + `.bak`-safe client config merge) and `doctor` diagnostics.
+- **Shared-Memory Security Guard (`ContentSecurityGuard`) & Personal-Note Protection**
+  - Rejects 8 secret classes (AWS, GitHub, Anthropic, OpenAI, Google, Slack, PEM — never echoes matched values), invisible BiDi/zero-width spoofing characters, and strict prompt-injection payloads on `remember`; applies context-scoped secret + BiDi checks on `add_note` (avoiding false positives on security ADRs).
+  - Read-time defense-in-depth neutralizes pre-existing/tampered DB rows as `[BLOCKED: ... — inspect or delete via forget('<id>')]` without silently losing visibility.
+  - Unscoped hybrid search adds a subtle personal-note tie-break boost (`+0.0005`) so curated ADRs are never drowned out by bulk `hn`/`trend` items.
+- **Zero-Dependency Hardware Probe, Embedding Fit Matrix & ONNX Auto-Tuning (`doctor --json`, `setup --profile=auto`)**
+  - Pure `.NET 11` hardware detection (CPU cores, `AVX-512`/`AVX-VNNI`/`AVX2`/`NEON`/`ARM64-DP`, OS RAM via `GlobalMemoryStatusEx`/`/proc/meminfo`/cgroup/`GC`, free disk) auto-tunes `IntraOpNumThreads`, `InterOpNumThreads = 1`, and `BatchMaxParallelism` (`KNOWLEDGE_MCP_ONNX_THREADS` override supported).
+  - `doctor [--json]` splits **cold load** vs **warm median `✓`** ONNX latency, evaluates a 5-profile **Embedding Fit Matrix** under a conservative sidecar RAM budget (`min(avail * 40%, total * 25%)`), and runs a built-in **Skill Hygiene** scan.
+  - `setup --profile=auto` checks disk space and RAM upfront, falling back cleanly to `FTS5-only` on constrained hosts.
+- **Cold-Start Resilience, Context Budget & 3 MCP Prompts (Zero Tool Bloat — Still 9 Tools)**
+  - `KnowledgeDb` detects orphan `-wal`/`-shm` sidecars before overwriting a missing DB and retries concurrent cold-start `SQLITE_BUSY`/`SQLITE_LOCKED` locks with exponential backoff.
+  - `get_project_context(..., max_chars=8000)` enforces priority-ordered response budgeting (`activeCheckpoints` first) while sharing the `ReadCache` entry.
+  - Exposes 3 built-in MCP prompts (**`session_bootstrap`**, **`capture_decision`**, **`lean_review`**) and 2 URI resource templates (**`knowledge://item/{id}`**, **`knowledge://context/{project}`**) while keeping **exactly 9 MCP tools**.
+- **3-Tier Progressive Disclosure, `detail="compact"`, Bitemporal History & `ReadCache`**
+  - `detail="compact"` on search/list tools, `max_chars` (`[500, 32000]`) & `[[wikilinks]]` `linkedIds` on `get_item`, bitemporal archiving (`validTo`, `supersededBy`, `recall(..., include_history=true)`), category-aware recency decay, `related_files` -> live `isStale`, and cross-process `write_gen`-invalidated `ReadCache`.
 
 ---
 
@@ -190,13 +194,13 @@ gemini mcp add -s user --trust knowledge "$HOME/.knowledge-mcp/KnowledgeMcp" -- 
 
 Included in both the repository and every release archive, [`plugins/solo-goal-harness`](plugins/solo-goal-harness/README.md) works across **Antigravity**, **Claude Code**, **Gemini CLI**, and **Codex CLI** from one single plugin layout:
 
-- **4-Agent Native Deterministic Hooks (`scripts/goal_guard.py`)**
-  - Supports **Antigravity**, **Claude Code**, **Gemini CLI** (`BeforeTool`/`AfterTool`/`AfterAgent` in `hooks/gemini-hooks.json`), and **Codex CLI** (`hooks/codex-hooks.json` with `${PLUGIN_ROOT}`).
-  - `SessionStart`: Injects a lightweight `.agents/goal-ledger.json` pointer on compaction/resume when a goal is active (completely silent otherwise).
-  - `PreToolUse` / `BeforeTool`: Blast-radius firewall (`git reset --hard`, `rm -rf /`, `git push --force`), **static secret scan gate** (8 patterns: AWS, GitHub, Anthropic, OpenAI, Google, Slack, PEM — never echoes matched secrets), outside-workspace write guard, and anti-test-skip gate.
-  - `PostToolUse` + `PreInvocation`: Circuit breaker halting runaway identical failing loops (default: 3).
-  - `Stop` / `AfterAgent`: Verifies `.agents/goal-ledger.json`, checks Git conflict markers, runs `verifyCommand`, and respects `ownerSessionId` so helper subagents are never trapped.
-- **3 Orthogonal Skills**: `goal-harness`, `tdd-slice`, and `compound-memory`.
+- **4-Agent Native Deterministic Hooks (`scripts/goal_guard.py` v2.2.0)**
+  - Supports **Antigravity**, **Claude Code**, **Gemini CLI** (`SessionStart`/`PreCompress`/`BeforeAgent`/`BeforeTool`/`AfterTool`/`AfterAgent` in `hooks/gemini-hooks.json`), and **Codex CLI** (`hooks/codex-hooks.json` with `${PLUGIN_ROOT}`).
+  - `SessionStart` + Gemini `PreCompress`->`BeforeAgent`: Injects a deterministic, clock-free `<= 2,048 B` inline `<solo_goal_state>` block (progress, pending slices, last passed `--evidence`, `dirtySinceLastVerify`, and structurally tracked `openErrors`) when a goal is active (completely silent otherwise).
+  - `PreToolUse` / `BeforeTool`: Blast-radius firewall, **static secret scan gate** (8 patterns, never echoes matched secrets), outside-workspace write guard, and **anti-test-skip + shell test-bypass flag gate** (`--no-verify`, `git commit -n`, `--skip-tests`, `-DskipTests`, `gradle -x test`).
+  - `PostToolUse` + `PreInvocation`: Circuit breaker halting runaway identical failing loops (default: 3), structural `openErrors` auto-resolution on command success, and `dirtySinceLastVerify` tracking.
+  - `Stop` / `AfterAgent`: Verifies `.agents/goal-ledger.json`, Git conflict markers, and `verifyCommand` with `ownerSessionId` isolation; explicitly marks `status: "incomplete"` with `unverifiedReason` when continuations exhaust so unfinished runs never look like clean passes.
+- **3 Orthogonal Skills**: `goal-harness`, `tdd-slice` (minimal-change ladder + Never-Cut safety invariants + proof-first `[PROVEN]`/`[HYPOTHESIS]` handoff), and `compound-memory` (evidence-only memory + `shortcut:` debt integration).
 - **Smart Defaults (`balanced`) + One-Line Policy Tuning**:
 
 | Policy Key | `balanced` (Default) | `strict` | `permissive` |
@@ -234,11 +238,11 @@ python plugins/solo-goal-harness/scripts/goal_guard.py config --preset strict
 | :--- | :--- | :--- |
 | `remember` | `fact`, `category`, `project?`, `supersede_id?`, `ttl_days?`, `slot?`, `related_files?` | Stores concise durable facts (<= 500 chars) with local vector deduplication, bitemporal history archiving on `supersede_id`/non-checkpoint `slot` overwrites, and `related_files` staleness tracking |
 | `recall` | `query`, `project?`, `category?`, `limit=5`, `include_history=false` | Hybrid RRF memory search (`project` + `global`) with category-aware recency decay, `isStale` freshness flags, and optional archived history (`include_history=true`) |
-| `get_project_context` | `project`, `limit_per_section=5` | One-shot session briefing: `activeCheckpoints`, global preferences, active handoffs/todos, decisions, gotchas |
+| `get_project_context` | `project`, `limit_per_section=5`, `max_chars=8000` | One-shot session briefing within `[1000, 32000]` char budget: `activeCheckpoints` first, then handoffs/todos, decisions/gotchas, global preferences |
 | `forget` | `id` | Permanently deletes a memory or checkpoint from SQLite and `vec0` immediately |
 
 ### MCP Prompts & Resource Templates (0 Extra Tools)
-- **Prompts**: `session_bootstrap(project)` · `capture_decision(project, summary, related_files?)`
+- **Prompts**: `session_bootstrap(project)` · `capture_decision(project, summary, related_files?)` · `lean_review(project, scope?)`
 - **Resource Templates**: `knowledge://item/{id}` (`text/markdown`) · `knowledge://context/{project}` (`application/json`)
 
 ---
@@ -259,15 +263,15 @@ python plugins/solo-goal-harness/scripts/goal_guard.py config --preset strict
 ## CLI Commands & Building from Source
 
 ```bash
-KnowledgeMcp setup [--skip-model] [--force-model] [--no-plugin] [--dry-run] [--clients=...]
-KnowledgeMcp doctor [--db <path>]
+KnowledgeMcp setup [--profile auto|fts5|e5-small] [--skip-model] [--force-model] [--no-plugin] [--dry-run] [--clients=...] [--ram-mb <MB>]
+KnowledgeMcp doctor [--db <path>] [--json] [--ram-mb <MB>]
 KnowledgeMcp serve [--db <path>]
 KnowledgeMcp collect [--db <path>]
 KnowledgeMcp import-notes <dir> [--db <path>]
 KnowledgeMcp export-notes <out-dir> [--db <path>] [--notes-only]
 KnowledgeMcp embed [--db <path>] [--reindex]
 
-# Run all 55 .NET tests + 17 plugin tests = 72 tests
+# Run all 67 .NET tests + 21 plugin tests = 88 tests
 dotnet test KnowledgeMcp.sln
 python -m unittest discover -s plugins/solo-goal-harness/scripts -p "test_*.py" -v
 
@@ -284,6 +288,12 @@ dotnet run -c Release --project bench/KnowledgeMcp.Bench -- --docs 1000 --memori
 ---
 
 ## Changelog
+
+### `v2.2.0` — Content Security Guard, Hardware Fit Matrix (`doctor --json`), Cold-Start Resilience & Proof-Driven Harness
+- **Memory & Note Security Guard (`ContentSecurityGuard`)**: Rejects 8 secret classes (never echoing secrets), invisible BiDi/zero-width spoofing characters, and strict prompt-injection payloads on `remember`; applies context-scoped secret + BiDi validation on `add_note`; neutralizes tampered/legacy DB rows at read time as `[BLOCKED: ... — forget('<id>')]`. Added subtle personal-note tie-break boost (`+0.0005`) in unscoped hybrid search.
+- **Zero-Dependency Hardware Probe, Embedding Fit Matrix & ONNX Auto-Tuning**: Added pure `.NET 11` `HardwareProbe` (CPU cores, `AVX-512`/`AVX-VNNI`/`AVX2`/`NEON`/`ARM64-DP`, cross-OS RAM + Linux cgroup v2, disk free), auto-tuned `IntraOpNumThreads`/`InterOpNumThreads=1`/`BatchMaxParallelism` (`KNOWLEDGE_MCP_ONNX_THREADS` override), `doctor [--json] [--ram-mb]` with split cold vs warm `✓` median latency, 5-profile conservative sidecar Embedding Fit Matrix, built-in `SkillHygieneScanner`, and `setup --profile=auto` low-RAM/disk guardrails.
+- **SQLite Cold-Start Guard, Context Char Budget & `lean_review` Prompt**: Added orphan `-wal`/`-shm` sidecar protection and bounded `SQLITE_BUSY`/`SQLITE_LOCKED` cold-start retries in `KnowledgeDb`, priority-ordered `get_project_context(..., max_chars=8000)` sharing `ReadCache`, evidence-only `capture_decision`, and 3rd MCP prompt `lean_review` (still **exactly 9 MCP tools**).
+- **`solo-goal-harness v2.2.0`**: Fixed shell test-bypass gap (`--no-verify`, `git commit -n`, `--skip-tests`, `-DskipTests`, `gradle -x test`), added explicit `status: "incomplete"` with `unverifiedReason` when `Stop` continuations exhaust, upgraded compaction recovery to a deterministic clock-free `<= 2,048 B` inline `<solo_goal_state>` block with structural `openErrors` auto-resolution, `dirtySinceLastVerify`, `pass-slice --evidence`, fail-open `hook-errors.log`, and Gemini CLI `PreCompress`->`BeforeAgent` 2-stage recovery. Upgraded `tdd-slice`, `compound-memory`, `goal-harness`, `AGENTS.md`, and `GEMINI.md` with minimal-change ladder, Never-Cut safety invariants, and `[PROVEN]`/`[HYPOTHESIS]` discipline (**88/88 tests**: 67 `.NET` + 21 `Python`).
 
 ### `v2.1.0` — Schema v1 Storage Perf, Cross-Process Cache, Bitemporal Memory, MCP Prompts/Resources & 4-Agent Secret Scan
 - **Schema v1 Migration & Storage Performance (`PRAGMA user_version = 1`)**: Automatic online SQLite backup (`<db>.pre-schema-v1.bak`), `VACUUM`-safe `rid INTEGER PRIMARY KEY`, trailing `body_md` column order (eliminates overflow-page walks on summary reads), `idx_knowledge_docs_published` index, `PRAGMA cache_size`/`mmap_size`/`temp_store` tuning, and `kv_meta(write_gen)` triggers. Speeds up uncached `get_recent` by **43.3x** (`2.34 ms -> 0.054 ms`) and `recall` by **5.0x**.

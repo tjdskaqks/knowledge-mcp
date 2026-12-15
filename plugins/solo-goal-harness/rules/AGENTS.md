@@ -1,1 +1,3 @@
 When `/goal` is active or the user requests an unattended multi-step build, read and follow the `goal-harness` skill to initialize `.agents/goal-ledger.json`, isolate each vertical slice in a fresh `invoke_subagent` worker, and persist checkpoints via `knowledge` MCP (`category: "checkpoint"`, `slot: "active-goal"`).
+Keep changes minimal (read callers first, reuse existing code/stdlib/deps before adding new code or abstractions), and never cut trust-boundary validation, data-loss error handling, security, or accessibility to shrink a diff.
+Report fixes and review findings as `[PROVEN]` only after executed verification (otherwise label `[HYPOTHESIS]`), and end handoffs with 1–2 lines noting anything unchecked or residual risk.

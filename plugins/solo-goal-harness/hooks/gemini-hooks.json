@@ -12,6 +12,30 @@
         ]
       }
     ],
+    "PreCompress": [
+      {
+        "hooks": [
+          {
+            "name": "goal-pre-compress-flag",
+            "type": "command",
+            "command": "python \"${extensionPath}/scripts/goal_guard.py\" || python3 \"${extensionPath}/scripts/goal_guard.py\" || py -3 \"${extensionPath}/scripts/goal_guard.py\"",
+            "timeout": 5000
+          }
+        ]
+      }
+    ],
+    "BeforeAgent": [
+      {
+        "hooks": [
+          {
+            "name": "goal-before-agent-recovery",
+            "type": "command",
+            "command": "python \"${extensionPath}/scripts/goal_guard.py\" || python3 \"${extensionPath}/scripts/goal_guard.py\" || py -3 \"${extensionPath}/scripts/goal_guard.py\"",
+            "timeout": 5000
+          }
+        ]
+      }
+    ],
     "BeforeTool": [
       {
         "matcher": "run_shell_command|write_file|replace",

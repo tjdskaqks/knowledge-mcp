@@ -489,20 +489,6 @@ class GoalGuardTests(unittest.TestCase):
             {},
         )
 
-        self.assertEqual(
-            self._run_hook(
-                {
-                    "hookEventName": "Stop",
-                    "conversationId": "conv-stop",
-                    "cwd": str(self.workspace),
-                    "fullyIdle": True,
-                    "terminationReason": "NO_TOOL_CALL",
-                    "executionNum": 3,
-                }
-            ),
-            {},
-        )
-
         incomplete = self._run_hook(
             {
                 "hookEventName": "Stop",
@@ -1305,6 +1291,197 @@ class GoalGuardTests(unittest.TestCase):
         proc = subprocess.run(cmd, input=payload, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=15, check=False)
         self.assertEqual(proc.returncode, 0, msg=proc.stderr.decode("utf-8", "replace"))
         self.assertEqual(json.loads(proc.stdout.decode("utf-8")).get("decision"), "allow")
+
+    def test_shell_test_bypass_flags_blocked_in_active_goal_only(self) -> None:
+        bypass_cmds = [
+            'git commit --no-verify -m "wip"',
+            'git commit -n -m "wip"',
+            "git push --no-verify origin master",
+            "mvn test -DskipTests",
+            "mvn install -Dmaven.test.skip=true",
+            "./gradlew build -x test",
+            "gradlew.bat build --exclude-task test",
+            "dotnet build --skip-tests",
+        ]
+        safe_cmds = [
+            "git push -n origin master",  # dry-run, NOT --no-verify
+            'git commit -m "feat: add tests"',
+            "dotnet test KnowledgeMcp.sln",
+        ]
+
+        # Interactive mode (no active goal): allowed
+        for cmd in bypass_cmds:
+            resp = self._run_hook(
+                {
+                    "hookEventName": "PreToolUse",
+                    "conversationId": "conv-bypass",
+                    "cwd": str(self.workspace),
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+                }
+            )
+            self.assertEqual(resp.get("decision"), "allow", msg=f"Interactive should allow: {cmd}")
+
+        # Active /goal: blocked by Anti-Skip Gate
+        self._init_active_goal()
+        for cmd in bypass_cmds:
+            with self.subTest(bypass=cmd):
+                resp = self._run_hook(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "conversationId": "conv-bypass",
+                        "cwd": str(self.workspace),
+                        "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+                    }
+                )
+                self.assertEqual(resp.get("decision"), "deny", msg=f"Active goal must deny: {cmd}")
+                self.assertIn("Anti-Skip", resp.get("reason", ""))
+
+        for cmd in safe_cmds:
+            with self.subTest(safe=cmd):
+                resp = self._run_hook(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "conversationId": "conv-bypass",
+                        "cwd": str(self.workspace),
+                        "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+                    }
+                )
+                self.assertEqual(resp.get("decision"), "allow", msg=f"Active goal should allow: {cmd}")
+
+    def test_stop_hook_marks_incomplete_when_continuations_exhausted(self) -> None:
+        self._init_active_goal()
+        resp = self._run_hook(
+            {
+                "hookEventName": "Stop",
+                "conversationId": "conv-inc",
+                "cwd": str(self.workspace),
+                "fullyIdle": True,
+                "terminationReason": "NO_TOOL_CALL",
+                "executionNum": 3,
+            }
+        )
+        self.assertEqual(resp, {})
+        ledger = json.loads((self.workspace / ".agents" / "goal-ledger.json").read_text(encoding="utf-8"))
+        self.assertEqual(ledger["status"], "incomplete")
+        self.assertIn("maxStopContinuations", ledger.get("unverifiedReason", ""))
+
+        st = self._run_cli("status", "--workspace", str(self.workspace))
+        self.assertEqual(st.returncode, 0)
+        out = st.stdout.decode("utf-8")
+        self.assertIn("incomplete", out)
+        self.assertIn("maxStopContinuations", out)
+
+    def test_compaction_block_is_clock_free_bounded_tracks_open_errors_dirty_and_evidence(self) -> None:
+        conv = "conv-compact"
+        self._run_cli(
+            "init",
+            "--workspace",
+            str(self.workspace),
+            "--goal",
+            "Ship v2.2",
+            "--verify",
+            "dotnet test",
+            "--slices",
+            "S1 Security",
+            "S2 Hardware",
+        )
+        self.assertEqual(
+            self._run_cli(
+                "pass-slice",
+                "--workspace",
+                str(self.workspace),
+                "--id",
+                "S1",
+                "--commit",
+                "abc1234",
+                "--evidence",
+                "dotnet test: 59/59 passed",
+            ).returncode,
+            0,
+        )
+
+        # Write marks dirtySinceLastVerify = True
+        self._run_hook(
+            {
+                "hookEventName": "PreToolUse",
+                "conversationId": conv,
+                "cwd": str(self.workspace),
+                "toolCall": {"name": "write_file", "args": {"Path": str(self.workspace / "a.cs"), "Content": "// edit"}},
+            }
+        )
+
+        # Failing command enters openErrors
+        self._run_hook(
+            {
+                "hookEventName": "PostToolUse",
+                "conversationId": conv,
+                "cwd": str(self.workspace),
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "dotnet test --filter S2"}},
+                "error": "Assert.Equal failed",
+            }
+        )
+
+        start1 = self._run_hook({"hookEventName": "SessionStart", "conversationId": conv, "cwd": str(self.workspace)})
+        start2 = self._run_hook({"hookEventName": "SessionStart", "conversationId": conv, "cwd": str(self.workspace)})
+        msg1 = start1["injectSteps"][0]["systemMessage"]["systemMessage"]
+        msg2 = start2["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+        # Deterministic clock-free output (identical bytes across calls) & <= 2048 bytes
+        self.assertEqual(msg1, msg2)
+        self.assertLessEqual(len(msg1.encode("utf-8")), 2048)
+        self.assertIn("<solo_goal_state", msg1)
+        self.assertIn("dirty_since_last_verify: true", msg1)
+        self.assertIn("dotnet test --filter S2", msg1)
+        self.assertIn("dotnet test: 59/59 passed", msg1)
+
+        # Structural resolution: same command succeeds -> clears openErrors AND dirtySinceLastVerify
+        self._run_hook(
+            {
+                "hookEventName": "PostToolUse",
+                "conversationId": conv,
+                "cwd": str(self.workspace),
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "dotnet test --filter S2"}},
+            }
+        )
+        start3 = self._run_hook({"hookEventName": "SessionStart", "conversationId": conv, "cwd": str(self.workspace)})
+        msg3 = start3["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertNotIn("open_errors:", msg3)
+        self.assertNotIn("dirty_since_last_verify: true", msg3)
+
+        # Status CLI displays slice evidence
+        st = self._run_cli("status", "--workspace", str(self.workspace))
+        self.assertIn("dotnet test: 59/59 passed", st.stdout.decode("utf-8"))
+
+    def test_gemini_pre_compress_to_before_agent_one_shot_recovery(self) -> None:
+        self._init_active_goal()
+        sid = "gem-compact-1"
+
+        # Before PreCompress: BeforeAgent stays silent ({})
+        self.assertEqual(
+            self._run_hook({"hook_event_name": "BeforeAgent", "session_id": sid, "cwd": str(self.workspace)}),
+            {},
+        )
+
+        # PreCompress flags pendingCompact
+        self.assertEqual(
+            self._run_hook({"hook_event_name": "PreCompress", "session_id": sid, "cwd": str(self.workspace)}),
+            {},
+        )
+
+        # Next BeforeAgent injects inline <solo_goal_state> exactly once
+        recovered = self._run_hook({"hook_event_name": "BeforeAgent", "session_id": sid, "cwd": str(self.workspace)})
+        out = recovered.get("hookSpecificOutput", {})
+        self.assertEqual(out.get("hookEventName"), "BeforeAgent")
+        ctx = out.get("additionalContext", "")
+        self.assertIn("<solo_goal_state", ctx)
+        self.assertIn("Build MVP", ctx)
+        self.assertLessEqual(len(ctx.encode("utf-8")), 2048)
+
+        # Subsequent BeforeAgent is silent again ({})
+        self.assertEqual(
+            self._run_hook({"hook_event_name": "BeforeAgent", "session_id": sid, "cwd": str(self.workspace)}),
+            {},
+        )
 
 
 if __name__ == "__main__":

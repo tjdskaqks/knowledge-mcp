@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 """
-Solo Goal Harness v2.1.0 — Universal Deterministic Hook Engine & Ledger CLI.
+Solo Goal Harness v2.2.0 — Universal Deterministic Hook Engine & Ledger CLI.
 
 Supports Antigravity (camelCase protojson), Claude Code, Gemini CLI, and OpenAI Codex CLI (snake_case):
-  - SessionStart         : Compaction-proof lightweight pointer when .agents/goal-ledger.json is active (0 tokens when idle).
+  - SessionStart         : Clock-free deterministic <=2,048 B inline <solo_goal_state> compaction recovery (0 tokens when idle).
+  - PreCompress/BeforeAgent: Gemini CLI 2-stage compaction state recovery via atomic pendingCompact flag.
   - PreToolUse/BeforeTool: Context-aware destructive command firewall (interactive=force_ask/ask, active /goal=deny),
                            static secret scan gate (never leaks matched secret in reason),
                            outside-workspace write guard, repeated failing command circuit breaker,
-                           and active-goal test-skip (Verifier Theater) prevention.
-  - PostToolUse/AfterTool: Consecutive error & command-signature failure telemetry.
+                           and active-goal test-skip + shell test-bypass flag prevention.
+  - PostToolUse/AfterTool: Consecutive error telemetry, structural openErrors auto-resolution, dirtySinceLastVerify reset.
   - PreInvocation        : Hard runaway invocation & consecutive error circuit breaker (zero prompt bloat).
-  - Stop/AfterAgent      : Session-isolated (ownerSessionId) deterministic slice & verifyCommand exit gate.
-  - CLI                  : init | pass-slice | status | cancel | config.
+  - Stop/AfterAgent      : Session-isolated (ownerSessionId) deterministic slice & verifyCommand gate with explicit 'incomplete' status.
+  - CLI                  : init | pass-slice [--evidence] | status | cancel | config.
 """
 
 from __future__ import annotations
@@ -119,6 +120,23 @@ TEST_FILE_RE = re.compile(
 
 TEST_SKIP_RE = re.compile(
     r"(\[(?:Fact|Theory)\s*\([^\]]*\bSkip\s*=|\bSkip\s*=\s*\"|@Disabled\b|\b(?:it|test|describe)\.skip\s*\(|@pytest\.mark\.skip\b)",
+    re.IGNORECASE,
+)
+
+SHELL_TEST_BYPASS_RULES: list[tuple[str, str]] = [
+    (r"\bgit\s+(?:commit|push)\b[^\r\n;|&]*\s--no-verify\b", "git --no-verify"),
+    (r"\bgit\s+commit\b[^\r\n;|&]*\s-n(?:\s|$)", "git commit -n (--no-verify)"),
+    (r"(?:\s|^)--skip-tests\b", "--skip-tests"),
+    (r"(?:\s|^)-DskipTests(?:=true)?\b", "-DskipTests"),
+    (r"(?:\s|^)-Dmaven\.test\.skip(?:=true)?\b", "-Dmaven.test.skip"),
+    (
+        r"\bgradlew?(?:\.bat)?\b[^\r\n;|&]*(?:\s-x\s+test\b|\s--exclude-task(?:=|\s+)test\b)",
+        "gradle -x test",
+    ),
+]
+
+VERIFICATION_CMD_RE = re.compile(
+    r"\b(?:dotnet\s+test|pytest|unittest|gradlew?(?:\.bat)?\s+[^\r\n;|&]*test|npm\s+test|pnpm\s+test|cargo\s+test|go\s+test|vitest|jest)\b",
     re.IGNORECASE,
 )
 
@@ -249,18 +267,26 @@ def state_file_path(conversation_id: str) -> Path:
 
 def load_state(conversation_id: str) -> dict[str, Any]:
     path = state_file_path(conversation_id)
+    default_state: dict[str, Any] = {
+        "consecutiveErrors": 0,
+        "cmdFailures": {},
+        "openErrors": {},
+        "lastError": "",
+        "dirtySinceLastVerify": False,
+        "pendingCompact": False,
+        "lastVerifiedCommand": "",
+    }
     if not path.is_file():
-        return {"consecutiveErrors": 0, "cmdFailures": {}, "lastError": ""}
+        return default_state
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
         if isinstance(data, dict):
-            data.setdefault("consecutiveErrors", 0)
-            data.setdefault("cmdFailures", {})
-            data.setdefault("lastError", "")
+            for k, v in default_state.items():
+                data.setdefault(k, dict(v) if isinstance(v, dict) else v)
             return data
     except (OSError, json.JSONDecodeError):
         pass
-    return {"consecutiveErrors": 0, "cmdFailures": {}, "lastError": ""}
+    return default_state
 
 
 def save_state(conversation_id: str, state: dict[str, Any]) -> None:
@@ -493,24 +519,87 @@ def format_pretool_response(harness: str, decision: str, reason: str = "") -> di
     return {"decision": decision, "reason": reason}
 
 
-def handle_session_start(payload: dict[str, Any], harness: str) -> dict[str, Any]:
-    workspace = resolve_workspace(payload)
-    _, ledger = load_ledger(workspace)
-    if not ledger or ledger.get("status") != "active":
-        return {}
-
+def build_compaction_state_block(
+    ledger: dict[str, Any],
+    state: dict[str, Any] | None = None,
+    max_bytes: int = 2048,
+) -> str:
+    """Render a deterministic, clock-free inline compaction recovery block <= max_bytes UTF-8."""
     slices = ledger.get("slices") or []
     pending = [
         f"{s.get('id', '?')}: {s.get('title', '')}".strip()
         for s in slices
         if isinstance(s, dict) and not s.get("passes", False)
     ]
-    next_slice = pending[0] if pending else "(all slices passed — run final verify)"
-    done = len(slices) - len(pending)
-    pointer = (
-        f"[Solo Goal Harness] Active goal: {ledger.get('goal')} ({done}/{len(slices)} passed). "
-        f"Next slice: {next_slice}. Call knowledge MCP `get_project_context` to restore active checkpoint and gotchas."
+    passed = [s for s in slices if isinstance(s, dict) and s.get("passes", False)]
+    done = len(passed)
+    total = len(slices)
+
+    lines = [
+        f'<solo_goal_state progress="{done}/{total}">',
+        f"goal: {str(ledger.get('goal') or '').strip()[:240]}",
+    ]
+
+    verify_cmd = str(ledger.get("verifyCommand") or "").strip()
+    if verify_cmd:
+        lines.append(f"verify: {verify_cmd[:180]}")
+
+    if state and state.get("dirtySinceLastVerify"):
+        lines.append("dirty_since_last_verify: true (run verification command before claiming completion)")
+
+    if pending:
+        lines.append("pending_slices: " + "; ".join(pending[:3]) + (f" (+{len(pending) - 3} more)" if len(pending) > 3 else ""))
+    else:
+        lines.append("pending_slices: (all slices passed — run final verify)")
+
+    if passed:
+        last = passed[-1]
+        parts = [f"{last.get('id', '?')}: {last.get('title', '')}".strip()]
+        if last.get("commitSha"):
+            parts.append(f"[{last['commitSha']}]")
+        if last.get("evidence"):
+            parts.append(f"evidence={str(last['evidence']).strip()[:120]}")
+        elif last.get("notes"):
+            parts.append(f"notes={str(last['notes']).strip()[:120]}")
+        lines.append("last_passed: " + " ".join(parts))
+
+    open_errors = (state or {}).get("openErrors")
+    if isinstance(open_errors, dict) and open_errors:
+        lines.append("open_errors:")
+        for sig in sorted(open_errors)[:3]:
+            entry = open_errors.get(sig)
+            if isinstance(entry, dict):
+                cmd_s = str(entry.get("cmd") or "").strip()[:80]
+                err_s = str(entry.get("error") or "").strip().replace("\n", " ")[:120]
+                cnt = int(entry.get("count") or 1)
+                lines.append(f"  - ({cnt}x) {cmd_s} -> {err_s}")
+
+    lines.append(
+        "next: Call knowledge MCP `get_project_context` to restore active checkpoint, decisions, and gotchas."
     )
+    closing = "</solo_goal_state>"
+    lines.append(closing)
+
+    text = "\n".join(lines)
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+
+    suffix = f"\n...[truncated]\n{closing}".encode("utf-8")
+    budget = max(0, max_bytes - len(suffix))
+    clipped = encoded[:budget].decode("utf-8", errors="ignore").rstrip()
+    return f"{clipped}\n...[truncated]\n{closing}"
+
+
+def handle_session_start(payload: dict[str, Any], harness: str) -> dict[str, Any]:
+    workspace = resolve_workspace(payload)
+    _, ledger = load_ledger(workspace)
+    if not ledger or ledger.get("status") != "active":
+        return {}
+
+    conv_id = get_session_id(payload) or "default"
+    state = load_state(conv_id)
+    pointer = build_compaction_state_block(ledger, state)
     if harness in ("claude", "codex", "gemini"):
         return {
             "hookSpecificOutput": {
@@ -526,6 +615,44 @@ def handle_session_start(payload: dict[str, Any], harness: str) -> dict[str, Any
                 }
             }
         ]
+    }
+
+
+def handle_pre_compress(payload: dict[str, Any]) -> dict[str, Any]:
+    workspace = resolve_workspace(payload)
+    _, ledger = load_ledger(workspace)
+    if not ledger or ledger.get("status") != "active":
+        return {}
+
+    conv_id = get_session_id(payload) or "default"
+    state = load_state(conv_id)
+    state["pendingCompact"] = True
+    state["updatedAt"] = utc_now_iso()
+    save_state(conv_id, state)
+    return {}
+
+
+def handle_before_agent(payload: dict[str, Any]) -> dict[str, Any]:
+    conv_id = get_session_id(payload) or "default"
+    state = load_state(conv_id)
+    if not state.get("pendingCompact"):
+        return {}
+
+    state["pendingCompact"] = False
+    state["updatedAt"] = utc_now_iso()
+    save_state(conv_id, state)
+
+    workspace = resolve_workspace(payload)
+    _, ledger = load_ledger(workspace)
+    if not ledger or ledger.get("status") != "active":
+        return {}
+
+    block = build_compaction_state_block(ledger, state)
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "BeforeAgent",
+            "additionalContext": block,
+        }
     }
 
 
@@ -571,6 +698,19 @@ def handle_pre_tool_use(payload: dict[str, Any], harness: str) -> dict[str, Any]
                     secret_action,
                     f"[Goal Harness Secret Scan] {mode_label} 중 시크릿 패턴({secret_label})이 감지되었습니다. {hint}",
                 )
+
+        anti_skip_action = str(opts.get("antiTestSkip", "deny"))
+        if goal_active and anti_skip_action != "off" and cmd.strip():
+            for bypass_pattern, bypass_label in SHELL_TEST_BYPASS_RULES:
+                if re.search(bypass_pattern, cmd, re.IGNORECASE):
+                    return format_pretool_response(
+                        harness,
+                        anti_skip_action,
+                        (
+                            f"[Goal Harness Anti-Skip Gate] 활성 /goal 실행 중 검증/테스트 우회 플래그({bypass_label})가 감지되었습니다. "
+                            "훅이나 테스트를 건너뛰지 말고 실제 원인 코드를 수정한 뒤 정상 검증을 실행하세요."
+                        ),
+                    )
 
         max_identical = int(opts.get("maxIdenticalFailures", 3))
         if max_identical > 0 and cmd.strip():
@@ -633,6 +773,13 @@ def handle_pre_tool_use(payload: dict[str, Any], harness: str) -> dict[str, Any]
                     ),
                 )
 
+        if goal_active:
+            state = load_state(conv_id)
+            if not state.get("dirtySinceLastVerify"):
+                state["dirtySinceLastVerify"] = True
+                state["updatedAt"] = utc_now_iso()
+                save_state(conv_id, state)
+
         return format_pretool_response(harness, "allow")
 
     return format_pretool_response(harness, "allow")
@@ -671,20 +818,37 @@ def handle_post_tool_use(payload: dict[str, Any], harness: str) -> dict[str, Any
 
     state = load_state(conv_id)
     cmd_failures: dict[str, int] = dict(state.get("cmdFailures") or {})
+    open_errors: dict[str, Any] = dict(state.get("openErrors") or {})
     sig = command_hash(cmd) if cmd.strip() else ""
+    norm_cmd = normalize_command(cmd) if cmd.strip() else ""
 
     if error:
         state["consecutiveErrors"] = int(state.get("consecutiveErrors", 0)) + 1
         state["lastError"] = error[:300]
         if sig:
-            cmd_failures[sig] = int(cmd_failures.get(sig, 0)) + 1
+            new_count = int(cmd_failures.get(sig, 0)) + 1
+            cmd_failures[sig] = new_count
+            open_errors[sig] = {
+                "cmd": norm_cmd[:120],
+                "error": error[:180],
+                "count": new_count,
+            }
     else:
         state["consecutiveErrors"] = 0
         state["lastError"] = ""
-        if sig and sig in cmd_failures:
-            del cmd_failures[sig]
+        if sig:
+            cmd_failures.pop(sig, None)
+            open_errors.pop(sig, None)
+        if norm_cmd:
+            workspace = resolve_workspace(payload)
+            _, ledger = load_ledger(workspace)
+            ledger_verify = normalize_command(str((ledger or {}).get("verifyCommand") or ""))
+            if VERIFICATION_CMD_RE.search(norm_cmd) or (ledger_verify and norm_cmd == ledger_verify):
+                state["dirtySinceLastVerify"] = False
+                state["lastVerifiedCommand"] = norm_cmd[:120]
 
     state["cmdFailures"] = cmd_failures
+    state["openErrors"] = open_errors
     state["updatedAt"] = utc_now_iso()
     save_state(conv_id, state)
     return {}
@@ -784,7 +948,13 @@ def handle_stop(payload: dict[str, Any], harness: str) -> dict[str, Any]:
         return {}
 
     max_continuations = int(opts.get("maxStopContinuations", 3))
-    if max_continuations <= 0 or int(payload.get("executionNum") or 0) >= max_continuations:
+    if max_continuations <= 0:
+        return {}
+    if int(payload.get("executionNum") or 0) >= max_continuations:
+        ledger["status"] = "incomplete"
+        ledger["unverifiedReason"] = f"maxStopContinuations ({max_continuations}) exhausted before completion"
+        ledger["updatedAt"] = utc_now_iso()
+        save_ledger(ledger_path, ledger)
         return {}
 
     if harness == "antigravity":
@@ -838,6 +1008,9 @@ def handle_stop(payload: dict[str, Any], harness: str) -> dict[str, Any]:
                     + proc.stderr.decode("utf-8", "replace")
                 ).strip()
                 tail = combined[-600:] if len(combined) > 600 else combined
+                ledger["lastVerifyFailure"] = f"exit {proc.returncode}: {tail[:200]}"
+                ledger["updatedAt"] = utc_now_iso()
+                save_ledger(ledger_path, ledger)
                 return {
                     "decision": continue_decision,
                     "reason": (
@@ -846,6 +1019,9 @@ def handle_stop(payload: dict[str, Any], harness: str) -> dict[str, Any]:
                     ),
                 }
         except subprocess.TimeoutExpired:
+            ledger["lastVerifyFailure"] = f"timeout after {verify_timeout}s"
+            ledger["updatedAt"] = utc_now_iso()
+            save_ledger(ledger_path, ledger)
             return {
                 "decision": continue_decision,
                 "reason": (
@@ -892,6 +1068,17 @@ def parse_option_assignment(expr: str) -> tuple[str, Any]:
     raise ValueError(f"Unsupported option kind '{kind}'")
 
 
+def log_hook_error(harness: str, event: str, exc: Exception) -> None:
+    try:
+        log_path = resolve_state_dir() / "hook-errors.log"
+        msg = str(exc).replace("\r", " ").replace("\n", " ")[:200]
+        line = f"{utc_now_iso()} harness={harness} event={event or '?'} error={type(exc).__name__}: {msg}\n"
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(line)
+    except OSError:
+        pass
+
+
 def run_hook_mode() -> int:
     raw = sys.stdin.buffer.read().decode("utf-8-sig", errors="replace").strip()
     if not raw:
@@ -909,6 +1096,10 @@ def run_hook_mode() -> int:
     try:
         if event == "SessionStart":
             response = handle_session_start(payload, harness)
+        elif event == "PreCompress":
+            response = handle_pre_compress(payload)
+        elif event == "BeforeAgent":
+            response = handle_before_agent(payload)
         elif event in ("PreToolUse", "BeforeTool"):
             response = handle_pre_tool_use(payload, harness)
         elif event in ("PostToolUse", "AfterTool"):
@@ -919,7 +1110,8 @@ def run_hook_mode() -> int:
             response = handle_stop(payload, harness)
         else:
             response = {}
-    except Exception:
+    except Exception as exc:
+        log_hook_error(harness, event, exc)
         response = format_pretool_response(harness, "allow") if event in ("PreToolUse", "BeforeTool") else {}
 
     sys.stdout.buffer.write((json.dumps(response, ensure_ascii=False) + "\n").encode("utf-8"))
@@ -951,6 +1143,7 @@ def run_cli_mode(argv: list[str]) -> int:
     p_pass.add_argument("--id", required=True)
     p_pass.add_argument("--commit", default="")
     p_pass.add_argument("--notes", default="")
+    p_pass.add_argument("--evidence", default="", help="Executed verification proof summary (e.g. 'dotnet test: 67/67 passed')")
 
     p_status = sub.add_parser("status", help="Print compact goal-ledger status")
     p_status.add_argument("--workspace", required=True)
@@ -1062,6 +1255,8 @@ def run_cli_mode(argv: list[str]) -> int:
                 sl["passes"] = True
                 sl["commitSha"] = ns.commit or sl.get("commitSha")
                 sl["notes"] = ns.notes or sl.get("notes")
+                if ns.evidence:
+                    sl["evidence"] = ns.evidence
                 sl["passedAt"] = utc_now_iso()
                 found = True
                 break
@@ -1082,10 +1277,15 @@ def run_cli_mode(argv: list[str]) -> int:
             f"Policy : preset={eff.get('preset')} (destructiveInGoal={eff.get('destructiveInGoal')}, outsideWriteInGoal={eff.get('outsideWriteInGoal')}, antiTestSkip={eff.get('antiTestSkip')}, secretScanInGoal={eff.get('secretScanInGoal')}, stopVerify={eff.get('stopVerify')})",
             f"Verify : {ledger.get('verifyCommand') or '(none)'}",
         ]
+        if ledger.get("unverifiedReason"):
+            lines.append(f"Reason : {ledger['unverifiedReason']}")
+        if ledger.get("lastVerifyFailure"):
+            lines.append(f"LastErr: {ledger['lastVerifyFailure']}")
         for s in slices:
             mark = "PASS" if s.get("passes") else "TODO"
             sha = f" [{s['commitSha']}]" if s.get("commitSha") else ""
-            lines.append(f"  - [{mark}] {s.get('id')}: {s.get('title')}{sha}")
+            ev = f" ({s['evidence']})" if s.get("evidence") else ""
+            lines.append(f"  - [{mark}] {s.get('id')}: {s.get('title')}{sha}{ev}")
         sys.stdout.buffer.write(("\n".join(lines) + "\n").encode("utf-8"))
         return 0
 

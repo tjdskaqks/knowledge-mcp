@@ -40,8 +40,11 @@ irm https://raw.githubusercontent.com/tjdskaqks/knowledge-mcp/master/scripts/ins
 # 특정 클라이언트만 자동 설정 (antigravity, claude, codex, gemini)
 ~/.knowledge-mcp/KnowledgeMcp setup --clients=claude,codex
 
-# 언제든 DB, sqlite-vec, ONNX 지연시간(ms), 연동 클라이언트 상태 점검
-~/.knowledge-mcp/KnowledgeMcp doctor
+# 호스트 RAM/디스크 기준으로 FTS5-only vs multilingual-e5-small 자동 선택
+~/.knowledge-mcp/KnowledgeMcp setup --profile=auto
+
+# 언제든 DB, 하드웨어 SIMD/RAM, 임베딩 적합도 표, 콜드/웜 ONNX 지연, 스킬 위생 점검 (--json 지원)
+~/.knowledge-mcp/KnowledgeMcp doctor --json
 ```
 </details>
 
@@ -51,7 +54,7 @@ irm https://raw.githubusercontent.com/tjdskaqks/knowledge-mcp/master/scripts/ins
 
 인기 오픈소스 에이전트 메모리 MCP·자율 하네스의 핵심 장점은 조합하고, 무거운 인프라·토큰 낭비·단일 에이전트 종속 단점은 제거했습니다:
 
-| 핵심 역량 | **KnowledgeMcp `v2.1`** | `claude-mem` | `OpenMemory` / `Mem0` | `Basic Memory` | 기본 `/goal` / Ralph 루프 |
+| 핵심 역량 | **KnowledgeMcp `v2.2`** | `claude-mem` | `OpenMemory` / `Mem0` | `Basic Memory` | 기본 `/goal` / Ralph 루프 |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **런타임 무게** | **단일 바이너리(.NET 11) + SQLite 1개** | Node + SQLite + Chroma | Python + Docker + 벡터 DB | Python + SQLite + MD | 프롬프트/셸 루프 |
 | **메모리 추출 추가 LLM 비용** | **₩0** (호스트 에이전트 + 로컬 ONNX) | 추가 API 호출 | 매 턴 LLM 추출 비용 | ₩0 | 실패 루프 토큰 폭주 |
@@ -75,12 +78,13 @@ flowchart LR
         GC[Gemini CLI]
     end
 
-    subgraph Engine["KnowledgeMcp v2.1 (단일 바이너리)"]
-        MCP["MCP 툴 9종 + 프롬프트 2종\n+ 리소스 템플릿 2종"]
+    subgraph Engine["KnowledgeMcp v2.2 (단일 바이너리)"]
+        MCP["MCP 툴 9종 + 프롬프트 3종\n+ 리소스 템플릿 2종"]
+        SEC["ContentSecurityGuard\n(시크릿 + BiDi + 인젝션 방어)"]
         CACHE["프로세스 간 무효화 ReadCache\n(SQLite write_gen 기반)"]
         RRF["하이브리드 검색\nFTS5 Trigram + sqlite-vec RRF (k=60)"]
-        ONNX["로컬 ONNX Runtime\nmultilingual-e5-small (384d, ₩0)"]
-        CLI["CLI: setup · doctor · collect\nimport-notes · export-notes · embed"]
+        ONNX["로컬 ONNX Runtime\n하드웨어 자동 스레드 튜닝 (₩0)"]
+        CLI["CLI: setup --profile · doctor --json\ncollect · import/export-notes · embed"]
     end
 
     subgraph Storage["~/.knowledge-mcp/knowledge.sqlite (WAL, 스키마 v1)"]
@@ -104,22 +108,22 @@ flowchart LR
 
 ---
 
-## 핵심 기능 (`v2.1.0`)
+## 핵심 기능 (`v2.2.0`)
 
-- **3단계 점진적 조회, `detail="compact"` & 토큰 예산 텔레메트리**
-  - 검색/목록 도구는 `detail="standard"`(240자 요약 + `estTokens` + `headings` 미리보기)와 **`detail="compact"`**(120자 요약, `headings`·`tags` 생략)를 지원하며, `WhenWritingNull` 적용으로 불필요한 JSON `null` 필드를 제거합니다.
-  - `get_item(id, section?, max_chars?)`는 지정한 `##`/`###` 섹션만 발췌하고 본문 길이를 `[500, 32000]`자로 제어하며, 코드 블록을 제외한 `[[wikilinks]]` 기반 **`linkedIds`**를 반환합니다.
-- **MCP 프롬프트 & 리소스 템플릿 (툴 증설 0 — 9개 유지)**
-  - 추가 툴 없이 **`session_bootstrap`**, **`capture_decision`** 프롬프트 2종과 **`knowledge://item/{id}`**, **`knowledge://context/{project}`** 리소스 템플릿 2종을 네이티브 노출합니다.
-- **Bitemporal 이력 & 카테고리별 감쇠가 적용된 ₩0 공유 메모리**
-  - 추가 LLM 호출 없이 로컬 ONNX 코사인 거리로 자동 중복 병합(`distance < 0.08`) 및 충돌 힌트(`0.08..0.22`) 제공.
-  - **이중시간 이력(`validTo`, `supersededBy`)**: `supersede_id` 및 비체크포인트 `slot` 덮어쓰기 시 기존 기억을 삭제하지 않고 보관하며, 기본 조회는 활성 항목만 반환하고 `recall(..., include_history=true)`로 과거 변경 이력을 함께 조회합니다.
-  - **카테고리별 시간 감쇠**: `recall` RRF 점수에 최신성 가중치(`handoff`/`todo`/`checkpoint` 7일, `gotcha` 90일, `decision` 180일, `preference` 감쇠 없음)를 읽기 전용으로 반영합니다.
-  - **코드 연동 신선도 감지(`related_files` -> `isStale`)**: 캐시 적중 시에도 반환 직전 `isStale`을 실시간 재계산합니다.
-- **스키마 v1 스토리지 최적화 & 프로세스 간 무효화 `ReadCache`**
-  - 최초 기동 시 온라인 백업 API로 `<db>.pre-schema-v1.bak`을 자동 생성한 뒤 `VACUUM` 안전 `rid INTEGER PRIMARY KEY`, `body_md` 마지막 컬럼 배치(요약 조회 시 overflow 페이지 스캔 제거), `published_at` 인덱스, `kv_meta(write_gen)` 트리거를 적용해 멀티 에이전트 동시 쓰기 시에도 캐시가 즉시 무효화됩니다.
-- **양방향 평문 마크다운 볼트 & 제로 마찰 `setup`/`doctor`**
-  - `import-notes` / `export-notes`로 DB 락인 없이 마크다운을 왕복하며, `setup`(ONNX SHA-256 검증 + `.bak` 백업 병합)과 `doctor` 자가 진단을 제공합니다.
+- **공유 메모리 보안 가드 (`ContentSecurityGuard`) & 개인 노트 우선 보호**
+  - `remember` 쓰기 시 8종 시크릿 패턴(실제 시크릿 값 비노출), 보이지 않는 BiDi/Zero-width 스푸핑 문자, 프롬프트 인젝션 페이로드를 즉시 차단합니다. `add_note`에는 보안 ADR 오탐을 피하기 위해 시크릿·BiDi만 문맥 범위로 검증합니다.
+  - 기존/외부 변조 DB 행이 조회될 때는 `[BLOCKED: ... — forget('<id>')]`로 읽기 시점 무력화하여 4개 에이전트 간 오염 전파를 차단합니다.
+  - 비필터 하이브리드 검색에서 개인 `note`(ADR)에 미세 타이브레이커 가산(`+0.0005`)을 적용해 대량 `hn`/`trend` 수집물에 밀리지 않게 보호합니다.
+- **제로 의존성 하드웨어 진단, 임베딩 적합도 매트릭스 & ONNX 자동 튜닝 (`doctor --json`, `setup --profile=auto`)**
+  - 순수 `.NET 11`로 CPU 코어·SIMD(`AVX-512`/`AVX-VNNI`/`AVX2`/`NEON`/`ARM64-DP`)·OS RAM(`GlobalMemoryStatusEx`/`/proc/meminfo`/cgroup/`GC`)·디스크 여유를 감지해 `IntraOpNumThreads`, `InterOpNumThreads = 1`, `BatchMaxParallelism`을 자동 튜닝합니다(`KNOWLEDGE_MCP_ONNX_THREADS` 오버라이드 지원).
+  - `doctor [--json]`이 ONNX **콜드 로드**와 **웜 중앙값 `✓`** 지연을 분리 실측하고, 보수적 사이드카 RAM 예산(`min(가용 40%, 전체 25%)`) 기준 5개 프로필 적합도 매트릭스와 **스킬 위생 점검(`SkillHygieneScanner`)** 결과를 출력합니다.
+  - `setup --profile=auto`는 디스크·RAM을 사전 확인해 저사양 호스트에서 자동으로 `FTS5-only` 모드로 안전 전환합니다.
+- **콜드스타트 안전화, 컨텍스트 예산 & MCP 프롬프트 3종 (툴 9개 유지)**
+  - `KnowledgeDb`가 메인 DB 없는 고아 `-wal`/`-shm` 잔존 시 조용한 유실 대신 명시적 오류를 발생시키고, 멀티 에이전트 동시 콜드스타트 시 `SQLITE_BUSY`/`SQLITE_LOCKED`를 지수 백오프로 자동 재시도합니다.
+  - `get_project_context(..., max_chars=8000)`가 체크포인트 최우선 순서로 응답 길이를 제어하며 `ReadCache` 엔트리를 공유합니다.
+  - MCP 프롬프트 3종(**`session_bootstrap`**, **`capture_decision`**, **`lean_review`**)과 리소스 템플릿 2종을 노출하면서 **MCP 툴 9개(Zero Tool Bloat)** 를 그대로 유지합니다.
+- **3단계 점진적 조회, `detail="compact"`, Bitemporal 이력 & `ReadCache`**
+  - 검색/목록 `detail="compact"`, `get_item(section?, max_chars?)` + `[[wikilinks]]` `linkedIds`, `validTo`/`supersededBy` 이중시간 이력(`recall(..., include_history=true)`), 카테고리별 시간 감쇠, 실시간 `isStale`, 프로세스 간 `write_gen` 무효화 `ReadCache`를 기본 제공합니다.
 
 ---
 
@@ -190,13 +194,13 @@ gemini mcp add -s user --trust knowledge "$HOME/.knowledge-mcp/KnowledgeMcp" -- 
 
 저장소와 모든 OS 릴리스 아카이브에 함께 포함된 [`plugins/solo-goal-harness`](plugins/solo-goal-harness/README.ko.md)는 하나의 플러그인 패키지로 **Antigravity · Claude Code · Gemini CLI · Codex CLI**를 모두 지원합니다.
 
-- **4-에이전트 네이티브 결정론적 훅 (`scripts/goal_guard.py`)**
-  - **Antigravity**, **Claude Code**, **Gemini CLI**(`hooks/gemini-hooks.json`), **Codex CLI**(`hooks/codex-hooks.json`, `${PLUGIN_ROOT}`) 네이티브 어댑터 통합 지원.
-  - `SessionStart`: 컨텍스트 압축/재개 시 활성 목표가 있으면 `.agents/goal-ledger.json` 포인터를 자동 주입(평소에는 완전 무음).
-  - `PreToolUse` / `BeforeTool`: 파괴적 명령 방화벽, **정적 시크릿 스캔 게이트**(AWS·GitHub·Anthropic·OpenAI·Google·Slack·PEM 8종, 실제 시크릿 값 비노출), 워크스페이스 외부 쓰기 제어, 테스트 스킵 차단.
-  - `PostToolUse` + `PreInvocation`: 동일 실패 명령 반복(기본 3회) 시 무한 루프 차단.
-  - `Stop` / `AfterAgent`: `.agents/goal-ledger.json` 미완료 슬라이스, Git 충돌 마커, `verifyCommand` 실행 결과를 검증하며 `ownerSessionId` 격리로 서브에이전트가 갇히지 않습니다.
-- **직교형 스킬 3종**: `goal-harness`, `tdd-slice`, `compound-memory`.
+- **4-에이전트 네이티브 결정론적 훅 (`scripts/goal_guard.py` v2.2.0)**
+  - **Antigravity**, **Claude Code**, **Gemini CLI**(`SessionStart`/`PreCompress`/`BeforeAgent`/`BeforeTool`/`AfterTool`/`AfterAgent` in `hooks/gemini-hooks.json`), **Codex CLI**(`hooks/codex-hooks.json`, `${PLUGIN_ROOT}`) 네이티브 어댑터 통합 지원.
+  - `SessionStart` + Gemini `PreCompress`→`BeforeAgent`: 활성 목표가 있을 때 시각 없는 결정론적 `<= 2,048 B` 인라인 `<solo_goal_state>` 블록(진행률, 남은 슬라이스, 직전 `--evidence`, `dirtySinceLastVerify`, 미해결 `openErrors`)을 주입해 KV 캐시를 보존하면서 압축 후 맥락을 즉시 복원합니다(평소 완전 무음).
+  - `PreToolUse` / `BeforeTool`: 파괴적 명령 방화벽, **정적 시크릿 스캔 게이트**(8종, 실제 값 비노출), 워크스페이스 외부 쓰기 제어, **테스트 스킵 + 셸 테스트 우회 플래그 차단**(`--no-verify`, `git commit -n`, `--skip-tests`, `-DskipTests`, `gradle -x test`).
+  - `PostToolUse` + `PreInvocation`: 동일 실패 명령 반복(기본 3회) 차단, 동일 명령 성공 시 `openErrors` 구조적 자동 해소 및 `dirtySinceLastVerify` 리셋.
+  - `Stop` / `AfterAgent`: `.agents/goal-ledger.json`, Git 충돌 마커, `verifyCommand`를 `ownerSessionId` 격리로 검증하며, 재시도 한도 소진 시 `status: "incomplete"`와 `unverifiedReason`을 명시 기록합니다.
+- **직교형 스킬 3종**: `goal-harness`, `tdd-slice`(최소 변경 사다리 + Never-Cut 안전 불변식 + `[PROVEN]`/`[HYPOTHESIS]` 증거 기반 핸드오프), `compound-memory`(증거 확인 메모리 + `shortcut:` 부채 추적).
 - **스마트 기본값(`balanced`) & 1줄 정책 선택**:
 
 | 정책 키 | `balanced` (기본) | `strict` | `permissive` |
@@ -234,11 +238,11 @@ python plugins/solo-goal-harness/scripts/goal_guard.py config --preset strict
 | :--- | :--- | :--- |
 | `remember` | `fact`, `category`, `project?`, `supersede_id?`, `ttl_days?`, `slot?`, `related_files?` | 핵심 기억(최대 500자) 저장 + 벡터 중복 병합/충돌 힌트 + `supersede_id`/비체크포인트 `slot` Bitemporal 이력 보관 + `related_files` 신선도 추적 |
 | `recall` | `query`, `project?`, `category?`, `limit=5`, `include_history=false` | FTS5 + `sqlite-vec` 하이브리드 RRF 기억 검색(카테고리별 시간 감쇠 + `isStale` 플래그 + `include_history=true` 시 보관 이력 포함) |
-| `get_project_context` | `project`, `limit_per_section=5` | 원샷 세션 브리핑(`activeCheckpoints` + 전역 선호 + 활성 인계/TODO + 결정/함정) |
+| `get_project_context` | `project`, `limit_per_section=5`, `max_chars=8000` | `[1000, 32000]`자 예산 내 원샷 세션 브리핑(`activeCheckpoints` 최우선, 인계/TODO, 결정/함정, 전역 선호) |
 | `forget` | `id` | 완료·폐기된 기억/체크포인트를 테이블과 `vec0`에서 즉시 영구 삭제 |
 
 ### MCP 프롬프트 & 리소스 템플릿 (툴 추가 0개)
-- **프롬프트**: `session_bootstrap(project)` · `capture_decision(project, summary, related_files?)`
+- **프롬프트**: `session_bootstrap(project)` · `capture_decision(project, summary, related_files?)` · `lean_review(project, scope?)`
 - **리소스 템플릿**: `knowledge://item/{id}` (`text/markdown`) · `knowledge://context/{project}` (`application/json`)
 
 ---
@@ -259,15 +263,15 @@ python plugins/solo-goal-harness/scripts/goal_guard.py config --preset strict
 ## CLI 명령어 및 소스 빌드
 
 ```bash
-KnowledgeMcp setup [--skip-model] [--force-model] [--no-plugin] [--dry-run] [--clients=...]
-KnowledgeMcp doctor [--db <path>]
+KnowledgeMcp setup [--profile auto|fts5|e5-small] [--skip-model] [--force-model] [--no-plugin] [--dry-run] [--clients=...] [--ram-mb <MB>]
+KnowledgeMcp doctor [--db <path>] [--json] [--ram-mb <MB>]
 KnowledgeMcp serve [--db <path>]
 KnowledgeMcp collect [--db <path>]
 KnowledgeMcp import-notes <dir> [--db <path>]
 KnowledgeMcp export-notes <out-dir> [--db <path>] [--notes-only]
 KnowledgeMcp embed [--db <path>] [--reindex]
 
-# 전체 테스트 실행 (.NET 55개 + Python 플러그인 17개 = 72개)
+# 전체 테스트 실행 (.NET 67개 + Python 플러그인 21개 = 88개)
 dotnet test KnowledgeMcp.sln
 python -m unittest discover -s plugins/solo-goal-harness/scripts -p "test_*.py" -v
 
@@ -284,6 +288,12 @@ dotnet run -c Release --project bench/KnowledgeMcp.Bench -- --docs 1000 --memori
 ---
 
 ## 변경 이력 (Changelog)
+
+### `v2.2.0` — 공유 메모리 보안 가드, 하드웨어 적합도 매트릭스 (`doctor --json`), 콜드스타트 안전화 & 증거 기반 하네스
+- **공유 메모리·노트 보안 가드 (`ContentSecurityGuard`)**: `remember` 쓰기 시 8종 시크릿(값 비노출)·BiDi/Zero-width 스푸핑·프롬프트 인젝션 차단, `add_note` 문맥 범위 시크릿/BiDi 검증, 변조된 기존 DB 행 읽기 시점 `[BLOCKED: ... — forget('<id>')]` 무력화, 비필터 하이브리드 검색 개인 노트 가산(`+0.0005`) 추가.
+- **제로 의존성 하드웨어 프로브, 임베딩 적합도 표 & ONNX 자동 튜닝**: 순수 `.NET 11` `HardwareProbe`(CPU 코어·SIMD·크로스 OS RAM/cgroup·디스크), ONNX 스레드/병렬도 자동 튜닝(`KNOWLEDGE_MCP_ONNX_THREADS` 오버라이드), `doctor [--json] [--ram-mb]` 콜드/웜 `✓` 분리 측정 + 5개 프로필 사이드카 적합도 매트릭스 + `SkillHygieneScanner`, `setup --profile=auto` 저RAM/디스크 가드레일 추가.
+- **SQLite 콜드스타트 가드, 컨텍스트 예산 & `lean_review` 프롬프트**: `KnowledgeDb` 고아 `-wal`/`-shm` 감지 및 동시 콜드스타트 `SQLITE_BUSY` 재시도, `ReadCache` 공유형 `get_project_context(..., max_chars=8000)`, 증거 우선 `capture_decision`, 3번째 MCP 프롬프트 `lean_review` 추가 (**MCP 툴 9개 유지**).
+- **`solo-goal-harness v2.2.0`**: 셸 테스트 우회 플래그 차단(`--no-verify`, `git commit -n`, `--skip-tests`, `-DskipTests`, `gradle -x test`), `Stop` 한도 소진 시 `status: "incomplete"` 명시, 시각 없는 `<= 2,048 B` 인라인 `<solo_goal_state>` 복구 블록 + `openErrors` 구조적 해소 + `dirtySinceLastVerify` + `pass-slice --evidence` + `hook-errors.log`, Gemini CLI `PreCompress`→`BeforeAgent` 2단계 복구, `tdd-slice`/`compound-memory`/`goal-harness`/`AGENTS.md`/`GEMINI.md` 최소 변경·증거 기반 규율 반영 (자동화 테스트 **88/88** 통과: `.NET` 67 + `Python` 21).
 
 ### `v2.1.0` — 스키마 v1 성능 혁신, 프로세스 간 캐시, Bitemporal 이력, MCP 프롬프트/리소스 & 4-에이전트 시크릿 스캔
 - **스키마 v1 마이그레이션 & 스토리지 가속 (`PRAGMA user_version = 1`)**: 마이그레이션 전 온라인 SQLite 백업(`<db>.pre-schema-v1.bak`) 자동 생성, `VACUUM` 안전 `rid INTEGER PRIMARY KEY`, `body_md` 마지막 컬럼 배치(overflow 페이지 탐색 제거), `idx_knowledge_docs_published` 인덱스, PRAGMA 튜닝(`cache_size`/`mmap_size`/`temp_store`), `kv_meta(write_gen)` 트리거 추가. 비캐시 `get_recent` **43.3배**(`2.34 ms -> 0.054 ms`), `recall` **5.0배** 단축.

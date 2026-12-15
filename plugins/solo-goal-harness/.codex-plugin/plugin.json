@@ -1,6 +1,6 @@
 {
   "name": "solo-goal-harness",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "Autonomous goal ledger, native PreToolUse/Stop hooks, static secret scan gate, TDD slice workflow, and compound memory skills for OpenAI Codex CLI paired with KnowledgeMcp.",
   "skills": [
     "./skills/goal-harness",
