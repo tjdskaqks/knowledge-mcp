@@ -12,6 +12,9 @@ public sealed class MemoryTools(
     IEmbeddingProvider? embeddingProvider = null,
     ReadCache? cache = null)
 {
+    public const int DefaultContextMaxChars = 8_000;
+    public const int MinContextMaxChars = 1_000;
+    public const int MaxContextMaxChars = 32_000;
     [McpServerTool(Name = "remember", Destructive = false, OpenWorld = false)]
     [Description("Store a concise atomic memory (<=500 chars) shared across Antigravity, Claude Code, Codex CLI, and Gemini CLI. Automatically merges near-duplicate vectors, returns conflict hints for related entries, supports deterministic O(1) slot overwrite (slot='active-goal'), and tracks related_files for stale-code detection. Use add_note for long markdown docs.")]
     public async Task<RememberResult> Remember(
@@ -94,26 +97,95 @@ public sealed class MemoryTools(
     }
 
     [McpServerTool(Name = "get_project_context", ReadOnly = true, Idempotent = true, OpenWorld = false)]
-    [Description("One-shot session startup & post-compaction briefing: returns activeCheckpoints first, plus globalPreferences, activeHandoffsAndTodos, and projectDecisionsAndGotchas in minimal tokens.")]
+    [Description("One-shot session startup & post-compaction briefing: returns activeCheckpoints first, plus globalPreferences, activeHandoffsAndTodos, and projectDecisionsAndGotchas within max_chars budget.")]
     public async Task<ProjectContextResult> GetProjectContext(
         [Description("Project slug (e.g. outdoor-gonogo-pwa, knowledge-mcp)")] string project,
         [Description("Max items per section (default 5, max 10)")] int limit_per_section = 5,
+        [Description("Optional response char budget clamped to [1000, 32000] (default 8000); preserves checkpoints first")] int max_chars = DefaultContextMaxChars,
         CancellationToken ct = default)
     {
         var clamped = Math.Clamp(limit_per_section, 1, 10);
+        var budget = Math.Clamp(max_chars, MinContextMaxChars, MaxContextMaxChars);
+        ProjectContextResult raw;
         if (cache is null)
         {
-            return await repository.GetProjectContextAsync(project, clamped, ct);
+            raw = await repository.GetProjectContextAsync(project, clamped, ct);
+        }
+        else
+        {
+            var normalizedProject = MemoryRepository.NormalizeProject(project);
+            var cacheKey = $"context:{normalizedProject}|{clamped}";
+            var cached = await cache.GetOrAddAsync(
+                cacheKey,
+                token => repository.GetProjectContextAsync(project, clamped, token),
+                ct);
+            raw = MemoryRepository.RefreshStaleFlags(cached);
         }
 
-        var normalizedProject = MemoryRepository.NormalizeProject(project);
-        var cacheKey = $"context:{normalizedProject}|{clamped}";
-        var cached = await cache.GetOrAddAsync(
-            cacheKey,
-            token => repository.GetProjectContextAsync(project, clamped, token),
-            ct);
-        return MemoryRepository.RefreshStaleFlags(cached);
+        return ApplyContextCharBudget(raw, budget);
     }
+
+    internal static ProjectContextResult ApplyContextCharBudget(ProjectContextResult ctx, int maxChars)
+    {
+        var remaining = Math.Max(0, maxChars - 120);
+        var checkpoints = TakeWithinBudget(ctx.ActiveCheckpoints, ref remaining, keepAtLeastOne: true);
+        var handoffs = TakeWithinBudget(ctx.ActiveHandoffsAndTodos, ref remaining, keepAtLeastOne: false);
+        var decisions = TakeWithinBudget(ctx.ProjectDecisionsAndGotchas, ref remaining, keepAtLeastOne: false);
+        var prefs = TakeWithinBudget(ctx.GlobalPreferences, ref remaining, keepAtLeastOne: false);
+
+        if (checkpoints.Count == ctx.ActiveCheckpoints.Count
+            && handoffs.Count == ctx.ActiveHandoffsAndTodos.Count
+            && decisions.Count == ctx.ProjectDecisionsAndGotchas.Count
+            && prefs.Count == ctx.GlobalPreferences.Count)
+        {
+            return ctx;
+        }
+
+        return new ProjectContextResult(ctx.Project, checkpoints, prefs, handoffs, decisions);
+    }
+
+    private static IReadOnlyList<MemoryItem> TakeWithinBudget(
+        IReadOnlyList<MemoryItem> items,
+        ref int remaining,
+        bool keepAtLeastOne)
+    {
+        if (items.Count == 0)
+        {
+            return items;
+        }
+
+        var kept = new List<MemoryItem>(items.Count);
+        for (var i = 0; i < items.Count; i++)
+        {
+            var cost = EstimateMemoryChars(items[i]);
+            if (kept.Count == 0 && keepAtLeastOne)
+            {
+                kept.Add(items[i]);
+                remaining = Math.Max(0, remaining - cost);
+                continue;
+            }
+
+            if (cost > remaining)
+            {
+                break;
+            }
+
+            kept.Add(items[i]);
+            remaining -= cost;
+        }
+
+        return kept.Count == items.Count ? items : kept;
+    }
+
+    private static int EstimateMemoryChars(MemoryItem item)
+        => 110
+            + item.Id.Length
+            + item.Project.Length
+            + item.Category.Length
+            + item.Fact.Length
+            + item.UpdatedAt.Length
+            + (item.ExpiresAt?.Length ?? 0)
+            + (item.RelatedFiles?.Length ?? 0);
 
     [McpServerTool(Name = "forget", Destructive = true, Idempotent = true, OpenWorld = false)]
     [Description("Permanently delete a completed todo, checkpoint, or obsolete memory by ID (mem:...) from both SQLite and the vec0 index.")]

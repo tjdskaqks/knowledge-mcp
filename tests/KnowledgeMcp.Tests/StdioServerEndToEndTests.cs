@@ -218,15 +218,22 @@ public sealed class StdioServerEndToEndTests : IDisposable
             });
         Assert.Contains("\"deleted\":true", ExtractText(cpForget));
 
-        // S4: Verify MCP Prompts (2 prompts) & Resource Templates (2 templates + ReadResource)
+        // S4 & v2.2: Verify MCP Prompts (3 prompts) & Resource Templates (2 templates + ReadResource)
         var prompts = await client.ListPromptsAsync();
         var promptNames = prompts.Select(static p => p.Name).OrderBy(static n => n, StringComparer.Ordinal).ToArray();
-        Assert.Equal(["capture_decision", "session_bootstrap"], promptNames);
+        Assert.Equal(["capture_decision", "lean_review", "session_bootstrap"], promptNames);
 
         var bootstrap = await client.GetPromptAsync(
             "session_bootstrap",
             new Dictionary<string, object?> { ["project"] = "demo-app" });
         Assert.Contains("get_project_context", bootstrap.Messages[0].Content is TextContentBlock tb ? tb.Text : string.Empty);
+
+        var leanReview = await client.GetPromptAsync(
+            "lean_review",
+            new Dictionary<string, object?> { ["project"] = "demo-app", ["scope"] = "HEAD~1" });
+        var leanReviewText = leanReview.Messages[0].Content is TextContentBlock ltb ? ltb.Text : string.Empty;
+        Assert.Contains("[PROVEN]", leanReviewText);
+        Assert.Contains("[HYPOTHESIS]", leanReviewText);
 
         var resourceTemplates = await client.ListResourceTemplatesAsync();
         var templateUris = resourceTemplates.Select(static r => r.UriTemplate).OrderBy(static u => u, StringComparer.Ordinal).ToArray();

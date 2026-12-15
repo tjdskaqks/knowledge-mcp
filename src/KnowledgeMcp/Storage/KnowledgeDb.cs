@@ -233,6 +233,43 @@ public sealed class KnowledgeDb : IDisposable
 
     private void Migrate()
     {
+        GuardAgainstOrphanSidecars();
+
+        const int maxAttempts = 5;
+        var backoffMs = 25;
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                MigrateCore();
+                return;
+            }
+            catch (SqliteException ex) when (ex.SqliteErrorCode is 5 or 6 && attempt < maxAttempts)
+            {
+                Thread.Sleep(backoffMs);
+                backoffMs *= 2;
+            }
+        }
+    }
+
+    private void GuardAgainstOrphanSidecars()
+    {
+        if (string.Equals(DbPath, ":memory:", StringComparison.OrdinalIgnoreCase) || File.Exists(DbPath))
+        {
+            return;
+        }
+
+        var walExists = File.Exists(DbPath + "-wal");
+        var shmExists = File.Exists(DbPath + "-shm");
+        if (walExists || shmExists)
+        {
+            throw new InvalidOperationException(
+                $"Orphan SQLite WAL/SHM sidecar detected without main database file '{DbPath}'. Move or restore the main database file before initializing to prevent silent data loss.");
+        }
+    }
+
+    private void MigrateCore()
+    {
         using var connection = OpenConnection();
         using (var walCmd = connection.CreateCommand())
         {
@@ -257,9 +294,11 @@ public sealed class KnowledgeDb : IDisposable
             using var tx = connection.BeginTransaction(deferred: false);
             if (ReadUserVersion(connection, tx) < CurrentSchemaVersion)
             {
-                if (hasDocs || hasMemories)
+                var hasDocsInTx = TableExists(connection, "knowledge_docs", tx);
+                var hasMemoriesInTx = TableExists(connection, "agent_memories", tx);
+                if (hasDocsInTx || hasMemoriesInTx)
                 {
-                    MigrateLegacyTablesToV1(connection, tx, hasDocs, hasMemories);
+                    MigrateLegacyTablesToV1(connection, tx, hasDocsInTx, hasMemoriesInTx);
                 }
                 else
                 {
@@ -509,9 +548,10 @@ public sealed class KnowledgeDb : IDisposable
         return scalar is null or DBNull ? 0 : Convert.ToInt32(scalar, CultureInfo.InvariantCulture);
     }
 
-    private static bool TableExists(SqliteConnection connection, string tableName)
+    private static bool TableExists(SqliteConnection connection, string tableName, SqliteTransaction? tx = null)
     {
         using var cmd = connection.CreateCommand();
+        cmd.Transaction = tx;
         cmd.CommandText = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = $name LIMIT 1;";
         cmd.Parameters.AddWithValue("$name", tableName);
         return cmd.ExecuteScalar() is not null;
