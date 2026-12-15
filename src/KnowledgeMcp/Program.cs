@@ -32,7 +32,7 @@ return parsed.Command switch
     "export-notes" => await RunExportNotesAsync(parsed.DbPath, parsed.TargetDirectory, !parsed.NotesOnly),
     "embed" => await RunEmbedAsync(parsed.DbPath, parsed.Reindex),
     "setup" => await RunSetupCommandAsync(parsed),
-    "doctor" => await SetupService.RunDoctorAsync(parsed.DbPath),
+    "doctor" => await SetupService.RunDoctorAsync(parsed.DbPath, parsed.JsonOutput, parsed.RamMbOverride),
     _ => UnknownCommand(parsed.Command)
 };
 
@@ -221,7 +221,9 @@ static async Task<int> RunSetupCommandAsync(ParsedCli parsed)
         installPlugin: !parsed.NoPlugin,
         clientsArg: parsed.Clients,
         dryRun: parsed.DryRun,
-        httpClient: http);
+        httpClient: http,
+        profile: parsed.Profile,
+        ramMbOverride: parsed.RamMbOverride);
 }
 
 static HttpClient CreateDownloadHttpClient()
@@ -375,8 +377,8 @@ static void PrintUsage()
     Console.WriteLine("""
         Usage:
           KnowledgeMcp serve [--db <path>]
-          KnowledgeMcp setup [--db <path>] [--skip-model] [--force-model] [--no-plugin] [--clients detected|all|none|antigravity,claude,codex,gemini] [--dry-run]
-          KnowledgeMcp doctor [--db <path>]
+          KnowledgeMcp setup [--db <path>] [--profile auto|fts5|e5-small] [--skip-model] [--force-model] [--no-plugin] [--clients detected|all|none|antigravity,claude,codex,gemini] [--dry-run] [--ram-mb <MB>]
+          KnowledgeMcp doctor [--db <path>] [--json] [--ram-mb <MB>]
           KnowledgeMcp collect [--db <path>]
           KnowledgeMcp import-notes <dir> [--db <path>]
           KnowledgeMcp export-notes <out-dir> [--notes-only] [--db <path>]
@@ -393,6 +395,8 @@ static ParsedCli ParseArguments(string[] cliArgs)
     string? dbPath = null;
     string? targetDir = null;
     string? clients = null;
+    string? profile = null;
+    long? ramMbOverride = null;
     var showHelp = false;
     var reindex = false;
     var skipModel = false;
@@ -400,6 +404,7 @@ static ParsedCli ParseArguments(string[] cliArgs)
     var noPlugin = false;
     var dryRun = false;
     var notesOnly = false;
+    var jsonOutput = false;
 
     for (var i = 0; i < cliArgs.Length; i++)
     {
@@ -427,11 +432,24 @@ static ParsedCli ParseArguments(string[] cliArgs)
             case "--notes-only":
                 notesOnly = true;
                 break;
+            case "--json":
+                jsonOutput = true;
+                break;
             case "--db" when i + 1 < cliArgs.Length:
                 dbPath = cliArgs[++i];
                 break;
             case "--clients" when i + 1 < cliArgs.Length:
                 clients = cliArgs[++i];
+                break;
+            case "--profile" when i + 1 < cliArgs.Length:
+                profile = cliArgs[++i];
+                break;
+            case "--ram-mb" when i + 1 < cliArgs.Length:
+                if (long.TryParse(cliArgs[++i], out var ramVal) && ramVal > 0)
+                {
+                    ramMbOverride = ramVal;
+                }
+
                 break;
             default:
                 if (arg.StartsWith("--db=", StringComparison.Ordinal))
@@ -441,6 +459,15 @@ static ParsedCli ParseArguments(string[] cliArgs)
                 else if (arg.StartsWith("--clients=", StringComparison.Ordinal))
                 {
                     clients = arg["--clients=".Length..];
+                }
+                else if (arg.StartsWith("--profile=", StringComparison.Ordinal))
+                {
+                    profile = arg["--profile=".Length..];
+                }
+                else if (arg.StartsWith("--ram-mb=", StringComparison.Ordinal)
+                    && long.TryParse(arg["--ram-mb=".Length..], out var eqRam) && eqRam > 0)
+                {
+                    ramMbOverride = eqRam;
                 }
                 else if (command is null)
                 {
@@ -476,7 +503,7 @@ static ParsedCli ParseArguments(string[] cliArgs)
             "knowledge.sqlite");
     }
 
-    return new ParsedCli(command, dbPath, targetDir, showHelp, reindex, skipModel, forceModel, noPlugin, dryRun, notesOnly, clients);
+    return new ParsedCli(command, dbPath, targetDir, showHelp, reindex, skipModel, forceModel, noPlugin, dryRun, notesOnly, clients, jsonOutput, profile, ramMbOverride);
 }
 
 internal sealed record ParsedCli(
@@ -490,4 +517,7 @@ internal sealed record ParsedCli(
     bool NoPlugin,
     bool DryRun,
     bool NotesOnly,
-    string? Clients);
+    string? Clients,
+    bool JsonOutput,
+    string? Profile,
+    long? RamMbOverride);

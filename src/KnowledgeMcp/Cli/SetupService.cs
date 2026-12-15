@@ -6,8 +6,10 @@ using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using KnowledgeMcp.Diagnostics;
 using KnowledgeMcp.Embeddings;
 using KnowledgeMcp.Memory;
+using KnowledgeMcp.Serialization;
 using KnowledgeMcp.Storage;
 
 namespace KnowledgeMcp.Cli;
@@ -24,7 +26,14 @@ public sealed record DoctorReport(
     bool ModelAvailable,
     string ModelDirectory,
     double? EmbeddingLatencyMs,
-    IReadOnlyList<string> DetectedClients);
+    IReadOnlyList<string> DetectedClients,
+    double? ColdLoadLatencyMs = null,
+    double? WarmLatencyMs = null,
+    HardwareProfile? Hardware = null,
+    double SidecarRamBudgetMb = 0,
+    IReadOnlyList<EmbeddingFitEntry>? EmbeddingFit = null,
+    string? RecommendedProfile = null,
+    SkillHygieneReport? SkillHygiene = null);
 
 public static partial class SetupService
 {
@@ -54,6 +63,8 @@ public static partial class SetupService
         string? clientsArg,
         bool dryRun,
         HttpClient httpClient,
+        string? profile = null,
+        long? ramMbOverride = null,
         CancellationToken ct = default)
     {
         Console.OutputEncoding = Encoding.UTF8;
@@ -61,14 +72,48 @@ public static partial class SetupService
         var fullDbPath = Path.GetFullPath(dbPath);
         var modelDir = LocalOnnxEmbeddingProvider.ResolveDefaultModelDirectory();
 
-        Console.WriteLine($"[Setup] binary : {exePath}");
-        Console.WriteLine($"[Setup] db     : {fullDbPath}");
-        Console.WriteLine($"[Setup] dryRun : {dryRun}");
+        var normalizedProfile = NormalizeProfile(profile);
+        if (normalizedProfile == "fts5")
+        {
+            skipModel = true;
+        }
+
+        var hw = HardwareProbe.Detect(modelDir, ramMbOverride);
+        var modelAlreadyAvailable = LocalOnnxEmbeddingProvider.IsModelAvailable(modelDir);
+        var fitMatrix = EmbeddingFitEvaluator.Evaluate(hw, modelAlreadyAvailable, measuredWarmLatencyMs: null);
+        var e5Fit = fitMatrix.First(static e => string.Equals(e.Profile, "multilingual-e5-small", StringComparison.Ordinal));
+
+        Console.WriteLine($"[Setup] binary  : {exePath}");
+        Console.WriteLine($"[Setup] db      : {fullDbPath}");
+        Console.WriteLine($"[Setup] profile : {normalizedProfile} (hardware={hw.LogicalCores}c, availRam={hw.AvailableRamMb} MB, e5Fit={e5Fit.FitLevel})");
+        Console.WriteLine($"[Setup] dryRun  : {dryRun}");
 
         if (!dryRun)
         {
             using var db = KnowledgeDb.Initialize(fullDbPath);
             Console.WriteLine($"[Setup] SQLite WAL initialized (vec0 loaded={db.VectorEnabled})");
+        }
+
+        if (!skipModel)
+        {
+            if (hw.FreeDiskMb >= 0 && hw.FreeDiskMb < 250 && !modelAlreadyAvailable)
+            {
+                Console.Error.WriteLine($"[Setup] Insufficient free disk space ({hw.FreeDiskMb} MB available, >= 250 MB required for multilingual-e5-small). Re-run with '--skip-model' or '--profile=fts5'.");
+                return 1;
+            }
+
+            if (string.Equals(e5Fit.FitLevel, "TooLarge", StringComparison.Ordinal))
+            {
+                if (normalizedProfile == "auto")
+                {
+                    Console.WriteLine($"[Setup] Low RAM/resources detected ({hw.AvailableRamMb} MB avail) — auto-selecting FTS5-only profile (--profile=auto).");
+                    skipModel = true;
+                }
+                else
+                {
+                    Console.WriteLine($"[Setup][Warn] Host has limited available RAM ({hw.AvailableRamMb} MB) — multilingual-e5-small (~350 MB RSS) may swap. Consider '--skip-model' or '--profile=auto'.");
+                }
+            }
         }
 
         if (!skipModel)
@@ -84,7 +129,7 @@ public static partial class SetupService
         }
         else
         {
-            Console.WriteLine("[Setup] Skipped ONNX model download (--skip-model). Running in FTS5-only mode until model is installed.");
+            Console.WriteLine("[Setup] Skipped ONNX model download (--skip-model / FTS5-only). Running in FTS5-only mode until model is installed.");
         }
 
         var selectedClients = ParseSelectedClients(clientsArg);
@@ -101,23 +146,52 @@ public static partial class SetupService
         if (!dryRun)
         {
             using var db = KnowledgeDb.Initialize(fullDbPath);
-            var report = await InspectHealthAsync(db, ct);
+            var report = await InspectHealthAsync(db, ramMbOverride: ramMbOverride, ct: ct);
             PrintDoctorReport(report);
         }
 
         return 0;
     }
 
-    public static async Task<int> RunDoctorAsync(string dbPath, CancellationToken ct = default)
+    public static async Task<int> RunDoctorAsync(
+        string dbPath,
+        bool jsonOutput = false,
+        long? ramMbOverride = null,
+        CancellationToken ct = default)
     {
         Console.OutputEncoding = Encoding.UTF8;
         using var db = KnowledgeDb.Initialize(dbPath);
-        var report = await InspectHealthAsync(db, ct);
-        PrintDoctorReport(report);
+        var report = await InspectHealthAsync(db, ramMbOverride: ramMbOverride, ct: ct);
+        if (jsonOutput)
+        {
+            Console.WriteLine(FormatDoctorReportJson(report));
+        }
+        else
+        {
+            PrintDoctorReport(report);
+        }
+
         return report.DbOk ? 0 : 1;
     }
 
-    public static async Task<DoctorReport> InspectHealthAsync(KnowledgeDb db, CancellationToken ct = default)
+    public static string FormatDoctorReportJson(DoctorReport report)
+    {
+        var options = new JsonSerializerOptions
+        {
+            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+            DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull,
+            WriteIndented = true,
+            Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+            TypeInfoResolver = KnowledgeJsonContext.Default
+        };
+        return JsonSerializer.Serialize(report, options);
+    }
+
+    public static async Task<DoctorReport> InspectHealthAsync(
+        KnowledgeDb db,
+        long? ramMbOverride = null,
+        string? skillsRootOverride = null,
+        CancellationToken ct = default)
     {
         var docsRepo = new KnowledgeRepository(db);
         var memRepo = new MemoryRepository(db);
@@ -129,19 +203,36 @@ public static partial class SetupService
 
         var modelDir = LocalOnnxEmbeddingProvider.ResolveDefaultModelDirectory();
         var modelAvailable = LocalOnnxEmbeddingProvider.IsModelAvailable(modelDir);
-        double? latencyMs = null;
+        double? coldLoadMs = null;
+        double? warmLatencyMs = null;
 
         if (modelAvailable)
         {
             try
             {
                 using var provider = new LocalOnnxEmbeddingProvider(modelDir);
-                var sw = Stopwatch.StartNew();
-                var vec = await provider.EmbedQueryAsync("health check", ct);
-                sw.Stop();
-                if (vec.Length == KnowledgeDb.EmbeddingDimensions)
+                var coldSw = Stopwatch.StartNew();
+                await provider.WarmupAsync(ct);
+                coldSw.Stop();
+                coldLoadMs = Math.Round(coldSw.Elapsed.TotalMilliseconds, 1);
+
+                string[] warmQueries = ["health check query", "sqlite wal index", "한국어 시맨틱 검색"];
+                var samples = new List<double>(warmQueries.Length);
+                foreach (var q in warmQueries)
                 {
-                    latencyMs = Math.Round(sw.Elapsed.TotalMilliseconds, 1);
+                    var sw = Stopwatch.StartNew();
+                    var vec = await provider.EmbedQueryAsync(q, ct);
+                    sw.Stop();
+                    if (vec.Length == KnowledgeDb.EmbeddingDimensions)
+                    {
+                        samples.Add(sw.Elapsed.TotalMilliseconds);
+                    }
+                }
+
+                if (samples.Count > 0)
+                {
+                    samples.Sort();
+                    warmLatencyMs = Math.Round(samples[samples.Count / 2], 1);
                 }
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
@@ -150,6 +241,11 @@ public static partial class SetupService
             }
         }
 
+        var hardware = HardwareProbe.Detect(modelDir, ramMbOverride);
+        var sidecarBudgetMb = EmbeddingFitEvaluator.ComputeSidecarBudgetMb(hardware);
+        var fitMatrix = EmbeddingFitEvaluator.Evaluate(hardware, modelAvailable, warmLatencyMs);
+        var recommendedProfile = EmbeddingFitEvaluator.RecommendProfile(fitMatrix);
+        var skillHygiene = SkillHygieneScanner.ScanSkillsDirectory(skillsRootOverride);
         var detected = DetectRegisteredClients();
 
         return new DoctorReport(
@@ -163,8 +259,30 @@ public static partial class SetupService
             VecPath: db.VecExtensionPath,
             ModelAvailable: modelAvailable,
             ModelDirectory: modelDir,
-            EmbeddingLatencyMs: latencyMs,
-            DetectedClients: detected);
+            EmbeddingLatencyMs: warmLatencyMs ?? coldLoadMs,
+            DetectedClients: detected,
+            ColdLoadLatencyMs: coldLoadMs,
+            WarmLatencyMs: warmLatencyMs,
+            Hardware: hardware,
+            SidecarRamBudgetMb: sidecarBudgetMb,
+            EmbeddingFit: fitMatrix,
+            RecommendedProfile: recommendedProfile,
+            SkillHygiene: skillHygiene);
+    }
+
+    private static string NormalizeProfile(string? profile)
+    {
+        if (string.IsNullOrWhiteSpace(profile))
+        {
+            return "e5-small";
+        }
+
+        var normalized = profile.Trim().ToLowerInvariant();
+        return normalized switch
+        {
+            "auto" or "fts5" or "e5-small" => normalized,
+            _ => throw new ArgumentException($"Invalid profile '{profile}'. Expected: auto, fts5, or e5-small.", nameof(profile))
+        };
     }
 
     public static async Task DownloadModelIfNeededAsync(
@@ -481,23 +599,70 @@ public static partial class SetupService
 
     private static void PrintDoctorReport(DoctorReport report)
     {
-        Console.WriteLine("============================================================");
+        Console.WriteLine("======================================================================");
         Console.WriteLine($" KnowledgeMcp Doctor — v{AppInfo.Version} ({RuntimeInformation.RuntimeIdentifier})");
-        Console.WriteLine("============================================================");
+        Console.WriteLine("======================================================================");
+        if (report.Hardware is { } hw)
+        {
+            var simd = string.Join(", ", hw.SimdCapabilities);
+            var ramText = hw.TotalRamMb > 0
+                ? $"{hw.AvailableRamMb / 1024.0:F1} GB avail / {hw.TotalRamMb / 1024.0:F1} GB total"
+                : "(unknown)";
+            var diskText = hw.FreeDiskMb >= 0 ? $"{hw.FreeDiskMb / 1024.0:F1} GB free" : "(unknown)";
+            Console.WriteLine($" Hardware       : {hw.LogicalCores} logical cores | {hw.Architecture} ({simd})");
+            Console.WriteLine($" Memory / Disk  : {ramText} | {diskText}");
+            Console.WriteLine($" ONNX Tuning    : intra_op={hw.OnnxTuning.IntraOpNumThreads}, inter_op={hw.OnnxTuning.InterOpNumThreads}, batch_parallel={hw.OnnxTuning.BatchMaxParallelism}{(hw.OnnxTuning.OverriddenByEnv ? " (env)" : "")}");
+        }
+
         Console.WriteLine($" DB Path        : {report.DbPath}");
         Console.WriteLine($" SQLite WAL     : {(report.DbOk ? "OK" : "ERROR")}");
         Console.WriteLine($" Knowledge Docs : {report.DocCount} docs ({report.DocVectorCount} vectorized)");
         Console.WriteLine($" Agent Memories : {report.MemoryCount} active ({report.MemoryVectorCount} vectorized)");
         Console.WriteLine($" sqlite-vec     : {(report.VecLoaded ? $"LOADED ({report.VecPath})" : "NOT FOUND (FTS5-only fallback)")}");
         Console.WriteLine($" Local ONNX     : {(report.ModelAvailable ? $"READY ({report.ModelDirectory})" : $"MISSING ({report.ModelDirectory})")}");
-        if (report.EmbeddingLatencyMs.HasValue)
+        if (report.ColdLoadLatencyMs.HasValue || report.WarmLatencyMs.HasValue)
         {
-            Console.WriteLine($" ONNX Inference : {report.EmbeddingLatencyMs.Value:F1} ms (384-dim cosine)");
+            var cold = report.ColdLoadLatencyMs.HasValue ? $"{report.ColdLoadLatencyMs.Value:F1} ms" : "n/a";
+            var warm = report.WarmLatencyMs.HasValue ? $"✓ {report.WarmLatencyMs.Value:F1} ms" : "n/a";
+            Console.WriteLine($" ONNX Latency   : cold={cold} | warm median={warm} (384-dim cosine)");
+        }
+
+        if (report.SkillHygiene is { } hygiene)
+        {
+            var status = hygiene.Passed ? "PASS" : "FAIL";
+            Console.WriteLine($" Skill Hygiene  : {status} ({hygiene.SkillsScanned} skills scanned, {hygiene.Issues.Count} issues)");
+            foreach (var issue in hygiene.Issues)
+            {
+                Console.WriteLine($"   - [{issue.Severity}] {issue.SkillPath} ({issue.Rule}): {issue.Message}");
+            }
         }
 
         var clients = report.DetectedClients.Count > 0 ? string.Join(", ", report.DetectedClients) : "(none detected)";
         Console.WriteLine($" MCP Clients    : {clients}");
-        Console.WriteLine("============================================================");
+
+        if (report.EmbeddingFit is { Count: > 0 } matrix)
+        {
+            Console.WriteLine("----------------------------------------------------------------------");
+            Console.WriteLine($" Embedding Fit Matrix (Sidecar RAM budget: {report.SidecarRamBudgetMb / 1024.0:F2} GB)");
+            Console.WriteLine($" {"Profile",-23} {"Dim",5} {"Disk",7} {"Est RSS",8} {"Latency",11}  {"Fit",-9} Status");
+            foreach (var entry in matrix)
+            {
+                var dimStr = entry.Dimensions == 0 ? "-" : entry.Dimensions.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                var latPrefix = entry.IsMeasuredLatency ? "✓" : "~";
+                var latStr = $"{latPrefix} {entry.EstimatedWarmLatencyMs:F1} ms";
+                var status = entry.IsActive
+                    ? "[ACTIVE]"
+                    : entry.IsSupportedNow ? "(supported)" : $"({entry.Notes})";
+                Console.WriteLine($" {entry.Profile,-23} {dimStr,5} {entry.DiskMb,4} MB {entry.EstimatedPeakRssMb,5} MB {latStr,11}  {entry.FitLevel,-9} {status}");
+            }
+
+            if (!string.IsNullOrWhiteSpace(report.RecommendedProfile))
+            {
+                Console.WriteLine($" Recommendation : {report.RecommendedProfile}");
+            }
+        }
+
+        Console.WriteLine("======================================================================");
     }
 
     private static string ResolveExecutablePath()

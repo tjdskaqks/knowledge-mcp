@@ -1,3 +1,4 @@
+using KnowledgeMcp.Diagnostics;
 using KnowledgeMcp.Storage;
 using Microsoft.ML.OnnxRuntime;
 using Microsoft.ML.OnnxRuntime.Tensors;
@@ -28,6 +29,7 @@ public sealed class LocalOnnxEmbeddingProvider : IEmbeddingProvider, IDisposable
     private bool _hasTokenTypeIds;
     private bool _disposed;
     private long _inferenceCallCount;
+    private OnnxTuningRecommendation? _cachedTuning;
 
     public LocalOnnxEmbeddingProvider(string modelDirectory)
     {
@@ -100,13 +102,14 @@ public sealed class LocalOnnxEmbeddingProvider : IEmbeddingProvider, IDisposable
             return Task.FromResult<IReadOnlyList<float[]>>([]);
         }
 
-        var maxParallelism = Math.Clamp(Environment.ProcessorCount / 4, 2, Math.Max(2, Math.Min(batchSize, 4)));
+        var tuning = GetOnnxTuning();
+        var maxParallelism = Math.Clamp(tuning.BatchMaxParallelism, 1, Math.Max(1, Math.Min(batchSize, 4)));
         return Task.Run<IReadOnlyList<float[]>>(() =>
         {
             EnsureInitialized();
             var allResults = new float[texts.Count][];
 
-            if (texts.Count < 4)
+            if (maxParallelism <= 1 || texts.Count < 4)
             {
                 for (var i = 0; i < texts.Count; i++)
                 {
@@ -318,15 +321,20 @@ public sealed class LocalOnnxEmbeddingProvider : IEmbeddingProvider, IDisposable
             using var stream = File.OpenRead(_tokenizerPath);
             _tokenizer = SentencePieceTokenizer.Create(stream, addBeginningOfSentence: false, addEndOfSentence: false);
 
+            var tuning = GetOnnxTuning();
             using var options = new SessionOptions();
             options.GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL;
             options.ExecutionMode = ExecutionMode.ORT_SEQUENTIAL;
-            options.IntraOpNumThreads = Math.Max(1, Environment.ProcessorCount / 2);
+            options.IntraOpNumThreads = tuning.IntraOpNumThreads;
+            options.InterOpNumThreads = tuning.InterOpNumThreads;
 
             _session = new InferenceSession(_modelPath, options);
             _hasTokenTypeIds = _session.InputMetadata.ContainsKey("token_type_ids");
         }
     }
+
+    private OnnxTuningRecommendation GetOnnxTuning()
+        => _cachedTuning ??= HardwareProbe.Detect().OnnxTuning;
 
     public void Dispose()
     {

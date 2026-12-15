@@ -1,5 +1,7 @@
 using System.Text.Json.Serialization;
+using KnowledgeMcp.Cli;
 using KnowledgeMcp.Collectors;
+using KnowledgeMcp.Diagnostics;
 using KnowledgeMcp.Mcp;
 using KnowledgeMcp.Memory;
 using KnowledgeMcp.Storage;
@@ -24,6 +26,14 @@ namespace KnowledgeMcp.Serialization;
 [JsonSerializable(typeof(RememberResult))]
 [JsonSerializable(typeof(ProjectContextResult))]
 [JsonSerializable(typeof(ForgetResult))]
+[JsonSerializable(typeof(DoctorReport))]
+[JsonSerializable(typeof(HardwareProfile))]
+[JsonSerializable(typeof(OnnxTuningRecommendation))]
+[JsonSerializable(typeof(EmbeddingFitEntry))]
+[JsonSerializable(typeof(IReadOnlyList<EmbeddingFitEntry>))]
+[JsonSerializable(typeof(SkillHygieneReport))]
+[JsonSerializable(typeof(SkillHygieneIssue))]
+[JsonSerializable(typeof(IReadOnlyList<SkillHygieneIssue>))]
 [JsonSerializable(typeof(IReadOnlyList<string>))]
 [JsonSerializable(typeof(List<string>))]
 internal partial class KnowledgeJsonContext : JsonSerializerContext;
