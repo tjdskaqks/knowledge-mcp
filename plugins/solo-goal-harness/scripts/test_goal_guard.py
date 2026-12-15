@@ -1615,7 +1615,7 @@ class GoalGuardTests(unittest.TestCase):
                 return True
 
             @property
-            def buffer(self) -> Any:
+            def buffer(self):
                 raise AssertionError("Must never call stdin.buffer.read() when stdin.isatty() is True!")
 
         fake_stdout = io.BytesIO()
