@@ -19,10 +19,11 @@ public sealed class KnowledgePrompts
             Content = new TextContentBlock
             {
                 Text = $"""
-                    Start work on project '{proj}' using a recall-first discipline:
-                    1. Call `get_project_context(project="{proj}")` to restore active checkpoints, global preferences, active handoffs/todos, and project decisions/gotchas.
-                    2. If any returned memory has `isStale: true`, inspect the paths in `relatedFiles` before trusting that fact and overwrite or supersede it once verified.
-                    3. Before designing a subsystem, call `get_architecture_note(topic="...", detail="compact")` and fetch only needed sections via `get_item(id, section="...")`.
+                    Start work on project '{proj}' using a 3-layer recall-first discipline:
+                    1. Layer 1 (Index): Call `get_project_context(project="{proj}")` to restore active checkpoints, global preferences, active handoffs/todos, and project decisions/gotchas.
+                    2. Layer 2 (Timeline): If a recalled decision or gotcha needs chronological context, call `recall(query="", around_id="<mem_id>", limit=5)` to inspect surrounding memories before and after it.
+                    3. Freshness: If any returned memory has `isStale: true`, inspect the paths in `relatedFiles` before trusting that fact and overwrite or supersede it once verified.
+                    4. Layer 3 (Targeted Read): Before designing a subsystem, call `get_architecture_note(topic="...", detail="compact")` and fetch only what you need via `get_item(id, section="...")` or `get_item(id, query="...")`.
                     """
             }
         };

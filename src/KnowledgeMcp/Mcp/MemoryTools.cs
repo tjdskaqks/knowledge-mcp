@@ -50,25 +50,35 @@ public sealed class MemoryTools(
     }
 
     [McpServerTool(Name = "recall", ReadOnly = true, Idempotent = true, OpenWorld = false)]
-    [Description("Hybrid FTS5 + sqlite-vec (RRF) search over shared agent_memories with category-aware recency scoring. When project is set, returns both project-scoped and global memories with isStale checks. Pass include_history=true to include archived/superseded history. Supports English and Korean queries.")]
+    [Description("Hybrid FTS5 + sqlite-vec (RRF) search over shared agent_memories with category-aware recency scoring, OR Layer-2 chronological timeline around an anchor ID when around_id is passed (3-layer progressive disclosure). Returns isStale checks and supports include_history=true.")]
     public async Task<IReadOnlyList<MemoryItem>> Recall(
-        [Description("Search keywords or semantic query (English, Korean, or code terms)")] string query,
+        [Description("Search keywords or semantic query (English, Korean, or code terms; may be empty when around_id is set)")] string query = "",
         [Description("Optional project slug (returns project + global; omit or pass '*' for all projects)")] string? project = null,
         [Description("Optional filter: preference | decision | gotcha | handoff | todo | checkpoint")] string? category = null,
         [Description("Max results to return (default 5, max 10)")] int limit = 5,
         [Description("Optional: set true to include archived/superseded bitemporal history entries")] bool include_history = false,
+        [Description("Optional: Layer-2 chronological timeline anchor memory ID (e.g. mem:abc123def456) returning surrounding memories before and after")] string? around_id = null,
         CancellationToken ct = default)
     {
         var clamped = Math.Clamp(limit, 1, 10);
+        var normalizedAroundId = string.IsNullOrWhiteSpace(around_id) ? null : around_id.Trim();
+
         if (cache is null)
         {
-            return await ExecuteRecallAsync(query, project, category, clamped, include_history, ct);
+            return normalizedAroundId is not null
+                ? await repository.RecallTimelineAsync(normalizedAroundId, project, category, clamped, include_history, ct)
+                : await ExecuteRecallAsync(query, project, category, clamped, include_history, ct);
         }
 
-        var cacheKey = $"recall:{TextFormatting.CollapseWhitespace(query).ToLowerInvariant()}|{project?.Trim().ToLowerInvariant() ?? "*"}|{category?.Trim().ToLowerInvariant() ?? "*"}|{clamped}|{(include_history ? 1 : 0)}|{(embeddingProvider is not null && repository.VectorEnabled ? 1 : 0)}";
+        var cacheKey = normalizedAroundId is not null
+            ? $"timeline:{normalizedAroundId}|{project?.Trim().ToLowerInvariant() ?? "*"}|{category?.Trim().ToLowerInvariant() ?? "*"}|{clamped}|{(include_history ? 1 : 0)}"
+            : $"recall:{TextFormatting.CollapseWhitespace(query).ToLowerInvariant()}|{project?.Trim().ToLowerInvariant() ?? "*"}|{category?.Trim().ToLowerInvariant() ?? "*"}|{clamped}|{(include_history ? 1 : 0)}|{(embeddingProvider is not null && repository.VectorEnabled ? 1 : 0)}";
+
         var cached = await cache.GetOrAddAsync(
             cacheKey,
-            token => ExecuteRecallAsync(query, project, category, clamped, include_history, token),
+            token => normalizedAroundId is not null
+                ? repository.RecallTimelineAsync(normalizedAroundId, project, category, clamped, include_history, token)
+                : ExecuteRecallAsync(query, project, category, clamped, include_history, token),
             ct);
         return MemoryRepository.RefreshStaleFlags(cached);
     }

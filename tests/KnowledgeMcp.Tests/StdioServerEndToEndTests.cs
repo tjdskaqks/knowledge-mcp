@@ -128,6 +128,17 @@ public sealed class StdioServerEndToEndTests : IDisposable
         var headings = itemJson.RootElement.GetProperty("headings").EnumerateArray().Select(static e => e.GetString() ?? string.Empty).ToArray();
         Assert.Equal(["핵심 원칙", "부가 메모"], headings);
 
+        var itemQueryResult = await client.CallToolAsync(
+            "get_item",
+            new Dictionary<string, object?>
+            {
+                ["id"] = "note:로컬-knowledge-mcp-stdio-검증",
+                ["query"] = "JSON-RPC stderr"
+            });
+        var itemQueryText = ExtractText(itemQueryResult);
+        Assert.Contains("JSON-RPC 프레임만 전송", itemQueryText);
+        Assert.Contains("extracted", itemQueryText);
+
         var recentResult = await client.CallToolAsync(
             "get_recent",
             new Dictionary<string, object?>
@@ -167,6 +178,16 @@ public sealed class StdioServerEndToEndTests : IDisposable
                 ["project"] = "demo-app"
             });
         Assert.Contains(memoryId!, ExtractText(recallResult));
+
+        var timelineResult = await client.CallToolAsync(
+            "recall",
+            new Dictionary<string, object?>
+            {
+                ["query"] = "",
+                ["around_id"] = memoryId!,
+                ["limit"] = 5
+            });
+        Assert.Contains(memoryId!, ExtractText(timelineResult));
 
         var forgetResult = await client.CallToolAsync(
             "forget",

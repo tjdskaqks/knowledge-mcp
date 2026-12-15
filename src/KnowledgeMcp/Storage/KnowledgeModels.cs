@@ -359,6 +359,232 @@ public static class TextFormatting
         return capturing ? sb.ToString().TrimEnd() : null;
     }
 
+    public static string? ExtractQuerySnippets(string? markdown, string query, int maxChars)
+    {
+        if (string.IsNullOrWhiteSpace(markdown) || string.IsNullOrWhiteSpace(query) || maxChars <= 0)
+        {
+            return null;
+        }
+
+        var collapsedQuery = CollapseWhitespace(query);
+        var terms = TokenizeQueryTerms(collapsedQuery);
+        if (terms.Length == 0)
+        {
+            return null;
+        }
+
+        var blocks = SplitHeadingAwareBlocks(markdown);
+        if (blocks.Count == 0)
+        {
+            return null;
+        }
+
+        var scored = new List<(int Index, int Score, string? Heading, string Text)>();
+        for (var i = 0; i < blocks.Count; i++)
+        {
+            var (heading, blockText) = blocks[i];
+            var distinctHits = 0;
+            var totalHits = 0;
+            var headingMatched = false;
+
+            foreach (var term in terms)
+            {
+                var bodyHits = CountOccurrencesIgnoreCase(blockText, term);
+                var headHits = heading is not null ? CountOccurrencesIgnoreCase(heading, term) : 0;
+                if (headHits > 0)
+                {
+                    headingMatched = true;
+                }
+
+                if (bodyHits + headHits > 0)
+                {
+                    distinctHits++;
+                    totalHits += bodyHits + headHits;
+                }
+            }
+
+            if (distinctHits > 0)
+            {
+                var score = distinctHits * 10 + totalHits * 2 + (headingMatched ? 5 : 0);
+                scored.Add((i, score, heading, blockText));
+            }
+        }
+
+        if (scored.Count == 0)
+        {
+            return null;
+        }
+
+        scored.Sort(static (a, b) =>
+        {
+            var byScore = b.Score.CompareTo(a.Score);
+            return byScore != 0 ? byScore : a.Index.CompareTo(b.Index);
+        });
+
+        var budget = Math.Max(200, maxChars - 140);
+        var selected = new List<(int Index, string? Heading, string Text)>();
+        var usedChars = 0;
+
+        foreach (var item in scored)
+        {
+            var blockCost = item.Text.Length + (item.Heading is not null ? item.Heading.Length + 6 : 0) + 4;
+            if (selected.Count > 0 && usedChars + blockCost > budget)
+            {
+                continue;
+            }
+
+            selected.Add((item.Index, item.Heading, item.Text));
+            usedChars += blockCost;
+            if (usedChars >= budget)
+            {
+                break;
+            }
+        }
+
+        selected.Sort(static (a, b) => a.Index.CompareTo(b.Index));
+
+        var sb = new StringBuilder(Math.Min(markdown.Length, maxChars));
+        string? lastHeading = null;
+        for (var i = 0; i < selected.Count; i++)
+        {
+            var (_, heading, text) = selected[i];
+            if (i > 0)
+            {
+                sb.Append("\n\n");
+            }
+
+            if (heading is not null
+                && !string.Equals(heading, lastHeading, StringComparison.OrdinalIgnoreCase)
+                && !text.StartsWith('#'))
+            {
+                sb.Append("## ").Append(heading).Append("\n\n");
+                lastHeading = heading;
+            }
+
+            sb.Append(text);
+        }
+
+        sb.Append($"\n\n...[extracted {selected.Count} matching excerpts from {markdown.Length:N0} chars for query '{collapsedQuery}']");
+        var result = sb.ToString();
+        return result.Length <= maxChars
+            ? result
+            : string.Concat(result.AsSpan(0, maxChars), $"\n\n...[truncated: exceeded {maxChars:N0} chars]");
+    }
+
+    private static string[] TokenizeQueryTerms(string query)
+    {
+        var terms = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var sb = new StringBuilder();
+
+        foreach (var ch in query)
+        {
+            if (char.IsLetterOrDigit(ch) || ch is '_' or '-' or '.')
+            {
+                sb.Append(char.ToLowerInvariant(ch));
+            }
+            else if (sb.Length > 0)
+            {
+                FlushToken(sb, terms, seen);
+            }
+        }
+
+        if (sb.Length > 0)
+        {
+            FlushToken(sb, terms, seen);
+        }
+
+        return [.. terms];
+    }
+
+    private static void FlushToken(StringBuilder sb, List<string> terms, HashSet<string> seen)
+    {
+        var tok = sb.ToString().Trim('.', '-');
+        sb.Clear();
+        if (tok.Length >= 2 && seen.Add(tok))
+        {
+            terms.Add(tok);
+        }
+    }
+
+    private static List<(string? Heading, string Text)> SplitHeadingAwareBlocks(string markdown)
+    {
+        var blocks = new List<(string? Heading, string Text)>();
+        var current = new StringBuilder();
+        string? activeHeading = null;
+        var inCodeFence = false;
+
+        foreach (var rawLine in markdown.AsSpan().EnumerateLines())
+        {
+            var trimmed = rawLine.Trim();
+            if (IsCodeFence(trimmed))
+            {
+                inCodeFence = !inCodeFence;
+                if (current.Length > 0)
+                {
+                    current.Append('\n');
+                }
+
+                current.Append(rawLine);
+                continue;
+            }
+
+            if (!inCodeFence && TryParseHeading(trimmed, out var level, out var headingText))
+            {
+                if (current.Length > 0)
+                {
+                    blocks.Add((activeHeading, current.ToString().Trim()));
+                    current.Clear();
+                }
+
+                if (level >= 2)
+                {
+                    activeHeading = headingText.ToString();
+                }
+
+                continue;
+            }
+
+            if (!inCodeFence && trimmed.IsEmpty)
+            {
+                if (current.Length > 0)
+                {
+                    blocks.Add((activeHeading, current.ToString().Trim()));
+                    current.Clear();
+                }
+
+                continue;
+            }
+
+            if (current.Length > 0)
+            {
+                current.Append('\n');
+            }
+
+            current.Append(rawLine);
+        }
+
+        if (current.Length > 0)
+        {
+            blocks.Add((activeHeading, current.ToString().Trim()));
+        }
+
+        return blocks;
+    }
+
+    private static int CountOccurrencesIgnoreCase(string text, string term)
+    {
+        var count = 0;
+        var idx = 0;
+        while ((idx = text.IndexOf(term, idx, StringComparison.OrdinalIgnoreCase)) >= 0)
+        {
+            count++;
+            idx += term.Length;
+        }
+
+        return count;
+    }
+
     private static bool IsCodeFence(ReadOnlySpan<char> trimmed)
         => trimmed.StartsWith("```".AsSpan(), StringComparison.Ordinal)
             || trimmed.StartsWith("~~~".AsSpan(), StringComparison.Ordinal);
