@@ -28,11 +28,11 @@ return parsed.Command switch
 {
     "serve" => await RunServeAsync(parsed.DbPath),
     "collect" => await RunCollectAsync(parsed.DbPath),
-    "import-notes" => await RunImportNotesAsync(parsed.DbPath, parsed.TargetDirectory),
+    "import-notes" => await RunImportNotesAsync(parsed.DbPath, parsed.TargetDirectory, parsed.Prune, parsed.Force),
     "export-notes" => await RunExportNotesAsync(parsed.DbPath, parsed.TargetDirectory, !parsed.NotesOnly),
     "embed" => await RunEmbedAsync(parsed.DbPath, parsed.Reindex),
     "setup" => await RunSetupCommandAsync(parsed),
-    "doctor" => await SetupService.RunDoctorAsync(parsed.DbPath, parsed.JsonOutput, parsed.RamMbOverride),
+    "doctor" => await SetupService.RunDoctorAsync(parsed.DbPath, parsed.JsonOutput, parsed.RamMbOverride, parsed.Fix, parsed.Vacuum),
     _ => UnknownCommand(parsed.Command)
 };
 
@@ -41,7 +41,7 @@ static async Task<int> RunServeAsync(string dbPath)
     using var db = KnowledgeDb.Initialize(dbPath);
     var repository = new KnowledgeRepository(db);
     var memoryRepository = new MemoryRepository(db);
-    using var embedder = TryCreateLocalEmbedder(db);
+    using var embedder = TryCreateLocalEmbedder(db, usePersistentQueryCache: true);
 
     var builder = Host.CreateEmptyApplicationBuilder(settings: null);
     builder.Logging.AddConsole(options =>
@@ -84,18 +84,18 @@ static async Task<int> RunServeAsync(string dbPath)
     var app = builder.Build();
     if (embedder is not null)
     {
-        _ = WarmupEmbedderInBackgroundAsync(embedder);
+        _ = WarmupEmbedderInBackgroundAsync(embedder, db);
     }
 
     await app.RunAsync();
     return 0;
 }
 
-static async Task WarmupEmbedderInBackgroundAsync(LocalOnnxEmbeddingProvider embedder)
+static async Task WarmupEmbedderInBackgroundAsync(LocalOnnxEmbeddingProvider embedder, KnowledgeDb db)
 {
     try
     {
-        await embedder.WarmupAsync();
+        await Task.WhenAll(embedder.WarmupAsync(), db.VectorIndex.WarmupAsync());
     }
     catch (Exception ex) when (ex is not OperationCanceledException)
     {
@@ -164,12 +164,12 @@ static async Task<int> RunCollectAsync(string dbPath)
     return succeededSources > 0 ? 0 : 1;
 }
 
-static async Task<int> RunImportNotesAsync(string dbPath, string? targetDirectory)
+static async Task<int> RunImportNotesAsync(string dbPath, string? targetDirectory, bool prune, bool force)
 {
     Console.OutputEncoding = Encoding.UTF8;
     if (string.IsNullOrWhiteSpace(targetDirectory))
     {
-        Console.Error.WriteLine("Missing directory path. Usage: KnowledgeMcp import-notes <dir> [--db <path>]");
+        Console.Error.WriteLine("Missing directory path. Usage: KnowledgeMcp import-notes <dir> [--prune] [--force] [--db <path>]");
         return 1;
     }
 
@@ -177,20 +177,58 @@ static async Task<int> RunImportNotesAsync(string dbPath, string? targetDirector
     var repository = new KnowledgeRepository(db);
 
     var notes = await MarkdownNoteImporter.ImportDirectoryAsync(targetDirectory);
-    if (notes.Count > 0)
+    var existingHashes = force ? [] : await repository.GetContentHashesAsync();
+
+    var changedNotes = new List<KnowledgeDocument>(notes.Count);
+    var skippedUnchanged = 0;
+    var diskIds = new HashSet<string>(StringComparer.Ordinal);
+
+    foreach (var note in notes)
     {
-        await repository.UpsertBatchAsync(notes);
+        diskIds.Add(note.Id);
+        var hash = TextFormatting.ComputeContentHash(note.Title, note.Tags, note.BodyMd);
+        if (!force && existingHashes.TryGetValue(note.Id, out var prevHash) && string.Equals(prevHash, hash, StringComparison.Ordinal))
+        {
+            skippedUnchanged++;
+            continue;
+        }
+
+        changedNotes.Add(note);
+    }
+
+    if (changedNotes.Count > 0)
+    {
+        await repository.UpsertBatchAsync(changedNotes);
         await EmbedBatchAsync(
             db,
-            notes,
+            changedNotes,
             static d => d.Id,
             LocalOnnxEmbeddingProvider.BuildDocumentEmbeddingText,
             (batch, ct) => repository.UpsertVectorBatchAsync(batch, ct));
     }
 
+    var pruned = 0;
+    if (prune)
+    {
+        var fullRoot = Path.GetFullPath(targetDirectory);
+        var rootUriPrefix = new Uri(fullRoot.EndsWith(Path.DirectorySeparatorChar) ? fullRoot : fullRoot + Path.DirectorySeparatorChar).AbsoluteUri;
+        var allNotes = await repository.GetAllNotesAsync();
+        var toDelete = allNotes
+            .Where(n => !string.IsNullOrEmpty(n.SourceUrl)
+                && n.SourceUrl.StartsWith(rootUriPrefix, StringComparison.OrdinalIgnoreCase)
+                && !diskIds.Contains(n.Id))
+            .Select(static n => n.Id)
+            .ToArray();
+
+        if (toDelete.Length > 0)
+        {
+            pruned = await repository.DeleteDocumentsByIdsAsync(toDelete);
+        }
+    }
+
     var totalCount = await repository.CountAsync();
     var vecCount = await repository.VectorCountAsync();
-    Console.WriteLine($"[Import Notes] imported={notes.Count}, db_total={totalCount}, vectors={vecCount}, dir={Path.GetFullPath(targetDirectory)}, db={db.DbPath}");
+    Console.WriteLine($"[Import Notes] imported={changedNotes.Count}, skipped_unchanged={skippedUnchanged}, pruned={pruned}, db_total={totalCount}, vectors={vecCount}, dir={Path.GetFullPath(targetDirectory)}, db={db.DbPath}");
     return 0;
 }
 
@@ -340,7 +378,7 @@ static async Task<int> EmbedBatchAsync<T>(
     return await upsertBatchAsync(batch, ct);
 }
 
-static LocalOnnxEmbeddingProvider? TryCreateLocalEmbedder(KnowledgeDb db)
+static LocalOnnxEmbeddingProvider? TryCreateLocalEmbedder(KnowledgeDb db, bool usePersistentQueryCache = false)
 {
     if (!db.VectorEnabled)
     {
@@ -348,9 +386,22 @@ static LocalOnnxEmbeddingProvider? TryCreateLocalEmbedder(KnowledgeDb db)
     }
 
     var modelDir = LocalOnnxEmbeddingProvider.ResolveDefaultModelDirectory();
-    return LocalOnnxEmbeddingProvider.IsModelAvailable(modelDir)
-        ? new LocalOnnxEmbeddingProvider(modelDir)
-        : null;
+    if (!LocalOnnxEmbeddingProvider.IsModelAvailable(modelDir))
+    {
+        return null;
+    }
+
+    string? qcachePath = null;
+    if (usePersistentQueryCache && !string.Equals(db.DbPath, ":memory:", StringComparison.OrdinalIgnoreCase))
+    {
+        var dbDir = Path.GetDirectoryName(db.DbPath);
+        if (!string.IsNullOrEmpty(dbDir))
+        {
+            qcachePath = Path.Combine(dbDir, "knowledge.qcache.sqlite");
+        }
+    }
+
+    return new LocalOnnxEmbeddingProvider(modelDir, qcachePath);
 }
 
 static HttpClient CreateCollectorHttpClient()
@@ -378,9 +429,9 @@ static void PrintUsage()
         Usage:
           KnowledgeMcp serve [--db <path>]
           KnowledgeMcp setup [--db <path>] [--profile auto|fts5|e5-small] [--skip-model] [--force-model] [--no-plugin] [--clients detected|all|none|antigravity,claude,codex,gemini] [--dry-run] [--ram-mb <MB>]
-          KnowledgeMcp doctor [--db <path>] [--json] [--ram-mb <MB>]
+          KnowledgeMcp doctor [--db <path>] [--json] [--fix] [--vacuum] [--ram-mb <MB>]
           KnowledgeMcp collect [--db <path>]
-          KnowledgeMcp import-notes <dir> [--db <path>]
+          KnowledgeMcp import-notes <dir> [--prune] [--force] [--db <path>]
           KnowledgeMcp export-notes <out-dir> [--notes-only] [--db <path>]
           KnowledgeMcp embed [--db <path>] [--reindex]
 
@@ -405,6 +456,10 @@ static ParsedCli ParseArguments(string[] cliArgs)
     var dryRun = false;
     var notesOnly = false;
     var jsonOutput = false;
+    var fix = false;
+    var vacuum = false;
+    var prune = false;
+    var force = false;
 
     for (var i = 0; i < cliArgs.Length; i++)
     {
@@ -434,6 +489,18 @@ static ParsedCli ParseArguments(string[] cliArgs)
                 break;
             case "--json":
                 jsonOutput = true;
+                break;
+            case "--fix":
+                fix = true;
+                break;
+            case "--vacuum":
+                vacuum = true;
+                break;
+            case "--prune":
+                prune = true;
+                break;
+            case "--force":
+                force = true;
                 break;
             case "--db" when i + 1 < cliArgs.Length:
                 dbPath = cliArgs[++i];
@@ -503,7 +570,7 @@ static ParsedCli ParseArguments(string[] cliArgs)
             "knowledge.sqlite");
     }
 
-    return new ParsedCli(command, dbPath, targetDir, showHelp, reindex, skipModel, forceModel, noPlugin, dryRun, notesOnly, clients, jsonOutput, profile, ramMbOverride);
+    return new ParsedCli(command, dbPath, targetDir, showHelp, reindex, skipModel, forceModel, noPlugin, dryRun, notesOnly, clients, jsonOutput, profile, ramMbOverride, fix, vacuum, prune, force);
 }
 
 internal sealed record ParsedCli(
@@ -520,4 +587,8 @@ internal sealed record ParsedCli(
     string? Clients,
     bool JsonOutput,
     string? Profile,
-    long? RamMbOverride);
+    long? RamMbOverride,
+    bool Fix,
+    bool Vacuum,
+    bool Prune,
+    bool Force);

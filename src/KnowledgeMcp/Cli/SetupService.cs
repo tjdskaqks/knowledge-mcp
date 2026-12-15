@@ -15,6 +15,14 @@ using KnowledgeMcp.Storage;
 
 namespace KnowledgeMcp.Cli;
 
+public sealed record DoctorFixResult(
+    int OrphanDocVectorsRemoved,
+    int OrphanMemoryVectorsRemoved,
+    bool FtsRebuilt,
+    bool WalCheckpointed,
+    bool Optimized,
+    bool Vacuumed);
+
 public sealed record DoctorReport(
     bool DbOk,
     string DbPath,
@@ -34,7 +42,12 @@ public sealed record DoctorReport(
     double SidecarRamBudgetMb = 0,
     IReadOnlyList<EmbeddingFitEntry>? EmbeddingFit = null,
     string? RecommendedProfile = null,
-    SkillHygieneReport? SkillHygiene = null);
+    SkillHygieneReport? SkillHygiene = null,
+    long WalBytes = 0,
+    int OrphanDocVectors = 0,
+    int OrphanMemoryVectors = 0,
+    int SchemaVersion = 0,
+    DoctorFixResult? FixApplied = null);
 
 public static partial class SetupService
 {
@@ -158,11 +171,19 @@ public static partial class SetupService
         string dbPath,
         bool jsonOutput = false,
         long? ramMbOverride = null,
+        bool fix = false,
+        bool vacuum = false,
         CancellationToken ct = default)
     {
         Console.OutputEncoding = Encoding.UTF8;
         using var db = KnowledgeDb.Initialize(dbPath);
-        var report = await InspectHealthAsync(db, ramMbOverride: ramMbOverride, ct: ct);
+        DoctorFixResult? fixResult = null;
+        if (fix || vacuum)
+        {
+            fixResult = await RunDoctorFixAsync(db, vacuum, ct);
+        }
+
+        var report = await InspectHealthAsync(db, ramMbOverride: ramMbOverride, fixApplied: fixResult, ct: ct);
         if (jsonOutput)
         {
             Console.WriteLine(FormatDoctorReportJson(report));
@@ -173,6 +194,88 @@ public static partial class SetupService
         }
 
         return report.DbOk ? 0 : 1;
+    }
+
+    public static async Task<DoctorFixResult> RunDoctorFixAsync(
+        KnowledgeDb db,
+        bool vacuum = false,
+        CancellationToken ct = default)
+    {
+        var orphanDocs = 0;
+        var orphanMems = 0;
+
+        await using (var conn = db.OpenConnection(loadVec: db.VectorEnabled))
+        {
+            using (var tx = conn.BeginTransaction(deferred: false))
+            {
+                if (db.VectorEnabled)
+                {
+                    await using (var delDocVec = conn.CreateCommand())
+                    {
+                        delDocVec.Transaction = tx;
+                        delDocVec.CommandText = "DELETE FROM knowledge_vec WHERE doc_rowid NOT IN (SELECT rowid FROM knowledge_docs);";
+                        orphanDocs = await delDocVec.ExecuteNonQueryAsync(ct);
+                    }
+
+                    await using (var delMemVec = conn.CreateCommand())
+                    {
+                        delMemVec.Transaction = tx;
+                        delMemVec.CommandText = "DELETE FROM agent_memories_vec WHERE mem_rowid NOT IN (SELECT rowid FROM agent_memories WHERE valid_to IS NULL);";
+                        orphanMems = await delMemVec.ExecuteNonQueryAsync(ct);
+                    }
+
+                    if (orphanDocs > 0 || orphanMems > 0)
+                    {
+                        await KnowledgeDb.IncrementWriteGenerationAsync(conn, tx, ct);
+                    }
+                }
+
+                await using (var rebuildCmd = conn.CreateCommand())
+                {
+                    rebuildCmd.Transaction = tx;
+                    rebuildCmd.CommandText = """
+                        INSERT INTO knowledge_fts(knowledge_fts) VALUES('rebuild');
+                        INSERT INTO knowledge_fts_tok(knowledge_fts_tok) VALUES('rebuild');
+                        INSERT INTO agent_memories_fts(agent_memories_fts) VALUES('rebuild');
+                        INSERT INTO agent_memories_fts_tok(agent_memories_fts_tok) VALUES('rebuild');
+                        """;
+                    await rebuildCmd.ExecuteNonQueryAsync(ct);
+                }
+
+                tx.Commit();
+            }
+
+            await using (var maintCmd = conn.CreateCommand())
+            {
+                maintCmd.CommandText = """
+                    PRAGMA wal_checkpoint(TRUNCATE);
+                    PRAGMA optimize;
+                    """;
+                await maintCmd.ExecuteNonQueryAsync(ct);
+            }
+        }
+
+        var vacuumed = false;
+        if (vacuum)
+        {
+            db.ReleaseGenConnectionForMaintenance();
+            await using var vacConn = db.OpenConnection(loadVec: false);
+            await using var vacCmd = vacConn.CreateCommand();
+            vacCmd.CommandText = """
+                VACUUM;
+                PRAGMA wal_checkpoint(TRUNCATE);
+                """;
+            await vacCmd.ExecuteNonQueryAsync(ct);
+            vacuumed = true;
+        }
+
+        return new DoctorFixResult(
+            OrphanDocVectorsRemoved: orphanDocs,
+            OrphanMemoryVectorsRemoved: orphanMems,
+            FtsRebuilt: true,
+            WalCheckpointed: true,
+            Optimized: true,
+            Vacuumed: vacuumed);
     }
 
     public static string FormatDoctorReportJson(DoctorReport report)
@@ -192,6 +295,7 @@ public static partial class SetupService
         KnowledgeDb db,
         long? ramMbOverride = null,
         string? skillsRootOverride = null,
+        DoctorFixResult? fixApplied = null,
         CancellationToken ct = default)
     {
         var docsRepo = new KnowledgeRepository(db);
@@ -201,6 +305,9 @@ public static partial class SetupService
         var docVecCount = await docsRepo.VectorCountAsync(ct);
         var memCount = await memRepo.MemoryCountAsync(ct);
         var memVecCount = await memRepo.MemoryVectorCountAsync(ct);
+        var (orphanDocVectors, orphanMemoryVectors) = await CountOrphanVectorsAsync(db, ct);
+        var walBytes = db.GetWalFileBytes();
+        var schemaVersion = db.GetSchemaVersion();
 
         var modelDir = LocalOnnxEmbeddingProvider.ResolveDefaultModelDirectory();
         var modelAvailable = LocalOnnxEmbeddingProvider.IsModelAvailable(modelDir);
@@ -268,7 +375,37 @@ public static partial class SetupService
             SidecarRamBudgetMb: sidecarBudgetMb,
             EmbeddingFit: fitMatrix,
             RecommendedProfile: recommendedProfile,
-            SkillHygiene: skillHygiene);
+            SkillHygiene: skillHygiene,
+            WalBytes: walBytes,
+            OrphanDocVectors: orphanDocVectors,
+            OrphanMemoryVectors: orphanMemoryVectors,
+            SchemaVersion: schemaVersion,
+            FixApplied: fixApplied);
+    }
+
+    private static async Task<(int OrphanDocs, int OrphanMemories)> CountOrphanVectorsAsync(KnowledgeDb db, CancellationToken ct)
+    {
+        if (!db.VectorEnabled)
+        {
+            return (0, 0);
+        }
+
+        await using var conn = db.OpenConnection(loadVec: true);
+        int orphanDocs;
+        await using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "SELECT COUNT(*) FROM knowledge_vec WHERE doc_rowid NOT IN (SELECT rowid FROM knowledge_docs);";
+            orphanDocs = Convert.ToInt32(await cmd.ExecuteScalarAsync(ct));
+        }
+
+        int orphanMems;
+        await using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "SELECT COUNT(*) FROM agent_memories_vec WHERE mem_rowid NOT IN (SELECT rowid FROM agent_memories WHERE valid_to IS NULL);";
+            orphanMems = Convert.ToInt32(await cmd.ExecuteScalarAsync(ct));
+        }
+
+        return (orphanDocs, orphanMems);
     }
 
     private static string NormalizeProfile(string? profile)
@@ -619,9 +756,13 @@ public static partial class SetupService
         }
 
         Console.WriteLine($" DB Path        : {report.DbPath}");
-        Console.WriteLine($" SQLite WAL     : {(report.DbOk ? "OK" : "ERROR")}");
-        Console.WriteLine($" Knowledge Docs : {report.DocCount} docs ({report.DocVectorCount} vectorized)");
-        Console.WriteLine($" Agent Memories : {report.MemoryCount} active ({report.MemoryVectorCount} vectorized)");
+        Console.WriteLine($" SQLite WAL     : {(report.DbOk ? "OK" : "ERROR")} (schema v{report.SchemaVersion}, WAL {report.WalBytes / 1024.0:F1} KB)");
+        Console.WriteLine($" Knowledge Docs : {report.DocCount} docs ({report.DocVectorCount} vectorized, {report.OrphanDocVectors} orphan vec)");
+        Console.WriteLine($" Agent Memories : {report.MemoryCount} active ({report.MemoryVectorCount} vectorized, {report.OrphanMemoryVectors} orphan vec)");
+        if (report.FixApplied is { } fix)
+        {
+            Console.WriteLine($" Maintenance    : removed_orphan_vec={fix.OrphanDocVectorsRemoved + fix.OrphanMemoryVectorsRemoved}, fts_rebuilt={fix.FtsRebuilt}, wal_truncated={fix.WalCheckpointed}, optimized={fix.Optimized}, vacuumed={fix.Vacuumed}");
+        }
         Console.WriteLine($" sqlite-vec     : {(report.VecLoaded ? $"LOADED ({report.VecPath})" : "NOT FOUND (FTS5-only fallback)")}");
         Console.WriteLine($" Local ONNX     : {(report.ModelAvailable ? $"READY ({report.ModelDirectory})" : $"MISSING ({report.ModelDirectory})")}");
         if (report.ColdLoadLatencyMs.HasValue || report.WarmLatencyMs.HasValue)

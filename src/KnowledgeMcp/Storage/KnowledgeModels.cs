@@ -160,6 +160,131 @@ public static class TextFormatting
         return sb.ToString();
     }
 
+    public static string ComputeContentHash(string title, string tags, string bodyMd)
+    {
+        var input = string.Concat(title, "\0", tags, "\0", bodyMd);
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(input));
+        return Convert.ToHexStringLower(hash);
+    }
+
+    public static (IReadOnlyList<string> Headings, IReadOnlyList<string> WikiLinks) ExtractHeadingsAndWikiLinks(
+        string? markdown,
+        int maxLinks = 20)
+    {
+        if (string.IsNullOrWhiteSpace(markdown))
+        {
+            return ([], []);
+        }
+
+        var headings = new List<string>();
+        var links = new List<string>();
+        HashSet<string>? seenLinks = null;
+        var inCodeFence = false;
+
+        foreach (var rawLine in markdown.AsSpan().EnumerateLines())
+        {
+            var trimmed = rawLine.Trim();
+            if (IsCodeFence(trimmed))
+            {
+                inCodeFence = !inCodeFence;
+                continue;
+            }
+
+            if (inCodeFence)
+            {
+                continue;
+            }
+
+            if (TryParseHeading(trimmed, out var level, out var headingText) && level >= 2)
+            {
+                headings.Add(headingText.ToString());
+            }
+
+            if (links.Count < maxLinks && rawLine.IndexOf("[[".AsSpan(), StringComparison.Ordinal) >= 0)
+            {
+                var span = rawLine;
+                while (!span.IsEmpty && links.Count < maxLinks)
+                {
+                    var open = span.IndexOf("[[".AsSpan(), StringComparison.Ordinal);
+                    if (open < 0)
+                    {
+                        break;
+                    }
+
+                    span = span[(open + 2)..];
+                    var close = span.IndexOf("]]".AsSpan(), StringComparison.Ordinal);
+                    if (close < 0)
+                    {
+                        break;
+                    }
+
+                    var target = span[..close].Trim();
+                    var pipeIdx = target.IndexOf('|');
+                    if (pipeIdx >= 0)
+                    {
+                        target = target[..pipeIdx].Trim();
+                    }
+
+                    if (!target.IsEmpty && target.Length <= 120)
+                    {
+                        seenLinks ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        var value = target.ToString();
+                        if (seenLinks.Add(value))
+                        {
+                            links.Add(value);
+                        }
+                    }
+
+                    span = span[(close + 2)..];
+                }
+            }
+        }
+
+        return (headings, links);
+    }
+
+    public static string? SliceLines(string? text, int fromLine, int lineCount)
+    {
+        if (string.IsNullOrEmpty(text) || lineCount <= 0)
+        {
+            return null;
+        }
+
+        var startLine = Math.Max(1, fromLine);
+        var endLine = startLine + Math.Max(1, lineCount) - 1;
+        var sb = new StringBuilder();
+        var lineNum = 0;
+        var captured = 0;
+
+        foreach (var rawLine in text.AsSpan().EnumerateLines())
+        {
+            lineNum++;
+            if (lineNum >= startLine && lineNum <= endLine)
+            {
+                if (captured > 0)
+                {
+                    sb.Append('\n');
+                }
+
+                sb.Append(rawLine);
+                captured++;
+            }
+        }
+
+        if (captured == 0)
+        {
+            return null;
+        }
+
+        if (startLine > 1 || endLine < lineNum)
+        {
+            var actualEnd = Math.Min(endLine, lineNum);
+            sb.Append($"\n\n...[lines {startLine}-{actualEnd} of {lineNum}]");
+        }
+
+        return sb.ToString();
+    }
+
     private static string ComputeShortHash(string value)
     {
         var hash = SHA256.HashData(Encoding.UTF8.GetBytes(value));

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Solo Goal Harness v2.3.0 — Universal Deterministic Hook Engine & Ledger CLI.
+Solo Goal Harness v2.4.0 — Universal Deterministic Hook Engine & Ledger CLI.
 
 Supports Antigravity (camelCase protojson), Claude Code, Gemini CLI, and OpenAI Codex CLI (snake_case):
   - SessionStart         : Clock-free deterministic <=2,048 B priority-weighted <solo_goal_state> compaction recovery (0 tokens when idle).
@@ -22,6 +22,8 @@ import hashlib
 import json
 import os
 import re
+import signal
+import sqlite3
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -38,6 +40,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "antiTestSkip": "deny",
         "secretScanInteractive": "force_ask",
         "secretScanInGoal": "deny",
+        "fileContextHint": True,
         "stopVerify": True,
         "maxIdenticalFailures": 3,
         "maxConsecutiveErrors": 8,
@@ -54,6 +57,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "antiTestSkip": "deny",
         "secretScanInteractive": "deny",
         "secretScanInGoal": "deny",
+        "fileContextHint": True,
         "stopVerify": True,
         "maxIdenticalFailures": 2,
         "maxConsecutiveErrors": 5,
@@ -70,6 +74,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "antiTestSkip": "off",
         "secretScanInteractive": "off",
         "secretScanInGoal": "force_ask",
+        "fileContextHint": False,
         "stopVerify": True,
         "maxIdenticalFailures": 5,
         "maxConsecutiveErrors": 12,
@@ -87,6 +92,7 @@ OPTION_VALIDATORS: dict[str, tuple[str, tuple[str, ...] | None]] = {
     "antiTestSkip": ("enum", ("deny", "force_ask", "off")),
     "secretScanInteractive": ("enum", ("deny", "force_ask", "off")),
     "secretScanInGoal": ("enum", ("deny", "force_ask", "off")),
+    "fileContextHint": ("bool", None),
     "stopVerify": ("bool", None),
     "maxIdenticalFailures": ("int", None),
     "maxConsecutiveErrors": ("int", None),
@@ -174,6 +180,11 @@ UNSAFE_VERIFY_CMD_RULES: list[tuple[re.Pattern[str], str]] = [
 
 PRIVATE_BLOCK_RE = re.compile(r"<private\b[^>]*>[\s\S]*?</private>", re.IGNORECASE)
 UNCLOSED_PRIVATE_RE = re.compile(r"<private\b[^>]*>[\s\S]*$", re.IGNORECASE)
+PERSISTED_OUTPUT_RE = re.compile(r"<persisted-output\b[^>]*>[\s\S]*?</persisted-output>", re.IGNORECASE)
+UNCLOSED_PERSISTED_OUTPUT_RE = re.compile(r"<persisted-output\b[^>]*>[\s\S]*$", re.IGNORECASE)
+SYSTEM_REMINDER_RE = re.compile(r"<system-reminder\b[^>]*>[\s\S]*?</system-reminder>", re.IGNORECASE)
+UNCLOSED_SYSTEM_REMINDER_RE = re.compile(r"<system-reminder\b[^>]*>[\s\S]*$", re.IGNORECASE)
+HOOK_ERROR_LOG_MAX_BYTES = 262_144
 
 GEMINI_ONLY_EVENTS = frozenset(
     {
@@ -207,10 +218,14 @@ def detect_secret_pattern(text: str) -> str | None:
 
 
 def redact_text_for_state(text: str) -> str:
-    """Strip <private> blocks (fail-closed) and redact all 12 secret patterns before persisting state."""
+    """Strip ephemeral/private blocks (fail-closed) and redact all 12 secret patterns before persisting state."""
     if not text:
         return ""
-    cleaned = PRIVATE_BLOCK_RE.sub("[REDACTED]", text)
+    cleaned = PERSISTED_OUTPUT_RE.sub("", text)
+    cleaned = UNCLOSED_PERSISTED_OUTPUT_RE.sub("", cleaned)
+    cleaned = SYSTEM_REMINDER_RE.sub("", cleaned)
+    cleaned = UNCLOSED_SYSTEM_REMINDER_RE.sub("", cleaned)
+    cleaned = PRIVATE_BLOCK_RE.sub("[REDACTED]", cleaned)
     cleaned = UNCLOSED_PRIVATE_RE.sub("[REDACTED]", cleaned)
     for pattern, label in SECRET_SCAN_RULES:
         if pattern.search(cleaned):
@@ -324,6 +339,7 @@ def load_state(conversation_id: str) -> dict[str, Any]:
         "cmdFailures": {},
         "openErrors": {},
         "recentEdits": [],
+        "hintedFiles": [],
         "lastError": "",
         "dirtySinceLastVerify": False,
         "pendingCompact": False,
@@ -479,6 +495,9 @@ def parse_tool_invocation(payload: dict[str, Any], harness: str) -> tuple[str, s
                 if isinstance(v, str):
                     chunks.append(v)
             return "write", "", fp, "\n".join(chunks)
+        if tname in ("read_file", "Read"):
+            fp = str(tinput.get("file_path") or tinput.get("path") or "")
+            return "read", "", fp, ""
         return "other", "", "", ""
 
     if harness in ("claude", "codex"):
@@ -516,6 +535,9 @@ def parse_tool_invocation(payload: dict[str, Any], harness: str) -> tuple[str, s
                     if isinstance(ed, dict) and isinstance(ed.get("new_string"), str):
                         chunks.append(ed["new_string"])
             return "write", "", fp, "\n".join(chunks)
+        if tname in ("Read", "read_file"):
+            fp = str(tinput.get("file_path") or tinput.get("path") or "")
+            return "read", "", fp, ""
         return "other", "", "", ""
 
     tc = payload.get("toolCall") or {}
@@ -536,6 +558,8 @@ def parse_tool_invocation(payload: dict[str, Any], harness: str) -> tuple[str, s
                 if isinstance(ed, dict) and isinstance(ed.get("Replacement"), str):
                     chunks.append(ed["Replacement"])
         return "write", "", fp, "\n".join(chunks)
+    if tname == "read_file":
+        return "read", "", str(args.get("Path") or ""), ""
     return "other", "", "", ""
 
 
@@ -673,6 +697,10 @@ def build_compaction_state_block(
 
 
 def handle_session_start(payload: dict[str, Any], harness: str) -> dict[str, Any]:
+    # context-mode#1355: avoid duplicating injected state when resuming an existing session.
+    if str(payload.get("source") or "").strip().lower() == "resume":
+        return {}
+
     workspace = resolve_workspace(payload)
     _, ledger = load_ledger(workspace)
     if not ledger or ledger.get("status") != "active":
@@ -735,6 +763,129 @@ def handle_before_agent(payload: dict[str, Any]) -> dict[str, Any]:
             "additionalContext": block,
         }
     }
+
+
+def resolve_knowledge_db_path() -> Path:
+    env_db = os.environ.get("KNOWLEDGE_MCP_DB", "").strip()
+    if env_db:
+        return Path(env_db)
+    return Path.home() / ".knowledge-mcp" / "knowledge.sqlite"
+
+
+def lookup_file_context_hint(target_path: str, max_bytes: int = 300) -> str | None:
+    """Zero-LLM read-only lookup of active gotcha/decision memories linked to target_path."""
+    if not target_path or not target_path.strip():
+        return None
+    db_path = resolve_knowledge_db_path()
+    if not db_path.is_file():
+        return None
+
+    norm_target = target_path.strip().replace("\\", "/")
+    basename = norm_target.rsplit("/", 1)[-1].lower()
+    if not basename or len(basename) < 2:
+        return None
+
+    uri_path = str(db_path.resolve()).replace("\\", "/").replace("%", "%25").replace("?", "%3F").replace("#", "%23")
+    if os.name == "nt" and not uri_path.startswith("/"):
+        uri = f"file:///{uri_path}?mode=ro"
+    else:
+        uri = f"file:{uri_path}?mode=ro"
+
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=0.15)
+        cur = conn.cursor()
+        now_iso = utc_now_iso()
+        cur.execute(
+            """
+            SELECT category, fact, related_files
+            FROM agent_memories
+            WHERE valid_to IS NULL
+              AND category IN ('gotcha', 'decision')
+              AND (expires_at IS NULL OR expires_at > ?)
+              AND related_files IS NOT NULL
+              AND instr(lower(related_files), ?) > 0
+            ORDER BY CASE category WHEN 'gotcha' THEN 0 ELSE 1 END, updated_at DESC
+            LIMIT 4
+            """,
+            (now_iso, basename),
+        )
+        rows = cur.fetchall()
+    except (sqlite3.Error, OSError):
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+    if not rows:
+        return None
+
+    matched: list[str] = []
+    for category, raw_fact, raw_files in rows:
+        files_norm = str(raw_files or "").replace("\\", "/").lower()
+        parts = [p.strip() for p in re.split(r"[,;\n\r]+", files_norm) if p.strip()]
+        if not any(p.endswith("/" + basename) or p == basename for p in parts):
+            continue
+        safe_fact = " ".join(redact_text_for_state(str(raw_fact or "")).split())
+        if not safe_fact:
+            continue
+        matched.append(f"[{category}] {safe_fact[:110]}")
+        if len(matched) >= 2:
+            break
+
+    if not matched:
+        return None
+
+    hint = f"[knowledge-mcp file-hint:{basename}] " + " | ".join(matched)
+    encoded = hint.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return hint
+    return encoded[: max(0, max_bytes - 3)].decode("utf-8", errors="ignore").rstrip() + "..."
+
+
+def run_verify_command(verify_cmd: str, workspace: Path, timeout_sec: int) -> tuple[bool, int, str]:
+    """Run verifyCommand in an isolated process group and terminate the entire tree on timeout (context-mode#1337)."""
+    popen_kwargs: dict[str, Any] = {
+        "cwd": str(workspace),
+        "shell": True,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    proc = subprocess.Popen(verify_cmd, **popen_kwargs)
+    try:
+        out, err = proc.communicate(timeout=timeout_sec)
+        combined = (out.decode("utf-8", "replace") + "\n" + err.decode("utf-8", "replace")).strip()
+        return False, int(proc.returncode or 0), combined
+    except subprocess.TimeoutExpired:
+        try:
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                    check=False,
+                )
+            else:
+                os.killpg(proc.pid, signal.SIGKILL)
+        except (OSError, subprocess.SubprocessError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.communicate(timeout=2)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return True, -1, ""
 
 
 def handle_pre_tool_use(payload: dict[str, Any], harness: str) -> dict[str, Any]:
@@ -883,6 +1034,32 @@ def handle_pre_tool_use(payload: dict[str, Any], harness: str) -> dict[str, Any]
                 save_state(conv_id, state)
 
         return format_pretool_response(harness, "allow")
+
+    if kind == "read" and target_path and bool(opts.get("fileContextHint", True)) and harness in ("claude", "gemini"):
+        norm_key = target_path.strip().replace("\\", "/").lower()
+        state = load_state(conv_id)
+        hinted_files: list[str] = list(state.get("hintedFiles") or [])
+        if norm_key not in hinted_files:
+            hint = lookup_file_context_hint(target_path)
+            if hint:
+                hinted_files = ([norm_key] + hinted_files)[:40]
+                state["hintedFiles"] = hinted_files
+                state["updatedAt"] = utc_now_iso()
+                save_state(conv_id, state)
+                if harness == "claude":
+                    return {
+                        "hookSpecificOutput": {
+                            "hookEventName": "PreToolUse",
+                            "additionalContext": hint,
+                        }
+                    }
+                return {
+                    "decision": "allow",
+                    "hookSpecificOutput": {
+                        "hookEventName": "BeforeTool",
+                        "additionalContext": hint,
+                    },
+                }
 
     return format_pretool_response(harness, "allow")
 
@@ -1109,34 +1286,8 @@ def handle_stop(payload: dict[str, Any], harness: str) -> dict[str, Any]:
                     "신뢰할 수 있는 로컬 빌드/테스트 명령으로 교체한 뒤 다시 검증하세요."
                 ),
             }
-        try:
-            proc = subprocess.run(
-                verify_cmd,
-                cwd=str(workspace),
-                shell=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=verify_timeout,
-                check=False,
-            )
-            if proc.returncode != 0:
-                combined = (
-                    proc.stdout.decode("utf-8", "replace")
-                    + "\n"
-                    + proc.stderr.decode("utf-8", "replace")
-                ).strip()
-                tail = combined[-600:] if len(combined) > 600 else combined
-                ledger["lastVerifyFailure"] = f"exit {proc.returncode}: {tail[:200]}"
-                ledger["updatedAt"] = utc_now_iso()
-                save_ledger(ledger_path, ledger)
-                return {
-                    "decision": continue_decision,
-                    "reason": (
-                        f"[Goal Harness Stop Gate] 최종 검증 명령({verify_cmd})이 실패했습니다 (exit {proc.returncode}).\n"
-                        f"{tail}\n실패 원인을 수정하고 다시 검증한 뒤 종료하세요."
-                    ),
-                }
-        except subprocess.TimeoutExpired:
+        timed_out, rc, combined = run_verify_command(verify_cmd, workspace, verify_timeout)
+        if timed_out:
             ledger["lastVerifyFailure"] = f"timeout after {verify_timeout}s"
             ledger["updatedAt"] = utc_now_iso()
             save_ledger(ledger_path, ledger)
@@ -1145,6 +1296,18 @@ def handle_stop(payload: dict[str, Any], harness: str) -> dict[str, Any]:
                 "reason": (
                     f"[Goal Harness Stop Gate] 최종 검증 명령({verify_cmd})이 {verify_timeout}초 내에 "
                     "완료되지 않아 타임아웃되었습니다. 빠른 검증 명령으로 조정하거나 테스트 지연을 해결하세요."
+                ),
+            }
+        if rc != 0:
+            tail = combined[-600:] if len(combined) > 600 else combined
+            ledger["lastVerifyFailure"] = f"exit {rc}: {tail[:200]}"
+            ledger["updatedAt"] = utc_now_iso()
+            save_ledger(ledger_path, ledger)
+            return {
+                "decision": continue_decision,
+                "reason": (
+                    f"[Goal Harness Stop Gate] 최종 검증 명령({verify_cmd})이 실패했습니다 (exit {rc}).\n"
+                    f"{tail}\n실패 원인을 수정하고 다시 검증한 뒤 종료하세요."
                 ),
             }
 
@@ -1189,6 +1352,9 @@ def parse_option_assignment(expr: str) -> tuple[str, Any]:
 def log_hook_error(harness: str, event: str, exc: Exception) -> None:
     try:
         log_path = resolve_state_dir() / "hook-errors.log"
+        # claude-mem#3888: rotate log when it exceeds 256 KB to prevent unbounded disk growth.
+        if log_path.is_file() and log_path.stat().st_size > HOOK_ERROR_LOG_MAX_BYTES:
+            os.replace(log_path, log_path.with_name("hook-errors.log.1"))
         msg = str(exc).replace("\r", " ").replace("\n", " ")[:200]
         line = f"{utc_now_iso()} harness={harness} event={event or '?'} error={type(exc).__name__}: {msg}\n"
         with log_path.open("a", encoding="utf-8") as fh:
@@ -1198,7 +1364,11 @@ def log_hook_error(harness: str, event: str, exc: Exception) -> None:
 
 
 def run_hook_mode() -> int:
-    raw = sys.stdin.buffer.read().decode("utf-8-sig", errors="replace").strip()
+    # claude-mem#6723: never block indefinitely if launched with an interactive TTY stdin on Windows/Desktop.
+    if sys.stdin is None or sys.stdin.isatty():
+        raw = ""
+    else:
+        raw = sys.stdin.buffer.read().decode("utf-8-sig", errors="replace").strip()
     if not raw:
         payload: dict[str, Any] = {}
     else:

@@ -1,4 +1,4 @@
-# Solo Goal Harness (`v2.3.0`)
+# Solo Goal Harness (`v2.4.0`)
 
 **English** | [한국어](README.ko.md)
 
@@ -15,6 +15,7 @@ A universal autonomous goal harness plugin for **Antigravity**, **Claude Code**,
 | **Test cheating** (`--no-verify`, `git commit -n`, `--skip-tests`, `-DskipTests`, `gradle -x test`, `.skip`) | Anti-skip gate blocks both shell test-bypass flags and test-skip file edits during active goals. |
 | **Destructive blast radius & poisoned repo ledgers** (`git reset --hard`, malicious `verifyCommand`) | `PreToolUse` / `BeforeTool` firewall + `verifyCommand` injection firewall in both `init` and `Stop` (blocks network exfil, command substitution, encoded PowerShell, `| sh`, `eval`). |
 | **Hardcoded secret leaks** (12 classes: AWS, GitHub, Anthropic, OpenAI, Google, Slack, PEM, Stripe, HuggingFace, npm, DB URIs) | Static secret scan gate inspects file writes and shell commands (`balanced`: `force_ask`/`ask` interactively, `deny` in active `/goal`) without ever echoing the matched secret value. |
+| **Missing file-level gotcha context & Windows hook hangs** | Zero-LLM read-only `PreToolUse(Read)` file-context hints (`fileContextHint`, `<= 300 B`, once/session, fail-open), TTY `stdin` hang guard, `resume` re-injection skip, 256 KB `hook-errors.log` rotation, and full process-tree cleanup on `verifyCommand` timeout. |
 
 ## Included Skills
 
@@ -50,6 +51,7 @@ The default preset is **`balanced`** (smart defaults with zero friction during i
 | `antiTestSkip` | `deny` | `deny` | `off` |
 | `secretScanInteractive` | `force_ask` / `ask` | `deny` | `off` |
 | `secretScanInGoal` | `deny` | `deny` | `force_ask` / `ask` |
+| `fileContextHint` | `true` | `true` | `false` |
 | `stopVerify` | `true` | `true` | `true` |
 | `maxIdenticalFailures` | `3` | `2` | `5` |
 

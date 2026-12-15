@@ -926,7 +926,7 @@ class GoalGuardTests(unittest.TestCase):
                 "session_id": "gem-owner-1",
                 "cwd": str(self.workspace),
                 "timestamp": "2026-12-13T08:00:03Z",
-                "source": "resume",
+                "source": "startup",
             }
         )
         self.assertIn("Build MVP", gem_start["hookSpecificOutput"]["additionalContext"])
@@ -1599,6 +1599,192 @@ class GoalGuardTests(unittest.TestCase):
         self.assertIn("recent_edits: src/Security.cs", msg)
         self.assertNotIn("customer-secret-email", msg)
         self.assertNotIn(fake_hf, msg)
+
+    def test_v24_stdin_tty_does_not_hang(self) -> None:
+        import importlib.util
+        import io
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location("goal_guard_mod", SCRIPT_PATH)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        class FakeTtyStdin:
+            def isatty(self) -> bool:
+                return True
+
+            @property
+            def buffer(self) -> Any:
+                raise AssertionError("Must never call stdin.buffer.read() when stdin.isatty() is True!")
+
+        fake_stdout = io.BytesIO()
+        fake_stdout_wrapper = mock.MagicMock()
+        fake_stdout_wrapper.buffer = fake_stdout
+
+        with mock.patch.object(sys, "stdin", FakeTtyStdin()), mock.patch.object(sys, "stdout", fake_stdout_wrapper):
+            rc = mod.run_hook_mode()
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(fake_stdout.getvalue().decode("utf-8")), {})
+
+    def test_v24_session_start_skips_resume_source(self) -> None:
+        self._init_active_goal()
+        for payload in (
+            {"hook_event_name": "SessionStart", "session_id": "cc-res-1", "cwd": str(self.workspace), "source": "resume"},
+            {"hook_event_name": "SessionStart", "session_id": "gem-res-1", "cwd": str(self.workspace), "timestamp": "2026-12-15T00:00:00Z", "source": "resume"},
+            {"hookEventName": "SessionStart", "conversationId": "agy-res-1", "cwd": str(self.workspace), "source": "resume"},
+        ):
+            self.assertEqual(self._run_hook(payload), {})
+
+    def test_v24_stop_verify_timeout_kills_process_tree(self) -> None:
+        sleep_cmd = f'"{sys.executable}" -c "import time; time.sleep(30)"'
+        self._init_active_goal("--verify", sleep_cmd)
+        self.assertEqual(self._run_cli("pass-slice", "--workspace", str(self.workspace), "--id", "S1").returncode, 0)
+        self.assertEqual(self._run_cli("config", "--set", "verifyTimeoutSeconds=1").returncode, 0)
+        # Note: minimum enforced verify_timeout in handle_stop is 5s; override directly via module helper for fast unit test
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("goal_guard_mod2", SCRIPT_PATH)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        timed_out, rc, _ = mod.run_verify_command(sleep_cmd, self.workspace, timeout_sec=1)
+        self.assertTrue(timed_out)
+        self.assertEqual(rc, -1)
+
+    def test_v24_hook_error_log_rotates_above_256kb(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("goal_guard_mod3", SCRIPT_PATH)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        log_path = self.plugin_data / "hook-errors.log"
+        log_path.write_bytes(b"x" * 270_000)
+        old_env = os.environ.get("PLUGIN_DATA")
+        os.environ["PLUGIN_DATA"] = str(self.plugin_data)
+        try:
+            mod.log_hook_error("claude", "PreToolUse", RuntimeError("boom"))
+        finally:
+            if old_env is None:
+                os.environ.pop("PLUGIN_DATA", None)
+            else:
+                os.environ["PLUGIN_DATA"] = old_env
+
+        rotated = self.plugin_data / "hook-errors.log.1"
+        self.assertTrue(rotated.is_file())
+        self.assertGreaterEqual(rotated.stat().st_size, 270_000)
+        self.assertLess(log_path.stat().st_size, 1024)
+        self.assertIn("RuntimeError: boom", log_path.read_text(encoding="utf-8"))
+
+    def test_v24_redact_strips_persisted_output_and_system_reminder(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("goal_guard_mod4", SCRIPT_PATH)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        cleaned = mod.redact_text_for_state(
+            "Keep this <persisted-output>huge temp dump</persisted-output> and <system-reminder>internal prompt</system-reminder> end."
+        )
+        self.assertIn("Keep this", cleaned)
+        self.assertIn("end.", cleaned)
+        self.assertNotIn("huge temp dump", cleaned)
+        self.assertNotIn("internal prompt", cleaned)
+
+        unclosed = mod.redact_text_for_state("Safe prefix <system-reminder>unclosed leak tail")
+        self.assertIn("Safe prefix", unclosed)
+        self.assertNotIn("unclosed leak tail", unclosed)
+
+    def test_v24_pretool_read_file_context_hint_injects_once_and_never_blocks(self) -> None:
+        import sqlite3
+
+        db_path = self.root / "knowledge.sqlite"
+        conn = sqlite3.connect(str(db_path))
+        conn.execute(
+            """
+            CREATE TABLE agent_memories (
+                rid INTEGER PRIMARY KEY,
+                id TEXT NOT NULL UNIQUE,
+                project TEXT NOT NULL,
+                category TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                expires_at TEXT,
+                valid_to TEXT,
+                superseded_by TEXT,
+                related_files TEXT,
+                fact TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO agent_memories (id, project, category, created_at, updated_at, expires_at, valid_to, superseded_by, related_files, fact)
+            VALUES ('mem:g1', 'app', 'gotcha', '2026-12-15T00:00:00.000Z', '2026-12-15T00:00:00.000Z', NULL, NULL, NULL, 'src/Storage/KnowledgeDb.cs', 'Always keep body_md as the last column in knowledge_docs.')
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        env = os.environ.copy()
+        env["PLUGIN_DATA"] = str(self.plugin_data)
+        env["KNOWLEDGE_MCP_DB"] = str(db_path)
+
+        payload = {
+            "hook_event_name": "PreToolUse",
+            "session_id": "cc-read-1",
+            "cwd": str(self.workspace),
+            "tool_name": "Read",
+            "tool_input": {"file_path": str(self.workspace / "src" / "Storage" / "KnowledgeDb.cs")},
+        }
+        proc1 = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH)],
+            input=json.dumps(payload).encode("utf-8"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(proc1.returncode, 0, msg=proc1.stderr.decode("utf-8", "replace"))
+        resp1 = json.loads(proc1.stdout.decode("utf-8"))
+        out1 = resp1.get("hookSpecificOutput", {})
+        self.assertNotIn("permissionDecision", out1)
+        hint = out1.get("additionalContext", "")
+        self.assertIn("knowledgedb.cs", hint.lower())
+        self.assertIn("body_md", hint)
+        self.assertLessEqual(len(hint.encode("utf-8")), 300)
+
+        # Second read of same file in same session is deduplicated ({})
+        proc2 = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH)],
+            input=json.dumps(payload).encode("utf-8"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(json.loads(proc2.stdout.decode("utf-8")), {})
+
+        # Missing DB fails open silently
+        env["KNOWLEDGE_MCP_DB"] = str(self.root / "missing.sqlite")
+        payload_missing = dict(payload, session_id="cc-read-missing")
+        proc3 = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH)],
+            input=json.dumps(payload_missing).encode("utf-8"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(json.loads(proc3.stdout.decode("utf-8")), {})
 
 
 if __name__ == "__main__":

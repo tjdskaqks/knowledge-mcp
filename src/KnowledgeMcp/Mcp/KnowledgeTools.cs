@@ -17,7 +17,9 @@ public sealed record KnowledgeItemResult(
     string? BodyMd = null,
     IReadOnlyList<string>? Headings = null,
     IReadOnlyList<string>? LinkedIds = null,
-    string? Message = null);
+    string? Message = null,
+    IReadOnlyList<string>? Backlinks = null,
+    IReadOnlyList<KnowledgeItemResult>? Items = null);
 
 public sealed record AddedNoteResult(
     string Id,
@@ -35,32 +37,50 @@ public sealed class KnowledgeTools(
     public const int MaxItemBodyLength = 32_000;
     public const int MinItemBodyLength = 500;
     public const int CompactSummaryMaxLength = 120;
+    public const int MaxBatchIds = 10;
 
     [McpServerTool(Name = "search_tech_radar", ReadOnly = true, Idempotent = true, OpenWorld = false)]
-    [Description("Hybrid FTS5 + sqlite-vec (RRF) search over the local knowledge DB. Returns compact IDs, <=240-char summaries, estTokens, and section headings preview (no full body). Pass detail='compact' for minimal index rows. Use get_item(id, section?) only for needed items. Supports English, Korean, and code queries.")]
+    [Description("Hybrid Dual-FTS5 + SIMD vector (RRF) search over the local knowledge DB. Returns compact IDs, <=240-char summaries, estTokens, and headings preview (no full body). Pass queries[] (up to 5) to fuse multiple search angles in one round-trip, or detail='compact' for minimal rows. Use get_item(id|ids, section?, query?) for needed items.")]
     public async Task<IReadOnlyList<KnowledgeSummary>> SearchTechRadar(
-        [Description("Search keywords or semantic query (English, Korean, or package/symbol names)")] string query,
+        [Description("Search keywords or semantic query (English, Korean, or package/symbol names; may be empty when queries is passed)")] string query = "",
         [Description("Optional filter: trend | hn | release | skill | note")] string? kind = null,
         [Description("Max results to return (default 5, max 10)")] int limit = 5,
         [Description("Optional detail level: standard (default) | compact (120-char summary, omits headings & tags)")] string detail = "standard",
+        [Description("Optional array of up to 5 queries fused via RRF in a single round-trip")] string[]? queries = null,
         CancellationToken ct = default)
     {
         var validatedKind = KnowledgeRepository.NormalizeAndValidateKind(kind);
         var isCompact = ParseCompactDetail(detail);
         var clamped = Math.Clamp(limit, 1, 10);
 
+        var cleanedQueries = NormalizeQueries(query, queries);
+        if (cleanedQueries.Length == 0)
+        {
+            return [];
+        }
+
         IReadOnlyList<KnowledgeSummary> results;
         if (cache is null)
         {
-            results = await ExecuteSearchAsync(query, validatedKind, clamped, ct);
+            results = cleanedQueries.Length == 1
+                ? await ExecuteSearchAsync(cleanedQueries[0], validatedKind, clamped, ct)
+                : await ExecuteMultiSearchAsync(cleanedQueries, validatedKind, clamped, ct);
         }
         else
         {
-            var cacheKey = $"search:{TextFormatting.CollapseWhitespace(query).ToLowerInvariant()}|{validatedKind ?? "*"}|{clamped}|{(embeddingProvider is not null && repository.VectorEnabled ? 1 : 0)}";
-            results = await cache.GetOrAddAsync(cacheKey, token => ExecuteSearchAsync(query, validatedKind, clamped, token), ct);
+            var vecFlag = embeddingProvider is not null && repository.VectorEnabled ? 1 : 0;
+            var cacheKey = cleanedQueries.Length == 1
+                ? $"search:{cleanedQueries[0].ToLowerInvariant()}|{validatedKind ?? "*"}|{clamped}|{vecFlag}"
+                : $"msearch:{string.Join('\u001F', cleanedQueries.Select(static q => q.ToLowerInvariant()))}|{validatedKind ?? "*"}|{clamped}|{vecFlag}";
+            results = await cache.GetOrAddAsync(
+                cacheKey,
+                token => cleanedQueries.Length == 1
+                    ? ExecuteSearchAsync(cleanedQueries[0], validatedKind, clamped, token)
+                    : ExecuteMultiSearchAsync(cleanedQueries, validatedKind, clamped, token),
+                ct);
         }
 
-        return isCompact ? ProjectCompact(results) : results;
+        return isCompact ? ProjectCompact(results, cache) : results;
     }
 
     private Task<IReadOnlyList<KnowledgeSummary>> ExecuteSearchAsync(
@@ -82,14 +102,63 @@ public sealed class KnowledgeTools(
         return repository.SearchAsync(query, validatedKind, clamped, ct);
     }
 
+    private Task<IReadOnlyList<KnowledgeSummary>> ExecuteMultiSearchAsync(
+        string[] queries,
+        string? validatedKind,
+        int clamped,
+        CancellationToken ct)
+    {
+        Func<string, CancellationToken, Task<float[]>>? embedFn = embeddingProvider is not null && repository.VectorEnabled
+            ? (q, token) => embeddingProvider.EmbedQueryAsync(q, token)
+            : null;
+        return repository.SearchMultiQueryAsync(queries, embedFn, validatedKind, clamped, ct);
+    }
+
     [McpServerTool(Name = "get_item", ReadOnly = true, Idempotent = true, OpenWorld = false)]
-    [Description("Fetch markdown body (capped at max_chars, default 32,000), headings TOC, [[wikilink]] references, tags, and source URL for a document ID. Pass section to extract a specific ##/### section, or pass query to extract only the highest-scoring matching excerpts and cut token usage.")]
+    [Description("Fetch markdown body (capped at max_chars, default 32,000), headings TOC, outgoing [[wikilink]] linkedIds, incoming backlinks, tags, and source URL for one document (id) or up to 10 documents in one round-trip (comma-separated ids). Supports section, query focus excerpts, and 1-based from_line/line_count slicing.")]
     public async Task<KnowledgeItemResult> GetItem(
-        [Description("Document ID (e.g. hn:123456, gh:owner/repo, rel:owner/repo@v1.0, note:slug)")] string id,
+        [Description("Document ID (e.g. hn:123456, gh:owner/repo, rel:owner/repo@v1.0, note:slug; omit when passing ids)")] string id = "",
         [Description("Optional markdown heading (##/###) to extract (e.g. 'Breaking Changes'). Omit for full body.")] string? section = null,
         [Description("Optional body char budget clamped to [500, 32000] (default 32000)")] int max_chars = MaxItemBodyLength,
         [Description("Optional focus query to extract only matching heading-aware excerpts within max_chars (Context-Mode style token reduction)")] string? query = null,
+        [Description("Optional comma- or newline-separated list of up to 10 document IDs to fetch in one round-trip sharing max_chars")] string? ids = null,
+        [Description("Optional 1-based start line for line-range slicing")] int? from_line = null,
+        [Description("Optional number of lines to return when slicing by line range")] int? line_count = null,
         CancellationToken ct = default)
+    {
+        var clampedMaxChars = Math.Clamp(max_chars, MinItemBodyLength, MaxItemBodyLength);
+
+        if (!string.IsNullOrWhiteSpace(ids))
+        {
+            return await GetItemsBatchAsync(ids, section, clampedMaxChars, query, from_line, line_count, ct);
+        }
+
+        var trimmedId = id?.Trim() ?? string.Empty;
+        if (string.IsNullOrEmpty(trimmedId))
+        {
+            return new KnowledgeItemResult(Found: false, Id: string.Empty, Message: "Provide either 'id' or comma-separated 'ids'.");
+        }
+
+        if (cache is null)
+        {
+            return await LoadSingleItemAsync(trimmedId, section, clampedMaxChars, query, from_line, line_count, ct);
+        }
+
+        var cacheKey = $"item:{trimmedId}|{section?.Trim().ToLowerInvariant() ?? ""}|{clampedMaxChars}|{TextFormatting.CollapseWhitespace(query).ToLowerInvariant()}|{from_line?.ToString() ?? ""}|{line_count?.ToString() ?? ""}";
+        return await cache.GetOrAddAsync(
+            cacheKey,
+            token => LoadSingleItemAsync(trimmedId, section, clampedMaxChars, query, from_line, line_count, token),
+            ct);
+    }
+
+    private async Task<KnowledgeItemResult> LoadSingleItemAsync(
+        string id,
+        string? section,
+        int clampedMaxChars,
+        string? query,
+        int? fromLine,
+        int? lineCount,
+        CancellationToken ct)
     {
         var doc = await repository.GetByIdAsync(id, ct);
         if (doc is null)
@@ -97,9 +166,66 @@ public sealed class KnowledgeTools(
             return new KnowledgeItemResult(Found: false, Id: id, Message: $"Not found: {id}");
         }
 
-        var clampedMaxChars = Math.Clamp(max_chars, MinItemBodyLength, MaxItemBodyLength);
-        var headings = TextFormatting.ExtractHeadings(doc.BodyMd);
-        var links = TextFormatting.ExtractWikiLinks(doc.BodyMd);
+        var backlinks = await repository.GetBacklinksAsync(doc.Id, limit: 20, ct);
+        return BuildItemResult(doc, backlinks, section, clampedMaxChars, query, fromLine, lineCount, cache);
+    }
+
+    private async Task<KnowledgeItemResult> GetItemsBatchAsync(
+        string rawIds,
+        string? section,
+        int totalMaxChars,
+        string? query,
+        int? fromLine,
+        int? lineCount,
+        CancellationToken ct)
+    {
+        var parsedIds = rawIds
+            .Split([',', '\n', '\r', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Distinct(StringComparer.Ordinal)
+            .Take(MaxBatchIds)
+            .ToArray();
+
+        if (parsedIds.Length == 0)
+        {
+            return new KnowledgeItemResult(Found: false, Id: "batch", Message: "No valid IDs provided in 'ids'.");
+        }
+
+        var foundMap = await repository.GetByIdsAsync(parsedIds, ct);
+        var foundCount = foundMap.Count;
+        var perItemBudget = Math.Max(MinItemBodyLength, totalMaxChars / Math.Max(1, foundCount));
+        var items = new List<KnowledgeItemResult>(parsedIds.Length);
+
+        foreach (var reqId in parsedIds)
+        {
+            if (foundMap.TryGetValue(reqId, out var doc))
+            {
+                var backlinks = await repository.GetBacklinksAsync(doc.Id, limit: 20, ct);
+                items.Add(BuildItemResult(doc, backlinks, section, perItemBudget, query, fromLine, lineCount, cache));
+            }
+            else
+            {
+                items.Add(new KnowledgeItemResult(Found: false, Id: reqId, Message: $"Not found: {reqId}"));
+            }
+        }
+
+        return new KnowledgeItemResult(
+            Found: foundCount > 0,
+            Id: "batch",
+            Message: $"Batch fetched {foundCount}/{parsedIds.Length} documents (per-doc budget {perItemBudget:N0} chars).",
+            Items: items);
+    }
+
+    private static KnowledgeItemResult BuildItemResult(
+        KnowledgeDocument doc,
+        IReadOnlyList<string> backlinks,
+        string? section,
+        int clampedMaxChars,
+        string? query,
+        int? fromLine,
+        int? lineCount,
+        ReadCache? readCache)
+    {
+        var (headings, links) = TextFormatting.ExtractHeadingsAndWikiLinks(doc.BodyMd);
         string? rawBody;
         string? message = null;
 
@@ -115,6 +241,21 @@ public sealed class KnowledgeTools(
         else
         {
             rawBody = doc.BodyMd;
+        }
+
+        if (rawBody is not null && (fromLine.HasValue || lineCount.HasValue))
+        {
+            var start = Math.Max(1, fromLine ?? 1);
+            var count = Math.Clamp(lineCount ?? 120, 1, 2000);
+            var sliced = TextFormatting.SliceLines(rawBody, start, count);
+            if (sliced is not null)
+            {
+                rawBody = sliced;
+            }
+            else
+            {
+                message = $"Requested line range ({start}, {count}) is beyond document length.";
+            }
         }
 
         if (rawBody is not null && !string.IsNullOrWhiteSpace(query))
@@ -134,6 +275,11 @@ public sealed class KnowledgeTools(
             ? rawBody
             : string.Concat(rawBody.AsSpan(0, clampedMaxChars), $"\n\n...[truncated: exceeded {clampedMaxChars:N0} chars]");
 
+        if (bodyMd is not null && doc.BodyMd.Length > bodyMd.Length)
+        {
+            readCache?.RecordCharsSaved(doc.BodyMd.Length - bodyMd.Length);
+        }
+
         return new KnowledgeItemResult(
             Found: true,
             Id: doc.Id,
@@ -145,7 +291,8 @@ public sealed class KnowledgeTools(
             BodyMd: bodyMd,
             Headings: headings,
             LinkedIds: links.Count > 0 ? links : null,
-            Message: message);
+            Message: message,
+            Backlinks: backlinks.Count > 0 ? backlinks : null);
     }
 
     [McpServerTool(Name = "get_recent", ReadOnly = true, Idempotent = true, OpenWorld = false)]
@@ -173,7 +320,7 @@ public sealed class KnowledgeTools(
             results = await cache.GetOrAddAsync(cacheKey, token => repository.GetRecentAsync(validatedKind, clampedDays, clampedLimit, token), ct);
         }
 
-        return isCompact ? ProjectCompact(results) : results;
+        return isCompact ? ProjectCompact(results, cache) : results;
     }
 
     [McpServerTool(Name = "get_architecture_note", ReadOnly = true, Idempotent = true, OpenWorld = false)]
@@ -198,10 +345,47 @@ public sealed class KnowledgeTools(
             results = await cache.GetOrAddAsync(cacheKey, token => ExecuteArchitectureNoteAsync(topic, clamped, token), ct);
         }
 
-        return isCompact ? ProjectCompact(results) : results;
+        return isCompact ? ProjectCompact(results, cache) : results;
     }
 
-    private static bool ParseCompactDetail(string? detail)
+    internal static string[] NormalizeQueries(string? primaryQuery, string[]? extraQueries)
+    {
+        var list = new List<string>(5);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        if (extraQueries is { Length: > 0 })
+        {
+            foreach (var raw in extraQueries)
+            {
+                var q = TextFormatting.CollapseWhitespace(raw);
+                if (!string.IsNullOrEmpty(q) && seen.Add(q))
+                {
+                    list.Add(q);
+                    if (list.Count >= 5)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (list.Count < 5 && !string.IsNullOrWhiteSpace(primaryQuery))
+        {
+            var q = TextFormatting.CollapseWhitespace(primaryQuery);
+            if (!string.IsNullOrEmpty(q) && seen.Add(q))
+            {
+                list.Insert(0, q);
+                if (list.Count > 5)
+                {
+                    list.RemoveAt(5);
+                }
+            }
+        }
+
+        return [.. list];
+    }
+
+    internal static bool ParseCompactDetail(string? detail)
     {
         if (string.IsNullOrWhiteSpace(detail) || string.Equals(detail.Trim(), "standard", StringComparison.OrdinalIgnoreCase))
         {
@@ -216,25 +400,37 @@ public sealed class KnowledgeTools(
         throw new ArgumentException($"Invalid detail '{detail}'. Expected 'standard' or 'compact'.", nameof(detail));
     }
 
-    private static IReadOnlyList<KnowledgeSummary> ProjectCompact(IReadOnlyList<KnowledgeSummary> items)
+    private static IReadOnlyList<KnowledgeSummary> ProjectCompact(IReadOnlyList<KnowledgeSummary> items, ReadCache? readCache)
     {
         if (items.Count == 0)
         {
             return items;
         }
 
+        long saved = 0;
         var compact = new KnowledgeSummary[items.Count];
         for (var i = 0; i < items.Count; i++)
         {
             var item = items[i];
+            var shortSummary = TextFormatting.NormalizeSummary(item.OneLineSummary, item.Title, CompactSummaryMaxLength);
+            saved += Math.Max(0, item.OneLineSummary.Length - shortSummary.Length) + item.Tags.Length;
+            if (item.Headings is { Count: > 0 })
+            {
+                foreach (var h in item.Headings)
+                {
+                    saved += h.Length + 3;
+                }
+            }
+
             compact[i] = item with
             {
-                OneLineSummary = TextFormatting.NormalizeSummary(item.OneLineSummary, item.Title, CompactSummaryMaxLength),
+                OneLineSummary = shortSummary,
                 Tags = string.Empty,
                 Headings = null
             };
         }
 
+        readCache?.RecordCharsSaved(saved);
         return compact;
     }
 
@@ -259,7 +455,7 @@ public sealed class KnowledgeTools(
     }
 
     [McpServerTool(Name = "add_note", Idempotent = true, Destructive = false, OpenWorld = false)]
-    [Description("Persist a long-form markdown ADR or troubleshooting note (kind='note') with a deterministic slug ID and update its local vector index. Supports [[id]] wikilinks.")]
+    [Description("Persist a long-form markdown ADR or troubleshooting note (kind='note') with a deterministic slug ID and update its local vector and backlink index. Supports [[id]] wikilinks.")]
     public async Task<AddedNoteResult> AddNote(
         [Description("Note title (used to generate deterministic note:<slug> ID)")] string title,
         [Description("Markdown body content (supports ##/### headings and [[id]] wikilinks)")] string body_md,

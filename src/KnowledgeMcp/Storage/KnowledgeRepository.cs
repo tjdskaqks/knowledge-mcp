@@ -8,8 +8,9 @@ namespace KnowledgeMcp.Storage;
 
 public sealed class KnowledgeRepository(KnowledgeDb db)
 {
+    public const int MaxQueryTerms = 32;
     private const string IsoUtcFormat = "yyyy-MM-dd'T'HH:mm:ss.fff'Z'";
-    private const double PersonalNoteBoost = 0.0005;
+    private const double PersonalNoteBoost = 0.0006;
     private const string SummarySelectColumns =
         "d.id, d.kind, d.title, d.published_at, d.one_line_summary, d.tags, d.est_tokens, d.headings_preview";
 
@@ -43,8 +44,8 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
 
     public async Task<int> UpsertBatchAsync(IEnumerable<KnowledgeDocument> docs, CancellationToken ct = default)
     {
-        await using var connection = db.OpenConnection();
-        await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(ct);
+        await using var connection = db.OpenConnection(loadVec: false);
+        await using var transaction = connection.BeginTransaction(deferred: false);
 
         await using var cmd = connection.CreateCommand();
         cmd.Transaction = transaction;
@@ -80,9 +81,37 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
         var pEstTokens = cmd.Parameters.Add("$estTokens", SqliteType.Integer);
         var pHeadingsPreview = cmd.Parameters.Add("$headingsPreview", SqliteType.Text);
 
+        await using var hashCmd = connection.CreateCommand();
+        hashCmd.Transaction = transaction;
+        hashCmd.CommandText = """
+            INSERT INTO doc_content_hashes (doc_id, content_hash)
+            VALUES ($id, $hash)
+            ON CONFLICT(doc_id) DO UPDATE SET content_hash = excluded.content_hash;
+            """;
+        var pHashId = hashCmd.Parameters.Add("$id", SqliteType.Text);
+        var pHashVal = hashCmd.Parameters.Add("$hash", SqliteType.Text);
+
+        await using var delLinksCmd = connection.CreateCommand();
+        delLinksCmd.Transaction = transaction;
+        delLinksCmd.CommandText = "DELETE FROM doc_links WHERE src_id = $src;";
+        var pDelSrc = delLinksCmd.Parameters.Add("$src", SqliteType.Text);
+
+        await using var insLinkCmd = connection.CreateCommand();
+        insLinkCmd.Transaction = transaction;
+        insLinkCmd.CommandText = "INSERT OR IGNORE INTO doc_links (src_id, dst_id) VALUES ($src, $dst);";
+        var pInsSrc = insLinkCmd.Parameters.Add("$src", SqliteType.Text);
+        var pInsDst = insLinkCmd.Parameters.Add("$dst", SqliteType.Text);
+
         var count = 0;
         foreach (var doc in docs)
         {
+            var (headings, wikiLinks) = TextFormatting.ExtractHeadingsAndWikiLinks(doc.BodyMd);
+            var headingsPreview = headings.Count == 0
+                ? null
+                : headings.Count <= 6
+                    ? string.Join(TextFormatting.HeadingsSeparator, headings)
+                    : string.Join(TextFormatting.HeadingsSeparator, headings.Take(6));
+
             pId.Value = doc.Id;
             pKind.Value = doc.Kind;
             pTitle.Value = doc.Title;
@@ -93,9 +122,29 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
             pBodyMd.Value = doc.BodyMd;
             pCollectedAt.Value = FormatUtc(doc.CollectedAt);
             pEstTokens.Value = TextFormatting.EstimateTokens(doc.BodyMd);
-            pHeadingsPreview.Value = (object?)TextFormatting.BuildHeadingsPreview(doc.BodyMd) ?? DBNull.Value;
+            pHeadingsPreview.Value = (object?)headingsPreview ?? DBNull.Value;
 
             await cmd.ExecuteNonQueryAsync(ct);
+
+            pHashId.Value = doc.Id;
+            pHashVal.Value = TextFormatting.ComputeContentHash(doc.Title, doc.Tags, doc.BodyMd);
+            await hashCmd.ExecuteNonQueryAsync(ct);
+
+            pDelSrc.Value = doc.Id;
+            await delLinksCmd.ExecuteNonQueryAsync(ct);
+
+            foreach (var dst in wikiLinks)
+            {
+                if (string.Equals(doc.Id, dst, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                pInsSrc.Value = doc.Id;
+                pInsDst.Value = dst;
+                await insLinkCmd.ExecuteNonQueryAsync(ct);
+            }
+
             count++;
         }
 
@@ -115,8 +164,8 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
             return 0;
         }
 
-        await using var connection = db.OpenConnection();
-        await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(ct);
+        await using var connection = db.OpenConnection(loadVec: true);
+        await using var transaction = connection.BeginTransaction(deferred: false);
 
         await using var lookupCmd = connection.CreateCommand();
         lookupCmd.Transaction = transaction;
@@ -176,9 +225,10 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
         bool onlyMissing,
         CancellationToken ct = default)
     {
-        await using var connection = db.OpenConnection();
+        var needsVec = onlyMissing && db.VectorEnabled;
+        await using var connection = db.OpenConnection(loadVec: needsVec);
         await using var cmd = connection.CreateCommand();
-        cmd.CommandText = onlyMissing && db.VectorEnabled
+        cmd.CommandText = needsVec
             ? """
               SELECT d.id, d.kind, d.title, d.source_url, d.published_at, d.one_line_summary, d.tags, d.body_md, d.collected_at
               FROM knowledge_docs d
@@ -209,7 +259,7 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
             return 0;
         }
 
-        await using var connection = db.OpenConnection();
+        await using var connection = db.OpenConnection(loadVec: true);
         await using var cmd = connection.CreateCommand();
         cmd.CommandText = "SELECT COUNT(*) FROM knowledge_vec;";
         var result = await cmd.ExecuteScalarAsync(ct);
@@ -223,7 +273,7 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
             return null;
         }
 
-        await using var connection = db.OpenConnection();
+        await using var connection = db.OpenConnection(loadVec: false);
         await using var cmd = connection.CreateCommand();
         cmd.CommandText = """
             SELECT id, kind, title, source_url, published_at, one_line_summary, tags, body_md, collected_at
@@ -235,6 +285,154 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
 
         await using var reader = await cmd.ExecuteReaderAsync(ct);
         return await reader.ReadAsync(ct) ? ReadDocument(reader) : null;
+    }
+
+    public async Task<IReadOnlyDictionary<string, KnowledgeDocument>> GetByIdsAsync(
+        IReadOnlyList<string> ids,
+        CancellationToken ct = default)
+    {
+        if (ids.Count == 0)
+        {
+            return new Dictionary<string, KnowledgeDocument>(StringComparer.Ordinal);
+        }
+
+        var distinct = new List<string>(ids.Count);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var raw in ids)
+        {
+            var trimmed = raw?.Trim();
+            if (!string.IsNullOrEmpty(trimmed) && seen.Add(trimmed))
+            {
+                distinct.Add(trimmed);
+            }
+        }
+
+        if (distinct.Count == 0)
+        {
+            return new Dictionary<string, KnowledgeDocument>(StringComparer.Ordinal);
+        }
+
+        await using var connection = db.OpenConnection(loadVec: false);
+        await using var cmd = connection.CreateCommand();
+        var sb = new StringBuilder("""
+            SELECT id, kind, title, source_url, published_at, one_line_summary, tags, body_md, collected_at
+            FROM knowledge_docs
+            WHERE id IN (
+            """);
+        for (var i = 0; i < distinct.Count; i++)
+        {
+            if (i > 0)
+            {
+                sb.Append(", ");
+            }
+
+            var pName = $"$id{i}";
+            sb.Append(pName);
+            cmd.Parameters.AddWithValue(pName, distinct[i]);
+        }
+
+        sb.Append(");");
+        cmd.CommandText = sb.ToString();
+
+        var results = new Dictionary<string, KnowledgeDocument>(distinct.Count, StringComparer.Ordinal);
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            var doc = ReadDocument(reader);
+            results[doc.Id] = doc;
+        }
+
+        return results;
+    }
+
+    public async Task<IReadOnlyList<string>> GetBacklinksAsync(
+        string docId,
+        int limit = 20,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(docId))
+        {
+            return [];
+        }
+
+        await using var connection = db.OpenConnection(loadVec: false);
+        await using var cmd = connection.CreateCommand();
+        cmd.CommandText = """
+            SELECT src_id
+            FROM doc_links
+            WHERE dst_id = $id
+            ORDER BY src_id ASC
+            LIMIT $limit;
+            """;
+        cmd.Parameters.AddWithValue("$id", docId.Trim());
+        cmd.Parameters.Add("$limit", SqliteType.Integer).Value = Math.Clamp(limit, 1, 50);
+
+        var list = new List<string>();
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            list.Add(reader.GetString(0));
+        }
+
+        return list;
+    }
+
+    public async Task<Dictionary<string, string>> GetContentHashesAsync(CancellationToken ct = default)
+    {
+        await using var connection = db.OpenConnection(loadVec: false);
+        await using var cmd = connection.CreateCommand();
+        cmd.CommandText = "SELECT doc_id, content_hash FROM doc_content_hashes;";
+
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            map[reader.GetString(0)] = reader.GetString(1);
+        }
+
+        return map;
+    }
+
+    public async Task<int> DeleteDocumentsByIdsAsync(IEnumerable<string> ids, CancellationToken ct = default)
+    {
+        var list = ids.Where(static s => !string.IsNullOrWhiteSpace(s)).Distinct(StringComparer.Ordinal).ToList();
+        if (list.Count == 0)
+        {
+            return 0;
+        }
+
+        await using var connection = db.OpenConnection(loadVec: db.VectorEnabled);
+        await using var transaction = connection.BeginTransaction(deferred: false);
+
+        await using var delVec = db.VectorEnabled ? connection.CreateCommand() : null;
+        SqliteParameter? pVecId = null;
+        if (delVec is not null)
+        {
+            delVec.Transaction = transaction;
+            delVec.CommandText = "DELETE FROM knowledge_vec WHERE doc_rowid IN (SELECT rowid FROM knowledge_docs WHERE id = $id);";
+            pVecId = delVec.Parameters.Add("$id", SqliteType.Text);
+        }
+
+        await using var delDoc = connection.CreateCommand();
+        delDoc.Transaction = transaction;
+        delDoc.CommandText = "DELETE FROM knowledge_docs WHERE id = $id;";
+        var pDocId = delDoc.Parameters.Add("$id", SqliteType.Text);
+
+        var deleted = 0;
+        foreach (var id in list)
+        {
+            if (delVec is not null && pVecId is not null)
+            {
+                pVecId.Value = id;
+                await delVec.ExecuteNonQueryAsync(ct);
+            }
+
+            pDocId.Value = id;
+            deleted += await delDoc.ExecuteNonQueryAsync(ct);
+        }
+
+        await transaction.CommitAsync(ct);
+        return deleted;
     }
 
     public Task<IReadOnlyList<KnowledgeSummary>> SearchAsync(
@@ -299,6 +497,9 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
 
         var candidateCount = Math.Max(limit * 3, 20);
         var lexicalTask = SearchLexicalInternalAsync(query, validatedKind, candidateCount, ct);
+        var preloadTask = db.VectorEnabled && embedQueryAsync is not null
+            ? db.VectorIndex.EnsureDocsLoadedAsync(ct)
+            : Task.CompletedTask;
         var embedTask = db.VectorEnabled && embedQueryAsync is not null
             ? embedQueryAsync(ct)
             : null;
@@ -310,6 +511,7 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
         }
 
         var queryVec = await embedTask;
+        await preloadTask;
         var vectorTask = queryVec is { Length: KnowledgeDb.EmbeddingDimensions }
             ? SearchVectorInternalAsync(queryVec, validatedKind, candidateCount, ct)
             : null;
@@ -337,9 +539,67 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
                 : null);
     }
 
+    public async Task<IReadOnlyList<KnowledgeSummary>> SearchMultiQueryAsync(
+        IReadOnlyList<string> queries,
+        Func<string, CancellationToken, Task<float[]>>? embedQueryAsync,
+        string? kind = null,
+        int limit = 5,
+        CancellationToken ct = default)
+    {
+        var validatedKind = NormalizeAndValidateKind(kind);
+        limit = Math.Clamp(limit, 1, 10);
+
+        var cleaned = queries
+            .Select(static q => TextFormatting.CollapseWhitespace(q))
+            .Where(static q => !string.IsNullOrEmpty(q))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(5)
+            .ToArray();
+
+        if (cleaned.Length == 0)
+        {
+            return [];
+        }
+
+        if (cleaned.Length == 1)
+        {
+            return embedQueryAsync is not null && db.VectorEnabled
+                ? await SearchHybridAsync(cleaned[0], token => embedQueryAsync(cleaned[0], token), validatedKind, limit, ct)
+                : await SearchAsync(cleaned[0], validatedKind, limit, ct);
+        }
+
+        var perQueryLimit = Math.Min(10, Math.Max(limit, 6));
+        var scores = new Dictionary<string, (KnowledgeSummary Item, double Score)>(StringComparer.Ordinal);
+        for (var qIdx = 0; qIdx < cleaned.Length; qIdx++)
+        {
+            var q = cleaned[qIdx];
+            var sub = embedQueryAsync is not null && db.VectorEnabled
+                ? await SearchHybridAsync(q, token => embedQueryAsync(q, token), validatedKind, perQueryLimit, ct)
+                : await SearchAsync(q, validatedKind, perQueryLimit, ct);
+
+            for (var r = 0; r < sub.Count; r++)
+            {
+                var item = sub[r];
+                var rrf = 1.0 / (RankFusion.DefaultK + r + 1);
+                scores[item.Id] = scores.TryGetValue(item.Id, out var existing)
+                    ? (existing.Item, existing.Score + rrf)
+                    : (item, rrf);
+            }
+        }
+
+        return
+        [
+            .. scores.Values
+                .OrderByDescending(static x => x.Score)
+                .ThenByDescending(static x => x.Item.PublishedAt, StringComparer.Ordinal)
+                .Take(limit)
+                .Select(static x => x.Item)
+        ];
+    }
+
     public async Task<IReadOnlyList<KnowledgeDocument>> GetAllNotesAsync(CancellationToken ct = default)
     {
-        await using var connection = db.OpenConnection();
+        await using var connection = db.OpenConnection(loadVec: false);
         await using var cmd = connection.CreateCommand();
         cmd.CommandText = """
             SELECT id, kind, title, source_url, published_at, one_line_summary, tags, body_md, collected_at
@@ -369,7 +629,7 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
         sinceDays = Math.Max(1, sinceDays);
         var threshold = FormatUtc(DateTimeOffset.UtcNow.AddDays(-sinceDays));
 
-        await using var connection = db.OpenConnection();
+        await using var connection = db.OpenConnection(loadVec: false);
         await using var cmd = connection.CreateCommand();
         var sql = new StringBuilder($"""
             SELECT {SummarySelectColumns}
@@ -387,7 +647,7 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
 
     public async Task<int> CountAsync(CancellationToken ct = default)
     {
-        await using var connection = db.OpenConnection();
+        await using var connection = db.OpenConnection(loadVec: false);
         await using var cmd = connection.CreateCommand();
         cmd.CommandText = "SELECT COUNT(*) FROM knowledge_docs;";
         var result = await cmd.ExecuteScalarAsync(ct);
@@ -396,7 +656,7 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
 
     public async Task<IReadOnlyDictionary<string, int>> CountByKindAsync(CancellationToken ct = default)
     {
-        await using var connection = db.OpenConnection();
+        await using var connection = db.OpenConnection(loadVec: false);
         await using var cmd = connection.CreateCommand();
         cmd.CommandText = "SELECT kind, COUNT(*) FROM knowledge_docs GROUP BY kind ORDER BY kind;";
 
@@ -413,6 +673,97 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
     internal static string FormatUtc(DateTimeOffset dt)
         => dt.ToUniversalTime().ToString(IsoUtcFormat, CultureInfo.InvariantCulture);
 
+    internal static string[] ParseQueryTerms(string query)
+    {
+        if (string.IsNullOrWhiteSpace(query))
+        {
+            return [];
+        }
+
+        var split = query.Trim()
+            .Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+        if (split.Length == 0)
+        {
+            return [];
+        }
+
+        var result = new List<string>(Math.Min(split.Length, MaxQueryTerms));
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var term in split)
+        {
+            if (seen.Add(term))
+            {
+                result.Add(term);
+                if (result.Count >= MaxQueryTerms)
+                {
+                    break;
+                }
+            }
+        }
+
+        return [.. result];
+    }
+
+    internal static string? BuildTokenizedFtsExpression(string[] terms, bool useOr = false)
+    {
+        var clauses = new List<string>(terms.Length);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var rawTerm in terms)
+        {
+            var start = -1;
+            for (var i = 0; i <= rawTerm.Length; i++)
+            {
+                var isTok = i < rawTerm.Length && IsIndexableTokenChar(rawTerm[i]);
+                if (isTok)
+                {
+                    if (start < 0)
+                    {
+                        start = i;
+                    }
+                }
+                else if (start >= 0)
+                {
+                    var sub = rawTerm[start..i];
+                    start = -1;
+                    if (seen.Add(sub))
+                    {
+                        var escaped = sub.Replace("\"", "\"\"", StringComparison.Ordinal);
+                        clauses.Add(sub.Length == 2 && ContainsCjk(sub)
+                            ? $"\"{escaped}\"*"
+                            : $"\"{escaped}\"");
+                        if (clauses.Count >= MaxQueryTerms)
+                        {
+                            return string.Join(useOr ? " OR " : " ", clauses);
+                        }
+                    }
+                }
+            }
+        }
+
+        return clauses.Count == 0 ? null : string.Join(useOr ? " OR " : " ", clauses);
+    }
+
+    private static bool IsIndexableTokenChar(char ch)
+        => char.IsLetterOrDigit(ch) || ch is '#' or '+';
+
+    private static bool ContainsCjk(string term)
+    {
+        foreach (var ch in term)
+        {
+            if (ch is (>= '\uAC00' and <= '\uD7A3')
+                or (>= '\u3130' and <= '\u318F')
+                or (>= '\u4E00' and <= '\u9FFF')
+                or (>= '\u3040' and <= '\u30FF'))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private async Task<IReadOnlyList<KnowledgeSummary>> SearchLexicalInternalAsync(
         string query,
         string? kind,
@@ -420,77 +771,189 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
         CancellationToken ct)
     {
         var validatedKind = NormalizeAndValidateKind(kind);
-        if (string.IsNullOrWhiteSpace(query))
-        {
-            return [];
-        }
-
-        var terms = query.Trim()
-            .Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-
+        var terms = ParseQueryTerms(query);
         if (terms.Length == 0)
         {
             return [];
         }
 
-        var longTerms = terms.Where(static t => t.Length >= 3).ToArray();
-        var shortTerms = terms.Where(static t => t.Length < 3).ToArray();
+        var innerLimit = validatedKind is null ? limit : Math.Max(limit * 6, 60);
+        await using var connection = db.OpenConnection(loadVec: false);
 
-        await using var connection = db.OpenConnection();
+        // Stage 1: Fast tokenized Dual-FTS5 (unicode61 tokenchars '#+', prefix='2') strict AND
+        var tokAndExpr = BuildTokenizedFtsExpression(terms, useOr: false);
+        IReadOnlyList<KnowledgeSummary> results = tokAndExpr is not null
+            ? await QueryTokenizedFtsAsync(connection, tokAndExpr, validatedKind, innerLimit, limit, ct)
+            : [];
+
+        // Stage 2: Supplement/fallback with trigram FTS5 for >=3-char mid-word compound substrings (e.g. Korean compounds)
+        var allLong = terms.All(static t => t.Length >= 3);
+        if (results.Count < limit && allLong)
+        {
+            var trigramHits = await QueryTrigramFtsAsync(connection, BuildFtsPhraseExpression(terms), validatedKind, innerLimit, limit, ct);
+            results = MergeUniqueSummaries(results, trigramHits, limit);
+        }
+
+        // Stage 3: Relaxed OR fallback when strict AND returns 0 for multi-term queries (qmd#976 / doobidoo#1327)
+        if (results.Count == 0 && terms.Length >= 2)
+        {
+            var tokOrExpr = BuildTokenizedFtsExpression(terms, useOr: true);
+            if (tokOrExpr is not null)
+            {
+                results = await QueryTokenizedFtsAsync(connection, tokOrExpr, validatedKind, innerLimit, limit, ct);
+            }
+        }
+
+        // Stage 4: Parameterized LIKE fallback only when still empty and single <=2-char or 1-char substring search
+        if (results.Count == 0 && (terms.Length == 1 && terms[0].Length <= 2 || terms.Any(static t => t.Length == 1)))
+        {
+            results = await QueryLikeFallbackAsync(connection, terms, validatedKind, limit, ct);
+        }
+
+        return results;
+    }
+
+    private static async Task<IReadOnlyList<KnowledgeSummary>> QueryTokenizedFtsAsync(
+        SqliteConnection connection,
+        string ftsExpr,
+        string? validatedKind,
+        int innerLimit,
+        int limit,
+        CancellationToken ct)
+    {
         await using var cmd = connection.CreateCommand();
-
-        if (shortTerms.Length == 0)
-        {
-            var ftsExpr = BuildFtsPhraseExpression(longTerms);
-            var sql = new StringBuilder($"""
-                SELECT {SummarySelectColumns}
-                FROM knowledge_fts f
-                JOIN knowledge_docs d ON d.rowid = f.rowid
-                WHERE knowledge_fts MATCH $fts
-                """);
-
-            cmd.Parameters.AddWithValue("$fts", ftsExpr);
-            AppendKindFilter(sql, cmd, validatedKind);
-            sql.Append("\nORDER BY bm25(knowledge_fts), d.published_at DESC\nLIMIT $limit;");
-            cmd.Parameters.Add("$limit", SqliteType.Integer).Value = limit;
-            cmd.CommandText = sql.ToString();
-        }
-        else
-        {
-            var sql = new StringBuilder($"""
-                SELECT {SummarySelectColumns}
-                FROM knowledge_docs d
-                WHERE 1 = 1
-                """);
-
-            if (longTerms.Length > 0)
-            {
-                sql.Append("\nAND d.rowid IN (SELECT rowid FROM knowledge_fts WHERE knowledge_fts MATCH $fts)");
-                cmd.Parameters.AddWithValue("$fts", BuildFtsPhraseExpression(longTerms));
-            }
-
-            for (var i = 0; i < shortTerms.Length; i++)
-            {
-                var paramName = $"$like{i}";
-                sql.Append($"""
-
-                    AND (
-                        d.title LIKE {paramName} ESCAPE '\'
-                        OR d.one_line_summary LIKE {paramName} ESCAPE '\'
-                        OR d.tags LIKE {paramName} ESCAPE '\'
-                        OR d.body_md LIKE {paramName} ESCAPE '\'
-                    )
-                    """);
-                cmd.Parameters.AddWithValue(paramName, $"%{EscapeLike(shortTerms[i])}%");
-            }
-
-            AppendKindFilter(sql, cmd, validatedKind);
-            sql.Append("\nORDER BY CASE WHEN d.title LIKE $like0 ESCAPE '\\' THEN 0 ELSE 1 END, d.published_at DESC\nLIMIT $limit;");
-            cmd.Parameters.Add("$limit", SqliteType.Integer).Value = limit;
-            cmd.CommandText = sql.ToString();
-        }
+        var sql = new StringBuilder($"""
+            SELECT {SummarySelectColumns}
+            FROM (
+                SELECT rowid, rank
+                FROM knowledge_fts_tok
+                WHERE knowledge_fts_tok MATCH $fts
+                ORDER BY rank
+                LIMIT $innerLimit
+            ) f
+            JOIN knowledge_docs d ON d.rowid = f.rowid
+            WHERE 1 = 1
+            """);
+        cmd.Parameters.AddWithValue("$fts", ftsExpr);
+        cmd.Parameters.Add("$innerLimit", SqliteType.Integer).Value = innerLimit;
+        AppendKindFilter(sql, cmd, validatedKind);
+        sql.Append("\nORDER BY f.rank, d.published_at DESC\nLIMIT $limit;");
+        cmd.Parameters.Add("$limit", SqliteType.Integer).Value = limit;
+        cmd.CommandText = sql.ToString();
 
         return await ReadSummariesAsync(cmd, ct);
+    }
+
+    private static async Task<IReadOnlyList<KnowledgeSummary>> QueryTrigramFtsAsync(
+        SqliteConnection connection,
+        string ftsExpr,
+        string? validatedKind,
+        int innerLimit,
+        int limit,
+        CancellationToken ct)
+    {
+        await using var cmd = connection.CreateCommand();
+        var sql = new StringBuilder($"""
+            SELECT {SummarySelectColumns}
+            FROM (
+                SELECT rowid, bm25(knowledge_fts) AS rank
+                FROM knowledge_fts
+                WHERE knowledge_fts MATCH $fts
+                ORDER BY rank
+                LIMIT $innerLimit
+            ) f
+            JOIN knowledge_docs d ON d.rowid = f.rowid
+            WHERE 1 = 1
+            """);
+        cmd.Parameters.AddWithValue("$fts", ftsExpr);
+        cmd.Parameters.Add("$innerLimit", SqliteType.Integer).Value = innerLimit;
+        AppendKindFilter(sql, cmd, validatedKind);
+        sql.Append("\nORDER BY f.rank, d.published_at DESC\nLIMIT $limit;");
+        cmd.Parameters.Add("$limit", SqliteType.Integer).Value = limit;
+        cmd.CommandText = sql.ToString();
+
+        return await ReadSummariesAsync(cmd, ct);
+    }
+
+    private static async Task<IReadOnlyList<KnowledgeSummary>> QueryLikeFallbackAsync(
+        SqliteConnection connection,
+        string[] terms,
+        string? validatedKind,
+        int limit,
+        CancellationToken ct)
+    {
+        await using var cmd = connection.CreateCommand();
+        var sql = new StringBuilder($"""
+            SELECT {SummarySelectColumns}
+            FROM knowledge_docs d
+            WHERE 1 = 1
+            """);
+
+        for (var i = 0; i < terms.Length; i++)
+        {
+            var paramName = $"$like{i}";
+            sql.Append($"""
+
+                AND (
+                    d.title LIKE {paramName} ESCAPE '\'
+                    OR d.one_line_summary LIKE {paramName} ESCAPE '\'
+                    OR d.tags LIKE {paramName} ESCAPE '\'
+                    OR d.body_md LIKE {paramName} ESCAPE '\'
+                )
+                """);
+            cmd.Parameters.AddWithValue(paramName, $"%{EscapeLike(terms[i])}%");
+        }
+
+        AppendKindFilter(sql, cmd, validatedKind);
+        sql.Append("\nORDER BY CASE WHEN d.title LIKE $like0 ESCAPE '\\' THEN 0 ELSE 1 END, d.published_at DESC\nLIMIT $limit;");
+        cmd.Parameters.Add("$limit", SqliteType.Integer).Value = limit;
+        cmd.CommandText = sql.ToString();
+
+        return await ReadSummariesAsync(cmd, ct);
+    }
+
+    private static IReadOnlyList<KnowledgeSummary> MergeUniqueSummaries(
+        IReadOnlyList<KnowledgeSummary> primary,
+        IReadOnlyList<KnowledgeSummary> secondary,
+        int limit)
+    {
+        if (secondary.Count == 0)
+        {
+            return primary;
+        }
+
+        if (primary.Count == 0)
+        {
+            return secondary.Count <= limit ? secondary : [.. secondary.Take(limit)];
+        }
+
+        var merged = new List<KnowledgeSummary>(Math.Min(limit, primary.Count + secondary.Count));
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var item in primary)
+        {
+            if (seen.Add(item.Id))
+            {
+                merged.Add(item);
+                if (merged.Count >= limit)
+                {
+                    return merged;
+                }
+            }
+        }
+
+        foreach (var item in secondary)
+        {
+            if (seen.Add(item.Id))
+            {
+                merged.Add(item);
+                if (merged.Count >= limit)
+                {
+                    return merged;
+                }
+            }
+        }
+
+        return merged;
     }
 
     private async Task<IReadOnlyList<KnowledgeSummary>> SearchVectorInternalAsync(
@@ -499,10 +962,16 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
         int limit,
         CancellationToken ct)
     {
+        var simd = await db.VectorIndex.SearchDocsAsync(queryEmbedding, validatedKind, limit, ct);
+        if (simd is not null)
+        {
+            return simd;
+        }
+
         var fetchK = string.IsNullOrWhiteSpace(validatedKind) ? limit : Math.Max(limit * 4, 40);
         var blob = MemoryMarshal.AsBytes(queryEmbedding.Span).ToArray();
 
-        await using var connection = db.OpenConnection();
+        await using var connection = db.OpenConnection(loadVec: true);
         await using var cmd = connection.CreateCommand();
         var sql = new StringBuilder($"""
             SELECT {SummarySelectColumns}

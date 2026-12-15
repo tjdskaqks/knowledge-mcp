@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using KnowledgeMcp.Embeddings;
 using KnowledgeMcp.Memory;
 using KnowledgeMcp.Serialization;
 using KnowledgeMcp.Storage;
@@ -11,8 +12,29 @@ using ModelContextProtocol.Server;
 
 namespace KnowledgeMcp.Mcp;
 
+public sealed record KnowledgeStatsResult(
+    string Version,
+    int SchemaVersion,
+    int DocCount,
+    int MemoryCount,
+    long WalBytes,
+    string VectorIndexMode,
+    int InMemoryDocVectors,
+    int InMemoryMemoryVectors,
+    long CacheHits,
+    long CacheMisses,
+    double CacheHitRate,
+    long EstimatedCharsSaved,
+    long EstimatedTokensSaved,
+    int PersistentQueryCacheEntries);
+
 [McpServerResourceType]
-public sealed class KnowledgeResources(KnowledgeRepository docsRepository, MemoryRepository memoryRepository)
+public sealed class KnowledgeResources(
+    KnowledgeRepository docsRepository,
+    MemoryRepository memoryRepository,
+    KnowledgeDb? db = null,
+    ReadCache? cache = null,
+    IEmbeddingProvider? embeddingProvider = null)
 {
     private static readonly JsonSerializerOptions ResourceJsonOptions = new()
     {
@@ -21,6 +43,42 @@ public sealed class KnowledgeResources(KnowledgeRepository docsRepository, Memor
         Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
         TypeInfoResolver = KnowledgeJsonContext.Default
     };
+
+    [McpServerResource(UriTemplate = "knowledge://stats", Name = "knowledge_stats", MimeType = "application/json")]
+    [Description("Read local cache hit rate, estimated token savings from excerpts/compact views, SIMD vector index mode, and SQLite WAL stats (zero extra tools).")]
+    public async Task<ResourceContents> GetStatsResource(CancellationToken ct = default)
+    {
+        var docCount = await docsRepository.CountAsync(ct);
+        var memoryCount = await memoryRepository.MemoryCountAsync(ct);
+        var cacheStats = cache?.GetStats() ?? new ReadCacheStats(0, 0, 0.0, 0, 0, 0);
+        var qcacheEntries = embeddingProvider is LocalOnnxEmbeddingProvider localOnnx
+            ? localOnnx.PersistentQueryCacheCount()
+            : 0;
+
+        var stats = new KnowledgeStatsResult(
+            Version: AppInfo.Version,
+            SchemaVersion: db?.GetSchemaVersion() ?? KnowledgeDb.CurrentSchemaVersion,
+            DocCount: docCount,
+            MemoryCount: memoryCount,
+            WalBytes: db?.GetWalFileBytes() ?? 0,
+            VectorIndexMode: db?.VectorIndex.Mode ?? (docsRepository.VectorEnabled ? "sqlite-vec" : "fts5-only"),
+            InMemoryDocVectors: db?.VectorIndex.LoadedDocVectorCount ?? 0,
+            InMemoryMemoryVectors: db?.VectorIndex.LoadedMemoryVectorCount ?? 0,
+            CacheHits: cacheStats.Hits,
+            CacheMisses: cacheStats.Misses,
+            CacheHitRate: cacheStats.HitRate,
+            EstimatedCharsSaved: cacheStats.EstimatedCharsSaved,
+            EstimatedTokensSaved: cacheStats.EstimatedTokensSaved,
+            PersistentQueryCacheEntries: qcacheEntries);
+
+        var json = JsonSerializer.Serialize(stats, ResourceJsonOptions);
+        return new TextResourceContents
+        {
+            Uri = "knowledge://stats",
+            MimeType = "application/json",
+            Text = json
+        };
+    }
 
     [McpServerResource(UriTemplate = "knowledge://item/{id}", Name = "knowledge_item", MimeType = "text/markdown")]
     [Description("Read a knowledge document or ADR note markdown body by ID (capped at 32,000 chars).")]

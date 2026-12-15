@@ -267,6 +267,15 @@ public sealed class StdioServerEndToEndTests : IDisposable
         var ctxRes = await client.ReadResourceAsync("knowledge://context/demo-app");
         var ctxResText = Assert.IsType<TextResourceContents>(Assert.Single(ctxRes.Contents)).Text;
         Assert.Contains("\"project\":\"demo-app\"", ctxResText);
+
+        var staticResources = await client.ListResourcesAsync();
+        Assert.Contains(staticResources, r => r.Uri == "knowledge://stats");
+
+        var statsRes = await client.ReadResourceAsync("knowledge://stats");
+        var statsText = Assert.IsType<TextResourceContents>(Assert.Single(statsRes.Contents)).Text;
+        using var statsJson = JsonDocument.Parse(statsText);
+        Assert.Equal(2, statsJson.RootElement.GetProperty("schemaVersion").GetInt32());
+        Assert.True(statsJson.RootElement.GetProperty("estimatedTokensSaved").GetInt64() >= 0);
     }
 
     private static string ExtractText(CallToolResult result)

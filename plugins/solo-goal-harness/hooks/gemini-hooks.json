@@ -38,7 +38,7 @@
     ],
     "BeforeTool": [
       {
-        "matcher": "run_shell_command|write_file|replace",
+        "matcher": "run_shell_command|write_file|replace|read_file",
         "hooks": [
           {
             "name": "goal-before-tool-guard",

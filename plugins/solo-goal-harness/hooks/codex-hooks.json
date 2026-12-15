@@ -1,5 +1,5 @@
 {
-  "description": "Solo Goal Harness v2.3.0 deterministic hooks for OpenAI Codex CLI (SessionStart, PreToolUse, PostToolUse, Stop).",
+  "description": "Solo Goal Harness v2.4.0 deterministic hooks for OpenAI Codex CLI (SessionStart, PreToolUse, PostToolUse, Stop).",
   "hooks": {
     "SessionStart": [
       {

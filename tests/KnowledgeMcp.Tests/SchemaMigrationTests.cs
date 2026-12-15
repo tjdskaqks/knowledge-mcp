@@ -115,7 +115,7 @@ public sealed class SchemaMigrationTests : IDisposable
         // Migrate!
         using var db = KnowledgeDb.Initialize(_dbPath);
 
-        // (a) Verify backup created, user_version=1, body_md is last column, rid preserved
+        // (a) Verify backup created, user_version=2, body_md is last column, rid preserved
         Assert.True(File.Exists(_dbPath + ".pre-schema-v1.bak"));
 
         await using (var conn = db.OpenConnection())
@@ -123,7 +123,7 @@ public sealed class SchemaMigrationTests : IDisposable
             await using (var uv = conn.CreateCommand())
             {
                 uv.CommandText = "PRAGMA user_version;";
-                Assert.Equal(1, Convert.ToInt32(await uv.ExecuteScalarAsync()));
+                Assert.Equal(2, Convert.ToInt32(await uv.ExecuteScalarAsync()));
             }
 
             var docCols = new List<string>();
@@ -242,6 +242,98 @@ public sealed class SchemaMigrationTests : IDisposable
         await memRepo.ForgetAsync(rem.Memory.Id);
         var g4 = await db.GetWriteGenerationAsync();
         Assert.True(g4 > g2);
+    }
+
+    [Fact]
+    public async Task SchemaV1Db_UpgradesToSchemaV2_CreatesV2Backup_BackfillsDualFtsAndDocLinks_AndKeepsBodyLast()
+    {
+        var connStr = new SqliteConnectionStringBuilder
+        {
+            DataSource = _dbPath,
+            Mode = SqliteOpenMode.ReadWriteCreate,
+            Pooling = false
+        }.ToString();
+
+        await using (var raw = new SqliteConnection(connStr))
+        {
+            await raw.OpenAsync();
+            await using var cmd = raw.CreateCommand();
+            cmd.CommandText = """
+                CREATE TABLE knowledge_docs (
+                    rid INTEGER PRIMARY KEY,
+                    id TEXT NOT NULL UNIQUE,
+                    kind TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    source_url TEXT,
+                    published_at TEXT NOT NULL,
+                    collected_at TEXT NOT NULL,
+                    one_line_summary TEXT NOT NULL,
+                    tags TEXT NOT NULL,
+                    est_tokens INTEGER NOT NULL DEFAULT 0,
+                    headings_preview TEXT,
+                    body_md TEXT NOT NULL
+                );
+                CREATE TABLE agent_memories (
+                    rid INTEGER PRIMARY KEY,
+                    id TEXT NOT NULL UNIQUE,
+                    project TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    expires_at TEXT,
+                    valid_to TEXT,
+                    superseded_by TEXT,
+                    related_files TEXT,
+                    fact TEXT NOT NULL
+                );
+                CREATE TABLE kv_meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+                INSERT INTO kv_meta(key, value) VALUES ('write_gen', 5);
+                INSERT INTO knowledge_docs (rid, id, kind, title, source_url, published_at, collected_at, one_line_summary, tags, est_tokens, headings_preview, body_md)
+                VALUES
+                  (1, 'note:target', 'note', 'SQLite 캐시 설계', NULL, '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', '캐시 요약', 'sqlite,cache', 20, 'Overview', '# SQLite 캐시 설계\n\n## Overview\n로컬 검색 및 캐시 전략'),
+                  (2, 'note:linker', 'note', '링크 문서', NULL, '2026-12-02T00:00:00.000Z', '2026-12-02T00:00:00.000Z', '참고 문서', 'adr', 15, NULL, '# 링크 문서\n\n자세한 내용은 [[note:target]] 참고.');
+                INSERT INTO agent_memories (rid, id, project, category, created_at, updated_at, expires_at, valid_to, superseded_by, related_files, fact)
+                VALUES
+                  (1, 'mem:v1', 'app', 'decision', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', NULL, NULL, NULL, 'src/Storage/KnowledgeDb.cs', 'Use Dual-FTS5 for 2-char Korean search.');
+                PRAGMA user_version = 1;
+                """;
+            await cmd.ExecuteNonQueryAsync();
+        }
+
+        using var db = KnowledgeDb.Initialize(_dbPath);
+
+        Assert.True(File.Exists(_dbPath + ".pre-schema-v2.bak"));
+        Assert.Equal(2, db.GetSchemaVersion());
+
+        await using (var conn = db.OpenConnection(loadVec: false))
+        {
+            var docCols = new List<string>();
+            await using var info = conn.CreateCommand();
+            info.CommandText = "PRAGMA table_info(knowledge_docs);";
+            await using var r = await info.ExecuteReaderAsync();
+            while (await r.ReadAsync())
+            {
+                docCols.Add(r.GetString(1));
+            }
+
+            Assert.Equal("rid", docCols[0]);
+            Assert.Equal("body_md", docCols[^1]);
+        }
+
+        var docsRepo = new KnowledgeRepository(db);
+        var memRepo = new MemoryRepository(db);
+
+        var twoCharKo = await docsRepo.SearchAsync("검색", limit: 5);
+        Assert.Contains(twoCharKo, d => d.Id == "note:target");
+
+        var backlinks = await docsRepo.GetBacklinksAsync("note:target");
+        Assert.Equal(["note:linker"], backlinks);
+
+        var hashes = await docsRepo.GetContentHashesAsync();
+        Assert.Equal(2, hashes.Count);
+
+        var memByFile = await memRepo.RecallAsync("KnowledgeDb", queryEmbedding: null, project: "app");
+        Assert.Single(memByFile, m => m.Id == "mem:v1");
     }
 
     private static float[] MakeUnitVector(int seed)

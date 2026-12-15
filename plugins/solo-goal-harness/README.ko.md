@@ -1,4 +1,4 @@
-# Solo Goal Harness (`v2.3.0`)
+# Solo Goal Harness (`v2.4.0`)
 
 [English](README.md) | **한국어**
 
@@ -15,6 +15,7 @@
 | **테스트 우회/스킵** (`--no-verify`, `git commit -n`, `--skip-tests`, `-DskipTests`, `gradle -x test`, `.skip`) | 활성 목표 실행 중 셸 테스트 우회 플래그와 테스트 스킵 코드 편집을 모두 차단합니다. |
 | **파괴적 명령 & 악성 레포 `verifyCommand`** (`git reset --hard`, 오염된 `goal-ledger.json`) | `PreToolUse` 방화벽 + `init`/`Stop` 양쪽 `verifyCommand` 인젝션 방화벽(네트워크 유출, `$(...)`/백틱, 인코딩 PowerShell, `| sh`, `eval` 실행 차단). |
 | **하드코딩 시크릿 유출** (12종: AWS, GitHub, Anthropic, OpenAI, Google, Slack, PEM, Stripe, HuggingFace, npm, DB URI) | 정적 시크릿 스캔 게이트가 파일 쓰기 및 셸 명령을 검사(`balanced`: 대화형 `force_ask`/`ask`, 활성 `/goal` 중 `deny`)하며, 사유 메시지에 실제 시크릿 값을 절대 노출하지 않습니다. |
+| **파일별 주의사항 누락 & Windows 훅 정지/누수** | 0-LLM 읽기 전용 `PreToolUse(Read)` 파일 힌트(`fileContextHint`, `<= 300 B`, 세션당 1회, 절대 차단 안 함), Windows TTY `stdin` 정지 방지, `resume` 중복 주입 방지, 256 KB 로그 로테이션, `verifyCommand` 타임아웃 시 자식 프로세스 트리 정리. |
 
 ## 포함 스킬 (3종)
 
@@ -50,6 +51,7 @@
 | `antiTestSkip` | `deny` | `deny` | `off` |
 | `secretScanInteractive` | `force_ask` / `ask` | `deny` | `off` |
 | `secretScanInGoal` | `deny` | `deny` | `force_ask` / `ask` |
+| `fileContextHint` | `true` | `true` | `false` |
 | `stopVerify` | `true` | `true` | `true` |
 | `maxIdenticalFailures` | `3` | `2` | `5` |
 

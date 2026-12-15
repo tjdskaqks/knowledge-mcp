@@ -41,9 +41,18 @@ public static partial class ContentSecurityGuard
             return string.Empty;
         }
 
-        // Remove recursive injected harness/context blocks completely so hooks never loop into memory.
+        if (text.IndexOf('<') < 0)
+        {
+            return text;
+        }
+
+        // Remove recursive injected harness/context and ephemeral agent blocks completely.
         var cleaned = SoloGoalStateTagRegex().Replace(text, string.Empty);
         cleaned = ClaudeMemContextTagRegex().Replace(cleaned, string.Empty);
+        cleaned = PersistedOutputTagRegex().Replace(cleaned, string.Empty);
+        cleaned = UnclosedPersistedOutputTagRegex().Replace(cleaned, string.Empty);
+        cleaned = SystemReminderTagRegex().Replace(cleaned, string.Empty);
+        cleaned = UnclosedSystemReminderTagRegex().Replace(cleaned, string.Empty);
 
         // Redact matched <private>...</private> blocks before validation, embedding, or SQLite writes.
         cleaned = PrivateBlockTagRegex().Replace(cleaned, RedactedMarker);
@@ -265,6 +274,18 @@ public static partial class ContentSecurityGuard
 
     [GeneratedRegex(@"<claude-mem-context\b[^>]*>[\s\S]*?</claude-mem-context>", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex ClaudeMemContextTagRegex();
+
+    [GeneratedRegex(@"<persisted-output\b[^>]*>[\s\S]*?</persisted-output>", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex PersistedOutputTagRegex();
+
+    [GeneratedRegex(@"<persisted-output\b[^>]*>[\s\S]*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex UnclosedPersistedOutputTagRegex();
+
+    [GeneratedRegex(@"<system-reminder\b[^>]*>[\s\S]*?</system-reminder>", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex SystemReminderTagRegex();
+
+    [GeneratedRegex(@"<system-reminder\b[^>]*>[\s\S]*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex UnclosedSystemReminderTagRegex();
 
     [GeneratedRegex(@"<private\b[^>]*>[\s\S]*?</private>", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex PrivateBlockTagRegex();

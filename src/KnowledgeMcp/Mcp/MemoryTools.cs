@@ -15,6 +15,8 @@ public sealed class MemoryTools(
     public const int DefaultContextMaxChars = 8_000;
     public const int MinContextMaxChars = 1_000;
     public const int MaxContextMaxChars = 32_000;
+    public const int CompactFactMaxLength = 140;
+
     [McpServerTool(Name = "remember", Destructive = false, OpenWorld = false)]
     [Description("Store a concise atomic memory (<=500 chars) shared across Antigravity, Claude Code, Codex CLI, and Gemini CLI. Automatically merges near-duplicate vectors, returns conflict hints for related entries, supports deterministic O(1) slot overwrite (slot='active-goal'), and tracks related_files for stale-code detection. Use add_note for long markdown docs.")]
     public async Task<RememberResult> Remember(
@@ -50,60 +52,189 @@ public sealed class MemoryTools(
     }
 
     [McpServerTool(Name = "recall", ReadOnly = true, Idempotent = true, OpenWorld = false)]
-    [Description("Hybrid FTS5 + sqlite-vec (RRF) search over shared agent_memories with category-aware recency scoring, OR Layer-2 chronological timeline around an anchor ID when around_id is passed (3-layer progressive disclosure). Returns isStale checks and supports include_history=true.")]
+    [Description("Hybrid Dual-FTS5 + SIMD vector (RRF) search over shared agent_memories with category-aware recency & stale penalty, OR Layer-2 chronological timeline when around_id is an ID or 'auto' (1-hop query->timeline). Supports multi-query queries[] (up to 5), file/date_start/date_end filters, detail='compact', and include_history=true.")]
     public async Task<IReadOnlyList<MemoryItem>> Recall(
-        [Description("Search keywords or semantic query (English, Korean, or code terms; may be empty when around_id is set)")] string query = "",
+        [Description("Search keywords or semantic query (English, Korean, or code terms; may be empty when around_id, file, or date filter is set)")] string query = "",
         [Description("Optional project slug (returns project + global; omit or pass '*' for all projects)")] string? project = null,
         [Description("Optional filter: preference | decision | gotcha | handoff | todo | checkpoint")] string? category = null,
         [Description("Max results to return (default 5, max 10)")] int limit = 5,
         [Description("Optional: set true to include archived/superseded bitemporal history entries")] bool include_history = false,
-        [Description("Optional: Layer-2 chronological timeline anchor memory ID (e.g. mem:abc123def456) returning surrounding memories before and after")] string? around_id = null,
+        [Description("Optional: Layer-2 chronological timeline anchor memory ID (e.g. mem:abc123def456) or 'auto' to resolve top query hit and return its surrounding timeline in one round-trip")] string? around_id = null,
+        [Description("Optional array of up to 5 queries fused via RRF in a single round-trip")] string[]? queries = null,
+        [Description("Optional file path/basename filter matched against related_files")] string? file = null,
+        [Description("Optional lower date/timestamp bound (e.g. 2026-12-01)")] string? date_start = null,
+        [Description("Optional upper date/timestamp bound (e.g. 2026-12-31)")] string? date_end = null,
+        [Description("Optional detail level: standard (default) | compact (140-char fact, omits relatedFiles/expiresAt)")] string detail = "standard",
         CancellationToken ct = default)
     {
         var clamped = Math.Clamp(limit, 1, 10);
+        var isCompact = KnowledgeTools.ParseCompactDetail(detail);
         var normalizedAroundId = string.IsNullOrWhiteSpace(around_id) ? null : around_id.Trim();
+        var isAutoTimeline = string.Equals(normalizedAroundId, "auto", StringComparison.OrdinalIgnoreCase);
+        var cleanedQueries = KnowledgeTools.NormalizeQueries(query, queries);
 
+        IReadOnlyList<MemoryItem> raw;
         if (cache is null)
         {
-            return normalizedAroundId is not null
-                ? await repository.RecallTimelineAsync(normalizedAroundId, project, category, clamped, include_history, ct)
-                : await ExecuteRecallAsync(query, project, category, clamped, include_history, ct);
+            raw = await ExecuteRecallPipelineAsync(
+                cleanedQueries,
+                project,
+                category,
+                clamped,
+                include_history,
+                normalizedAroundId,
+                isAutoTimeline,
+                file,
+                date_start,
+                date_end,
+                ct);
+        }
+        else
+        {
+            var vecFlag = embeddingProvider is not null && repository.VectorEnabled ? 1 : 0;
+            var qPart = string.Join('\u001F', cleanedQueries.Select(static q => q.ToLowerInvariant()));
+            var filterPart = $"{project?.Trim().ToLowerInvariant() ?? "*"}|{category?.Trim().ToLowerInvariant() ?? "*"}|{clamped}|{(include_history ? 1 : 0)}|{file?.Trim().ToLowerInvariant() ?? ""}|{date_start?.Trim() ?? ""}|{date_end?.Trim() ?? ""}";
+            var cacheKey = normalizedAroundId is not null
+                ? (isAutoTimeline
+                    ? $"autotimeline:{qPart}|{filterPart}|{vecFlag}"
+                    : $"timeline:{normalizedAroundId}|{filterPart}")
+                : $"recall:{qPart}|{filterPart}|{vecFlag}";
+
+            var cached = await cache.GetOrAddAsync(
+                cacheKey,
+                token => ExecuteRecallPipelineAsync(
+                    cleanedQueries,
+                    project,
+                    category,
+                    clamped,
+                    include_history,
+                    normalizedAroundId,
+                    isAutoTimeline,
+                    file,
+                    date_start,
+                    date_end,
+                    token),
+                ct);
+            raw = MemoryRepository.RefreshStaleFlags(cached);
         }
 
-        var cacheKey = normalizedAroundId is not null
-            ? $"timeline:{normalizedAroundId}|{project?.Trim().ToLowerInvariant() ?? "*"}|{category?.Trim().ToLowerInvariant() ?? "*"}|{clamped}|{(include_history ? 1 : 0)}"
-            : $"recall:{TextFormatting.CollapseWhitespace(query).ToLowerInvariant()}|{project?.Trim().ToLowerInvariant() ?? "*"}|{category?.Trim().ToLowerInvariant() ?? "*"}|{clamped}|{(include_history ? 1 : 0)}|{(embeddingProvider is not null && repository.VectorEnabled ? 1 : 0)}";
-
-        var cached = await cache.GetOrAddAsync(
-            cacheKey,
-            token => normalizedAroundId is not null
-                ? repository.RecallTimelineAsync(normalizedAroundId, project, category, clamped, include_history, token)
-                : ExecuteRecallAsync(query, project, category, clamped, include_history, token),
-            ct);
-        return MemoryRepository.RefreshStaleFlags(cached);
+        return isCompact ? ProjectCompactMemories(raw, cache) : raw;
     }
 
-    private Task<IReadOnlyList<MemoryItem>> ExecuteRecallAsync(
-        string query,
+    private async Task<IReadOnlyList<MemoryItem>> ExecuteRecallPipelineAsync(
+        string[] cleanedQueries,
         string? project,
         string? category,
         int clamped,
         bool includeHistory,
+        string? normalizedAroundId,
+        bool isAutoTimeline,
+        string? file,
+        string? dateStart,
+        string? dateEnd,
         CancellationToken ct)
     {
-        if (embeddingProvider is not null && repository.VectorEnabled && !string.IsNullOrWhiteSpace(query))
+        if (normalizedAroundId is not null && !isAutoTimeline)
         {
-            return repository.RecallAsync(
-                query,
-                token => embeddingProvider.EmbedQueryAsync(query, token),
+            return await repository.RecallTimelineAsync(
+                normalizedAroundId,
                 project,
                 category,
                 clamped,
                 includeHistory,
+                file,
+                dateStart,
+                dateEnd,
                 ct);
         }
 
-        return repository.RecallAsync(query, queryEmbedding: null, project, category, clamped, includeHistory, ct);
+        if (isAutoTimeline)
+        {
+            var topHits = await ExecuteRecallSearchAsync(cleanedQueries, project, category, clamped: 1, includeHistory, file, dateStart, dateEnd, ct);
+            if (topHits.Count == 0)
+            {
+                return [];
+            }
+
+            return await repository.RecallTimelineAsync(
+                topHits[0].Id,
+                project,
+                category,
+                clamped,
+                includeHistory,
+                file,
+                dateStart,
+                dateEnd,
+                ct);
+        }
+
+        return await ExecuteRecallSearchAsync(cleanedQueries, project, category, clamped, includeHistory, file, dateStart, dateEnd, ct);
+    }
+
+    private Task<IReadOnlyList<MemoryItem>> ExecuteRecallSearchAsync(
+        string[] cleanedQueries,
+        string? project,
+        string? category,
+        int clamped,
+        bool includeHistory,
+        string? file,
+        string? dateStart,
+        string? dateEnd,
+        CancellationToken ct)
+    {
+        if (cleanedQueries.Length > 1)
+        {
+            Func<string, CancellationToken, Task<float[]>>? embedFn = embeddingProvider is not null && repository.VectorEnabled
+                ? (q, token) => embeddingProvider.EmbedQueryAsync(q, token)
+                : null;
+            return repository.RecallMultiQueryAsync(cleanedQueries, embedFn, project, category, clamped, includeHistory, file, dateStart, dateEnd, ct);
+        }
+
+        var singleQuery = cleanedQueries.Length == 1 ? cleanedQueries[0] : string.Empty;
+        if (embeddingProvider is not null && repository.VectorEnabled && !string.IsNullOrWhiteSpace(singleQuery))
+        {
+            return repository.RecallAsync(
+                singleQuery,
+                token => embeddingProvider.EmbedQueryAsync(singleQuery, token),
+                project,
+                category,
+                clamped,
+                includeHistory,
+                file,
+                dateStart,
+                dateEnd,
+                ct);
+        }
+
+        return repository.RecallAsync(singleQuery, queryEmbedding: null, project, category, clamped, includeHistory, file, dateStart, dateEnd, ct);
+    }
+
+    private static IReadOnlyList<MemoryItem> ProjectCompactMemories(IReadOnlyList<MemoryItem> items, ReadCache? readCache)
+    {
+        if (items.Count == 0)
+        {
+            return items;
+        }
+
+        long saved = 0;
+        var compact = new MemoryItem[items.Count];
+        for (var i = 0; i < items.Count; i++)
+        {
+            var item = items[i];
+            var shortFact = TextFormatting.NormalizeSummary(item.Fact, item.Fact, CompactFactMaxLength);
+            saved += Math.Max(0, item.Fact.Length - shortFact.Length)
+                + (item.RelatedFiles?.Length ?? 0)
+                + (item.ExpiresAt?.Length ?? 0);
+            compact[i] = item with
+            {
+                Fact = shortFact,
+                RelatedFiles = null,
+                ExpiresAt = null
+            };
+        }
+
+        readCache?.RecordCharsSaved(saved);
+        return compact;
     }
 
     [McpServerTool(Name = "get_project_context", ReadOnly = true, Idempotent = true, OpenWorld = false)]
@@ -132,7 +263,15 @@ public sealed class MemoryTools(
             raw = MemoryRepository.RefreshStaleFlags(cached);
         }
 
-        return ApplyContextCharBudget(raw, budget);
+        var budgeted = ApplyContextCharBudget(raw, budget);
+        if (!ReferenceEquals(budgeted, raw))
+        {
+            var rawChars = EstimateContextChars(raw);
+            var keptChars = EstimateContextChars(budgeted);
+            cache?.RecordCharsSaved(Math.Max(0, rawChars - keptChars));
+        }
+
+        return budgeted;
     }
 
     internal static ProjectContextResult ApplyContextCharBudget(ProjectContextResult ctx, int maxChars)
@@ -186,6 +325,12 @@ public sealed class MemoryTools(
 
         return kept.Count == items.Count ? items : kept;
     }
+
+    private static int EstimateContextChars(ProjectContextResult ctx)
+        => ctx.ActiveCheckpoints.Sum(EstimateMemoryChars)
+            + ctx.GlobalPreferences.Sum(EstimateMemoryChars)
+            + ctx.ActiveHandoffsAndTodos.Sum(EstimateMemoryChars)
+            + ctx.ProjectDecisionsAndGotchas.Sum(EstimateMemoryChars);
 
     private static int EstimateMemoryChars(MemoryItem item)
         => 110

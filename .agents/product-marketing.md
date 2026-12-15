@@ -49,19 +49,21 @@
 Every claim below is falsifiable and verified in code/CI/benchmarks:
 
 1. **Speed (Measured on Windows x64 CPU, 1,000 docs + 500 memories, real `multilingual-e5-small` ONNX + `sqlite-vec`):**
-   - Repeated hybrid search (`ReadCache`): **`0.030 ms` p50 (`401x` vs `v2.0.0`)**
-   - Repeated memory recall (`ReadCache`): **`0.022 ms` p50 (`279x` vs `v2.0.0`)**
-   - Uncached recent listing (`get_recent`): **`0.054 ms` p50 (`43.3x` vs `v2.0.0`)**
-   - Warm local CPU ONNX inference: **`5.5 ms` median** (16-core AVX-VNNI host, `KnowledgeMcp doctor`)
+   - Repeated hybrid search (`ReadCache`): **`0.003 ms` (`3 µs`) p50 (`4,014x` vs `v2.0.0`)**
+   - Repeated memory recall (`ReadCache`): **`0.004 ms` (`4 µs`) p50 (`1,536x` vs `v2.0.0`)**
+   - Uncached recent listing (`get_recent`): **`0.041 ms` p50 (`57.0x` vs `v2.0.0`)**
+   - Uncached warm hybrid search (50 distinct queries): **`2.325 ms` p50 (`10.8x` vs `v2.0.0`)**
+   - SQLite connection open (`open_connection`): **`0.1 µs` p50 (`215x` vs `v2.1.0`)**
+   - Warm local CPU ONNX inference: **`3.5 ms` bench / `✓ 4.1 ms` `doctor` median** (16-core AVX-VNNI host)
 2. **Token Efficiency:**
-   - **Exactly 9 MCP tools** (`StdioServerEndToEndTests.cs` enforces the fixed 9-tool surface).
-   - 3-layer workflow: `detail="compact"` index -> `recall(around_id)` Layer-2 timeline -> `get_item(section | query)` smart extraction (**>80% char reduction** verified on 10 KB+ docs in `V23ClaudeMemAndContextModeTests.cs`).
+   - **Exactly 9 MCP tools** (`StdioServerEndToEndTests.cs` enforces the fixed 9-tool surface) + static `knowledge://stats` resource tracking cache hit rate & estimated tokens saved.
+   - 3-layer + single-round-trip workflow: `queries[]` multi-query fusion -> `recall(around_id="auto")` 1-hop timeline -> batch `get_item(ids, section | from_line | query)` smart extraction + `backlinks` (**>80% char reduction** verified on 10 KB+ docs).
 3. **Verifiable Security & Privacy (`SECURITY.md`):**
    - **CI-enforced zero telemetry** (`SecurityEnforcementTests.cs` statically audits `src/KnowledgeMcp` and `goal_guard.py` on every push across Linux, macOS, and Windows).
    - **12 secret patterns** (AWS, GitHub Classic/PAT, Anthropic, OpenAI, Google, Slack, PEM, Stripe, HuggingFace, npm, DB URI with password — never echoed), **`<private>` pre-embedding redaction** (fail-closed if unclosed), BiDi/prompt-injection write rejection + read-time `[BLOCKED]` neutralization, `0600` Unix DB permissions, and untrusted-repo `verifyCommand` injection firewall.
 4. **Zero-Friction Setup & Automated Verification:**
    - 1-line installer (`install.sh` / `install.ps1`), SHA-256 verified ONNX download, automatic `.bak` config backups, hardware-aware `doctor --json` + `setup --profile=auto`.
-   - **99 automated tests** (`75 .NET` + `24 Python`) running on 3-OS GitHub Actions CI + 4-OS prebuilt single-file releases (`win-x64`, `osx-arm64`, `linux-x64`, `linux-arm64`).
+   - **112 automated tests** (`82 .NET` + `30 Python`) running on 3-OS GitHub Actions CI + 4-OS prebuilt single-file releases (`win-x64`, `osx-arm64`, `linux-x64`, `linux-arm64`).
 
 ---
 
@@ -110,5 +112,5 @@ Every claim below is falsifiable and verified in code/CI/benchmarks:
    - *What it costs us:* Strict write rejections on secrets/BiDi/injections and refusing unsafe `verifyCommand` strings in untrusted repos add friction when users intentionally test dummy keys unless wrapped or overridden.
    - *Enforced by:* `src/KnowledgeMcp/Security/ContentSecurityGuard.cs`, `plugins/solo-goal-harness/scripts/goal_guard.py`, `SECURITY.md`, and `SecurityEnforcementTests.cs`.
 4. **Honest Numbers Over Hype**
-   - *What it costs us:* We clearly separate `401x` cached `ReadCache` speedups from `2.3x–43.3x` uncached speedups, and mark unmeasured future ONNX profiles with `~` estimates instead of `✓` measured latencies.
+   - *What it costs us:* We clearly separate `779x–4,014x` cached `ReadCache` speedups from `2.2x–57.0x` uncached speedups, and mark unmeasured future ONNX profiles with `~` estimates instead of `✓` measured latencies.
    - *Enforced by:* `bench/KnowledgeMcp.Bench/Program.cs` and `src/KnowledgeMcp/Diagnostics/HardwareProbe.cs`.

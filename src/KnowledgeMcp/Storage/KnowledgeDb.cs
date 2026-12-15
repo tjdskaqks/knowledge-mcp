@@ -1,12 +1,17 @@
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using Microsoft.Data.Sqlite;
+using SQLitePCL;
 
 namespace KnowledgeMcp.Storage;
 
 public sealed class KnowledgeDb : IDisposable
 {
     public const int EmbeddingDimensions = 384;
-    public const int CurrentSchemaVersion = 1;
+    public const int CurrentSchemaVersion = 2;
+    private const long AutoWalCheckpointThresholdBytes = 16L * 1024L * 1024L;
+
+    private static readonly ConditionalWeakTable<sqlite3, ConnectionInitState> ConnInitCache = new();
 
     private const string KnowledgeDocsTableSql = """
         CREATE TABLE IF NOT EXISTS knowledge_docs (
@@ -41,6 +46,22 @@ public sealed class KnowledgeDb : IDisposable
         );
         """;
 
+    private const string AuxiliaryTablesV2Sql = """
+        CREATE TABLE IF NOT EXISTS doc_links (
+            src_id TEXT NOT NULL,
+            dst_id TEXT NOT NULL,
+            PRIMARY KEY (src_id, dst_id)
+        ) WITHOUT ROWID;
+
+        CREATE INDEX IF NOT EXISTS idx_doc_links_dst
+            ON doc_links(dst_id, src_id);
+
+        CREATE TABLE IF NOT EXISTS doc_content_hashes (
+            doc_id TEXT PRIMARY KEY,
+            content_hash TEXT NOT NULL
+        ) WITHOUT ROWID;
+        """;
+
     private const string IndexesTriggersAndFtsSql = """
         CREATE INDEX IF NOT EXISTS idx_knowledge_docs_kind_published
             ON knowledge_docs(kind, published_at DESC);
@@ -57,6 +78,10 @@ public sealed class KnowledgeDb : IDisposable
 
         CREATE INDEX IF NOT EXISTS idx_agent_memories_active
             ON agent_memories(project, category, updated_at DESC)
+            WHERE valid_to IS NULL;
+
+        CREATE INDEX IF NOT EXISTS idx_agent_memories_proj_updated_active
+            ON agent_memories(project, updated_at DESC)
             WHERE valid_to IS NULL;
 
         CREATE TABLE IF NOT EXISTS kv_meta (
@@ -76,9 +101,24 @@ public sealed class KnowledgeDb : IDisposable
             tokenize='trigram'
         );
 
+        CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_fts_tok USING fts5(
+            title,
+            one_line_summary,
+            tags,
+            body_md,
+            content='knowledge_docs',
+            content_rowid='rowid',
+            tokenize="unicode61 tokenchars '#+'",
+            prefix='2'
+        );
+
+        INSERT INTO knowledge_fts_tok(knowledge_fts_tok, rank) VALUES('rank', 'bm25(5.0, 2.0, 3.0, 1.0)');
+
         DROP TRIGGER IF EXISTS knowledge_docs_ai;
         CREATE TRIGGER knowledge_docs_ai AFTER INSERT ON knowledge_docs BEGIN
             INSERT INTO knowledge_fts(rowid, title, one_line_summary, tags, body_md)
+            VALUES (new.rowid, new.title, new.one_line_summary, new.tags, new.body_md);
+            INSERT INTO knowledge_fts_tok(rowid, title, one_line_summary, tags, body_md)
             VALUES (new.rowid, new.title, new.one_line_summary, new.tags, new.body_md);
         END;
 
@@ -86,6 +126,10 @@ public sealed class KnowledgeDb : IDisposable
         CREATE TRIGGER knowledge_docs_ad AFTER DELETE ON knowledge_docs BEGIN
             INSERT INTO knowledge_fts(knowledge_fts, rowid, title, one_line_summary, tags, body_md)
             VALUES ('delete', old.rowid, old.title, old.one_line_summary, old.tags, old.body_md);
+            INSERT INTO knowledge_fts_tok(knowledge_fts_tok, rowid, title, one_line_summary, tags, body_md)
+            VALUES ('delete', old.rowid, old.title, old.one_line_summary, old.tags, old.body_md);
+            DELETE FROM doc_links WHERE src_id = old.id;
+            DELETE FROM doc_content_hashes WHERE doc_id = old.id;
         END;
 
         DROP TRIGGER IF EXISTS knowledge_docs_au;
@@ -93,6 +137,10 @@ public sealed class KnowledgeDb : IDisposable
             INSERT INTO knowledge_fts(knowledge_fts, rowid, title, one_line_summary, tags, body_md)
             VALUES ('delete', old.rowid, old.title, old.one_line_summary, old.tags, old.body_md);
             INSERT INTO knowledge_fts(rowid, title, one_line_summary, tags, body_md)
+            VALUES (new.rowid, new.title, new.one_line_summary, new.tags, new.body_md);
+            INSERT INTO knowledge_fts_tok(knowledge_fts_tok, rowid, title, one_line_summary, tags, body_md)
+            VALUES ('delete', old.rowid, old.title, old.one_line_summary, old.tags, old.body_md);
+            INSERT INTO knowledge_fts_tok(rowid, title, one_line_summary, tags, body_md)
             VALUES (new.rowid, new.title, new.one_line_summary, new.tags, new.body_md);
         END;
 
@@ -105,24 +153,45 @@ public sealed class KnowledgeDb : IDisposable
             tokenize='trigram'
         );
 
+        CREATE VIRTUAL TABLE IF NOT EXISTS agent_memories_fts_tok USING fts5(
+            project,
+            category,
+            fact,
+            related_files,
+            content='agent_memories',
+            content_rowid='rowid',
+            tokenize="unicode61 tokenchars '#+'",
+            prefix='2'
+        );
+
+        INSERT INTO agent_memories_fts_tok(agent_memories_fts_tok, rank) VALUES('rank', 'bm25(1.0, 1.0, 4.0, 2.0)');
+
         DROP TRIGGER IF EXISTS agent_memories_ai;
         CREATE TRIGGER agent_memories_ai AFTER INSERT ON agent_memories BEGIN
             INSERT INTO agent_memories_fts(rowid, project, category, fact)
             VALUES (new.rowid, new.project, new.category, new.fact);
+            INSERT INTO agent_memories_fts_tok(rowid, project, category, fact, related_files)
+            VALUES (new.rowid, new.project, new.category, new.fact, new.related_files);
         END;
 
         DROP TRIGGER IF EXISTS agent_memories_ad;
         CREATE TRIGGER agent_memories_ad AFTER DELETE ON agent_memories BEGIN
             INSERT INTO agent_memories_fts(agent_memories_fts, rowid, project, category, fact)
             VALUES ('delete', old.rowid, old.project, old.category, old.fact);
+            INSERT INTO agent_memories_fts_tok(agent_memories_fts_tok, rowid, project, category, fact, related_files)
+            VALUES ('delete', old.rowid, old.project, old.category, old.fact, old.related_files);
         END;
 
         DROP TRIGGER IF EXISTS agent_memories_au;
-        CREATE TRIGGER agent_memories_au AFTER UPDATE OF project, category, fact ON agent_memories BEGIN
+        CREATE TRIGGER agent_memories_au AFTER UPDATE OF project, category, fact, related_files ON agent_memories BEGIN
             INSERT INTO agent_memories_fts(agent_memories_fts, rowid, project, category, fact)
             VALUES ('delete', old.rowid, old.project, old.category, old.fact);
             INSERT INTO agent_memories_fts(rowid, project, category, fact)
             VALUES (new.rowid, new.project, new.category, new.fact);
+            INSERT INTO agent_memories_fts_tok(agent_memories_fts_tok, rowid, project, category, fact, related_files)
+            VALUES ('delete', old.rowid, old.project, old.category, old.fact, old.related_files);
+            INSERT INTO agent_memories_fts_tok(rowid, project, category, fact, related_files)
+            VALUES (new.rowid, new.project, new.category, new.fact, new.related_files);
         END;
 
         DROP TRIGGER IF EXISTS knowledge_docs_gen_ai;
@@ -156,18 +225,32 @@ public sealed class KnowledgeDb : IDisposable
         END;
         """;
 
+    private readonly Lock _genLock = new();
+    private readonly bool _isMemoryDb;
+    private SqliteConnection? _genConn;
+    private sqlite3_stmt? _stmtDataVersion;
+    private sqlite3_stmt? _stmtWriteGen;
+    private long _lastDataVersion = -1;
+    private long _lastWriteGen = -1;
+    private bool _disposed;
+
     public string DbPath { get; }
     public string ConnectionString { get; }
     public string? VecExtensionPath { get; }
     public bool VectorEnabled { get; private set; }
+    internal InMemoryVectorIndex VectorIndex { get; }
 
     private KnowledgeDb(string dbPath, string? vecExtensionPath)
     {
-        DbPath = Path.GetFullPath(dbPath);
-        var dir = Path.GetDirectoryName(DbPath);
-        if (!string.IsNullOrEmpty(dir))
+        _isMemoryDb = string.Equals(dbPath, ":memory:", StringComparison.OrdinalIgnoreCase);
+        DbPath = _isMemoryDb ? ":memory:" : Path.GetFullPath(dbPath);
+        if (!_isMemoryDb)
         {
-            Directory.CreateDirectory(dir);
+            var dir = Path.GetDirectoryName(DbPath);
+            if (!string.IsNullOrEmpty(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
         }
 
         VecExtensionPath = ResolveVecExtensionPath(vecExtensionPath);
@@ -175,9 +258,12 @@ public sealed class KnowledgeDb : IDisposable
         {
             DataSource = DbPath,
             Mode = SqliteOpenMode.ReadWriteCreate,
-            Cache = SqliteCacheMode.Shared,
-            Pooling = true
+            Cache = SqliteCacheMode.Default,
+            Pooling = true,
+            DefaultTimeout = 5
         }.ToString();
+
+        VectorIndex = new InMemoryVectorIndex(this);
     }
 
     public static KnowledgeDb Initialize(string dbPath, string? vecExtensionPath = null)
@@ -187,37 +273,113 @@ public sealed class KnowledgeDb : IDisposable
         return db;
     }
 
-    public SqliteConnection OpenConnection()
+    public SqliteConnection OpenConnection() => OpenConnection(loadVec: true);
+
+    internal SqliteConnection OpenConnection(bool loadVec)
     {
         var connection = new SqliteConnection(ConnectionString);
         connection.Open();
-        using var pragma = connection.CreateCommand();
-        pragma.CommandText = """
-            PRAGMA busy_timeout = 5000;
-            PRAGMA synchronous = NORMAL;
-            PRAGMA cache_size = -16384;
-            PRAGMA mmap_size = 268435456;
-            PRAGMA temp_store = MEMORY;
-            """;
-        pragma.ExecuteNonQuery();
 
-        if (string.IsNullOrEmpty(VecExtensionPath))
+        var handle = connection.Handle;
+        if (handle is not null)
         {
+            var state = ConnInitCache.GetOrCreateValue(handle);
+            if (!state.PragmasApplied)
+            {
+                ApplyConnectionPragmas(connection);
+                state.PragmasApplied = true;
+            }
+
+            if (loadVec && !string.IsNullOrEmpty(VecExtensionPath) && !state.VecLoaded)
+            {
+                connection.EnableExtensions();
+                connection.LoadExtension(VecExtensionPath);
+                state.VecLoaded = true;
+            }
+
             return connection;
         }
 
-        connection.EnableExtensions();
-        connection.LoadExtension(VecExtensionPath);
+        ApplyConnectionPragmas(connection);
+        if (loadVec && !string.IsNullOrEmpty(VecExtensionPath))
+        {
+            connection.EnableExtensions();
+            connection.LoadExtension(VecExtensionPath);
+        }
+
         return connection;
     }
 
-    public async Task<long> GetWriteGenerationAsync(CancellationToken ct = default)
+    public long GetWriteGenerationFast()
     {
-        await using var connection = OpenConnection();
-        await using var cmd = connection.CreateCommand();
-        cmd.CommandText = "SELECT value FROM kv_meta WHERE key = 'write_gen' LIMIT 1;";
-        var scalar = await cmd.ExecuteScalarAsync(ct);
-        return scalar is null or DBNull ? 0L : Convert.ToInt64(scalar, CultureInfo.InvariantCulture);
+        if (_isMemoryDb)
+        {
+            return ReadWriteGenerationFallback();
+        }
+
+        lock (_genLock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
+            if (!EnsureGenConnectionLocked())
+            {
+                return ReadWriteGenerationFallback();
+            }
+
+            var dataVersion = StepScalarInt64(_stmtDataVersion!);
+            if (dataVersion >= 0 && dataVersion == _lastDataVersion && _lastWriteGen >= 0)
+            {
+                return _lastWriteGen;
+            }
+
+            var writeGen = StepScalarInt64(_stmtWriteGen!);
+            if (writeGen < 0)
+            {
+                writeGen = 0;
+            }
+
+            _lastDataVersion = dataVersion;
+            _lastWriteGen = writeGen;
+            return writeGen;
+        }
+    }
+
+    public Task<long> GetWriteGenerationAsync(CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        return Task.FromResult(GetWriteGenerationFast());
+    }
+
+    public void ReleaseGenConnectionForMaintenance()
+    {
+        lock (_genLock)
+        {
+            ReleaseGenConnectionLocked();
+        }
+    }
+
+    public long GetWalFileBytes()
+    {
+        if (_isMemoryDb)
+        {
+            return 0;
+        }
+
+        try
+        {
+            var walPath = DbPath + "-wal";
+            return File.Exists(walPath) ? new FileInfo(walPath).Length : 0;
+        }
+        catch (IOException)
+        {
+            return 0;
+        }
+    }
+
+    public int GetSchemaVersion()
+    {
+        using var conn = OpenConnection(loadVec: false);
+        return ReadUserVersion(conn);
     }
 
     internal static async Task IncrementWriteGenerationAsync(
@@ -229,6 +391,119 @@ public sealed class KnowledgeDb : IDisposable
         cmd.Transaction = transaction;
         cmd.CommandText = "UPDATE kv_meta SET value = value + 1 WHERE key = 'write_gen';";
         await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    private static void ApplyConnectionPragmas(SqliteConnection connection)
+    {
+        using var pragma = connection.CreateCommand();
+        pragma.CommandText = """
+            PRAGMA busy_timeout = 5000;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA cache_size = -16384;
+            PRAGMA mmap_size = 268435456;
+            PRAGMA temp_store = MEMORY;
+            """;
+        pragma.ExecuteNonQuery();
+    }
+
+    private bool EnsureGenConnectionLocked()
+    {
+        if (_genConn is not null && _stmtDataVersion is not null && _stmtWriteGen is not null)
+        {
+            return true;
+        }
+
+        ReleaseGenConnectionLocked();
+
+        try
+        {
+            var connStr = new SqliteConnectionStringBuilder
+            {
+                DataSource = DbPath,
+                Mode = SqliteOpenMode.ReadOnly,
+                Cache = SqliteCacheMode.Default,
+                Pooling = false,
+                DefaultTimeout = 5
+            }.ToString();
+
+            var conn = new SqliteConnection(connStr);
+            conn.Open();
+            using (var busyCmd = conn.CreateCommand())
+            {
+                busyCmd.CommandText = "PRAGMA busy_timeout = 5000;";
+                busyCmd.ExecuteNonQuery();
+            }
+
+            var handle = conn.Handle;
+            if (handle is null)
+            {
+                conn.Dispose();
+                return false;
+            }
+
+            var rc1 = raw.sqlite3_prepare_v2(handle, "PRAGMA data_version;", out var stmtDv);
+            if (rc1 != raw.SQLITE_OK || stmtDv is null)
+            {
+                stmtDv?.Dispose();
+                conn.Dispose();
+                return false;
+            }
+
+            var rc2 = raw.sqlite3_prepare_v2(handle, "SELECT value FROM kv_meta WHERE key = 'write_gen' LIMIT 1;", out var stmtWg);
+            if (rc2 != raw.SQLITE_OK || stmtWg is null)
+            {
+                stmtWg?.Dispose();
+                stmtDv.Dispose();
+                conn.Dispose();
+                return false;
+            }
+
+            _genConn = conn;
+            _stmtDataVersion = stmtDv;
+            _stmtWriteGen = stmtWg;
+            _lastDataVersion = -1;
+            _lastWriteGen = -1;
+            return true;
+        }
+        catch (SqliteException)
+        {
+            ReleaseGenConnectionLocked();
+            return false;
+        }
+    }
+
+    private static long StepScalarInt64(sqlite3_stmt stmt)
+    {
+        try
+        {
+            var rc = raw.sqlite3_step(stmt);
+            return rc == raw.SQLITE_ROW ? raw.sqlite3_column_int64(stmt, 0) : -1L;
+        }
+        finally
+        {
+            raw.sqlite3_reset(stmt);
+        }
+    }
+
+    private long ReadWriteGenerationFallback()
+    {
+        using var connection = OpenConnection(loadVec: false);
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = "SELECT value FROM kv_meta WHERE key = 'write_gen' LIMIT 1;";
+        var scalar = cmd.ExecuteScalar();
+        return scalar is null or DBNull ? 0L : Convert.ToInt64(scalar, CultureInfo.InvariantCulture);
+    }
+
+    private void ReleaseGenConnectionLocked()
+    {
+        _stmtWriteGen?.Dispose();
+        _stmtWriteGen = null;
+        _stmtDataVersion?.Dispose();
+        _stmtDataVersion = null;
+        _genConn?.Dispose();
+        _genConn = null;
+        _lastDataVersion = -1;
+        _lastWriteGen = -1;
     }
 
     private void Migrate()
@@ -243,6 +518,7 @@ public sealed class KnowledgeDb : IDisposable
             {
                 MigrateCore();
                 EnsureOwnerOnlyPermissions();
+                TryAutoCheckpointLargeWal();
                 return;
             }
             catch (SqliteException ex) when (ex.SqliteErrorCode is 5 or 6 && attempt < maxAttempts)
@@ -253,9 +529,29 @@ public sealed class KnowledgeDb : IDisposable
         }
     }
 
+    private void TryAutoCheckpointLargeWal()
+    {
+        if (_isMemoryDb || GetWalFileBytes() <= AutoWalCheckpointThresholdBytes)
+        {
+            return;
+        }
+
+        try
+        {
+            using var conn = OpenConnection(loadVec: false);
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "PRAGMA wal_checkpoint(TRUNCATE);";
+            cmd.ExecuteNonQuery();
+        }
+        catch (SqliteException)
+        {
+            // Best-effort WAL truncation; never fail startup if another reader holds WAL.
+        }
+    }
+
     private void EnsureOwnerOnlyPermissions()
     {
-        if (string.Equals(DbPath, ":memory:", StringComparison.OrdinalIgnoreCase))
+        if (_isMemoryDb)
         {
             return;
         }
@@ -282,7 +578,7 @@ public sealed class KnowledgeDb : IDisposable
 
     private void GuardAgainstOrphanSidecars()
     {
-        if (string.Equals(DbPath, ":memory:", StringComparison.OrdinalIgnoreCase) || File.Exists(DbPath))
+        if (_isMemoryDb || File.Exists(DbPath))
         {
             return;
         }
@@ -298,7 +594,7 @@ public sealed class KnowledgeDb : IDisposable
 
     private void MigrateCore()
     {
-        using var connection = OpenConnection();
+        using var connection = OpenConnection(loadVec: true);
         using (var walCmd = connection.CreateCommand())
         {
             walCmd.CommandText = """
@@ -316,21 +612,31 @@ public sealed class KnowledgeDb : IDisposable
 
             if (hasDocs || hasMemories)
             {
-                CreatePreMigrationBackupIfNeeded(connection);
+                var backupSuffix = currentVersion == 0 ? ".pre-schema-v1.bak" : $".pre-schema-v{CurrentSchemaVersion}.bak";
+                CreatePreMigrationBackupIfNeeded(connection, backupSuffix);
             }
 
             using var tx = connection.BeginTransaction(deferred: false);
-            if (ReadUserVersion(connection, tx) < CurrentSchemaVersion)
+            var versionInTx = ReadUserVersion(connection, tx);
+            if (versionInTx < CurrentSchemaVersion)
             {
                 var hasDocsInTx = TableExists(connection, "knowledge_docs", tx);
                 var hasMemoriesInTx = TableExists(connection, "agent_memories", tx);
-                if (hasDocsInTx || hasMemoriesInTx)
+
+                if (versionInTx == 0)
                 {
-                    MigrateLegacyTablesToV1(connection, tx, hasDocsInTx, hasMemoriesInTx);
+                    if (hasDocsInTx || hasMemoriesInTx)
+                    {
+                        MigrateLegacyTablesToV2(connection, tx, hasDocsInTx, hasMemoriesInTx);
+                    }
+                    else
+                    {
+                        CreateFreshSchemaV2(connection, tx);
+                    }
                 }
                 else
                 {
-                    CreateFreshSchemaV1(connection, tx);
+                    UpgradeSchemaV1ToV2(connection, tx);
                 }
 
                 ExecuteNonQuery(connection, tx, $"PRAGMA user_version = {CurrentSchemaVersion};");
@@ -361,14 +667,14 @@ public sealed class KnowledgeDb : IDisposable
         VectorEnabled = true;
     }
 
-    private void CreatePreMigrationBackupIfNeeded(SqliteConnection sourceConnection)
+    private void CreatePreMigrationBackupIfNeeded(SqliteConnection sourceConnection, string suffix)
     {
-        if (string.Equals(DbPath, ":memory:", StringComparison.OrdinalIgnoreCase) || !File.Exists(DbPath))
+        if (_isMemoryDb || !File.Exists(DbPath))
         {
             return;
         }
 
-        var backupPath = DbPath + ".pre-schema-v1.bak";
+        var backupPath = DbPath + suffix;
         if (File.Exists(backupPath))
         {
             return;
@@ -386,14 +692,15 @@ public sealed class KnowledgeDb : IDisposable
         sourceConnection.BackupDatabase(backupConnection);
     }
 
-    private static void CreateFreshSchemaV1(SqliteConnection connection, SqliteTransaction tx)
+    private static void CreateFreshSchemaV2(SqliteConnection connection, SqliteTransaction tx)
     {
         ExecuteNonQuery(connection, tx, KnowledgeDocsTableSql);
         ExecuteNonQuery(connection, tx, AgentMemoriesTableSql);
+        ExecuteNonQuery(connection, tx, AuxiliaryTablesV2Sql);
         ExecuteNonQuery(connection, tx, IndexesTriggersAndFtsSql);
     }
 
-    private static void MigrateLegacyTablesToV1(
+    private static void MigrateLegacyTablesToV2(
         SqliteConnection connection,
         SqliteTransaction tx,
         bool hasDocs,
@@ -417,9 +724,82 @@ public sealed class KnowledgeDb : IDisposable
             ExecuteNonQuery(connection, tx, AgentMemoriesTableSql);
         }
 
+        ExecuteNonQuery(connection, tx, AuxiliaryTablesV2Sql);
         ExecuteNonQuery(connection, tx, IndexesTriggersAndFtsSql);
         ExecuteNonQuery(connection, tx, "INSERT INTO knowledge_fts(knowledge_fts) VALUES('rebuild');");
+        ExecuteNonQuery(connection, tx, "INSERT INTO knowledge_fts_tok(knowledge_fts_tok) VALUES('rebuild');");
         ExecuteNonQuery(connection, tx, "INSERT INTO agent_memories_fts(agent_memories_fts) VALUES('rebuild');");
+        ExecuteNonQuery(connection, tx, "INSERT INTO agent_memories_fts_tok(agent_memories_fts_tok) VALUES('rebuild');");
+        BackfillDocLinksAndHashes(connection, tx);
+    }
+
+    private static void UpgradeSchemaV1ToV2(SqliteConnection connection, SqliteTransaction tx)
+    {
+        ExecuteNonQuery(connection, tx, AuxiliaryTablesV2Sql);
+        ExecuteNonQuery(connection, tx, IndexesTriggersAndFtsSql);
+        ExecuteNonQuery(connection, tx, "INSERT INTO knowledge_fts_tok(knowledge_fts_tok) VALUES('rebuild');");
+        ExecuteNonQuery(connection, tx, "INSERT INTO agent_memories_fts_tok(agent_memories_fts_tok) VALUES('rebuild');");
+        BackfillDocLinksAndHashes(connection, tx);
+    }
+
+    private static void BackfillDocLinksAndHashes(SqliteConnection connection, SqliteTransaction tx)
+    {
+        var docs = new List<(string Id, string Title, string Tags, string BodyMd)>();
+        using (var select = connection.CreateCommand())
+        {
+            select.Transaction = tx;
+            select.CommandText = "SELECT id, title, tags, body_md FROM knowledge_docs;";
+            using var reader = select.ExecuteReader();
+            while (reader.Read())
+            {
+                docs.Add((
+                    reader.GetString(0),
+                    reader.GetString(1),
+                    reader.GetString(2),
+                    reader.IsDBNull(3) ? string.Empty : reader.GetString(3)));
+            }
+        }
+
+        if (docs.Count == 0)
+        {
+            return;
+        }
+
+        using var upsertHash = connection.CreateCommand();
+        upsertHash.Transaction = tx;
+        upsertHash.CommandText = """
+            INSERT INTO doc_content_hashes (doc_id, content_hash)
+            VALUES ($id, $hash)
+            ON CONFLICT(doc_id) DO UPDATE SET content_hash = excluded.content_hash;
+            """;
+        var pHashId = upsertHash.Parameters.Add("$id", SqliteType.Text);
+        var pHashVal = upsertHash.Parameters.Add("$hash", SqliteType.Text);
+
+        using var insertLink = connection.CreateCommand();
+        insertLink.Transaction = tx;
+        insertLink.CommandText = "INSERT OR IGNORE INTO doc_links (src_id, dst_id) VALUES ($src, $dst);";
+        var pSrc = insertLink.Parameters.Add("$src", SqliteType.Text);
+        var pDst = insertLink.Parameters.Add("$dst", SqliteType.Text);
+
+        foreach (var (id, title, tags, bodyMd) in docs)
+        {
+            pHashId.Value = id;
+            pHashVal.Value = TextFormatting.ComputeContentHash(title, tags, bodyMd);
+            upsertHash.ExecuteNonQuery();
+
+            var links = TextFormatting.ExtractWikiLinks(bodyMd);
+            foreach (var dst in links)
+            {
+                if (string.Equals(id, dst, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                pSrc.Value = id;
+                pDst.Value = dst;
+                insertLink.ExecuteNonQuery();
+            }
+        }
     }
 
     private static void MigrateKnowledgeDocsTable(SqliteConnection connection, SqliteTransaction tx)
@@ -647,7 +1027,26 @@ public sealed class KnowledgeDb : IDisposable
 
     public void Dispose()
     {
+        lock (_genLock)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            ReleaseGenConnectionLocked();
+        }
+
+        VectorIndex.Dispose();
+
         using var conn = new SqliteConnection(ConnectionString);
         SqliteConnection.ClearPool(conn);
+    }
+
+    private sealed class ConnectionInitState
+    {
+        public bool PragmasApplied;
+        public bool VecLoaded;
     }
 }
