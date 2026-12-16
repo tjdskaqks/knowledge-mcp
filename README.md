@@ -96,6 +96,7 @@ By default (`localSummarizer=off`), `KnowledgeMcp` makes **zero LLM calls**. Ena
 | `qwen4:35b-a3b` | ~36–37 GB | **64 GB+ RAM / discrete GPU** | Frontier local | Exceeds 32 GB RAM (swaps) | Workstation only |
 
 > **Why `--think=false` matters:** Qwen 3.5 enables `<think>` reasoning by default, which burns 50–80s on laptop CPUs. `solo-goal-harness v2.6` automatically passes `ollama run --think=false`, strips any stray `<think>...</think>` blocks before JSON extraction, and ignores embedding-only models (`nomic-embed-text`, `bge-m3`, `qwen3-embedding`).
+> **RAM tip:** Ollama automatically unloads `qwen3.5:4b` (~3.3 GB) after its default 5-minute idle `keep_alive` window, or you can free RAM immediately anytime with `ollama stop qwen3.5:4b`.
 
 ```bash
 # 1) Pull a lightweight local model (recommended for 16–32 GB RAM)
@@ -271,7 +272,7 @@ python plugins/solo-goal-harness/scripts/goal_guard.py config --preset strict
 | `search_tech_radar` | `query=""`, `kind?`, `limit=5` (max 10), `detail="standard"\|"compact"`, `queries?` (up to 5) | Hybrid Dual-FTS5 + SIMD vector RRF search (with relaxed OR fallback & single-round-trip `queries[]` fusion) returning summaries, `estTokens`, and `headings` previews |
 | `get_item` | `id=""`, `section?`, `max_chars=32000`, `query?`, `ids?` (up to 10), `from_line?`, `line_count?` | Returns full body (`[500, 32000]` cap), batch multi-ID fetch (`ids`), line slicing (`from_line`/`line_count`), single `##`/`###` section, or **query-focused matching excerpts (`query`)**, plus `headings`, outgoing `linkedIds`, and incoming **`backlinks`** |
 | `get_recent` | `kind?`, `since_days=7`, `limit=10`, `detail="standard"\|"compact"` | Lists recent summaries newest-first with `estTokens` & `headings` |
-| `get_architecture_note` | `topic`, `limit=5`, `detail="standard"\|"compact"` | Hybrid search scoped strictly to personal ADR / troubleshooting notes (`kind='note'`) |
+| `get_architecture_note` | `topic=""`, `limit=5`, `detail="standard"\|"compact"` | Hybrid search scoped strictly to personal ADR / troubleshooting notes (`kind='note'`) |
 | `add_note` | `title`, `body_md`, `tags?` | Strips `<private>` & ephemeral tags, blocks secrets/BiDi spoofing, persists Markdown ADR with deterministic slug ID, and updates vector + `doc_links` backlink index |
 
 ### Multi-Agent Shared Memory (`agent_memories` — 4 tools)
@@ -338,20 +339,20 @@ gemini mcp add -s user --trust knowledge "$HOME/.knowledge-mcp/KnowledgeMcp" -- 
 
 | Model | Size (Quantized) | Multilingual & Code Quality | Local CPU Load | Best For |
 | :--- | :--- | :---: | :---: | :--- |
-| **`multilingual-e5-small`** *(Default)* | 118M (~123 MB, 384d) | Good (ideal FTS5 companion) | **Very Low** (`~5.5 ms` warm) | Standard laptops · 100–5,000 personal notes & memories |
+| **`multilingual-e5-small`** *(Default)* | 118M (~123 MB, 384d) | Good (ideal FTS5 companion) | **Very Low** (`✓ 3.4 ms` warm) | Standard laptops · 100–5,000 personal notes & memories |
 | **`EmbeddingGemma-300M`** *(Future)* | ~300M (~300 MB) | **High** (Matryoshka 768->384d) | Low–Medium | Lightweight upgrade with Matryoshka truncation |
 | **`Qwen3-Embedding-0.6B`** *(Future)* | ~600M (~600 MB, ~1.2 GB RAM) | **Top-tier** (32K context) | Medium (fast on Apple Silicon) | Large multi-thousand document corpora |
 | **`BGE-M3`** *(Future)* | 568M (~580 MB+) | High | High | Multi-representation retrieval pipelines |
 
 ```bash
 KnowledgeMcp setup [--profile auto|fts5|e5-small] [--skip-model] [--force-model] [--no-plugin] [--dry-run] [--clients=...] [--ram-mb <MB>]
-KnowledgeMcp doctor [--db <path>] [--json] [--ram-mb <MB>]
+KnowledgeMcp doctor [--db <path>] [--json] [--fix] [--vacuum] [--ram-mb <MB>]
 KnowledgeMcp serve [--db <path>]
 KnowledgeMcp collect [--db <path>]
-KnowledgeMcp import-notes <dir> [--db <path>]
+KnowledgeMcp import-notes <dir> [--prune] [--force] [--db <path>]
 KnowledgeMcp export-notes <out-dir> [--notes-only] [--db <path>]
 KnowledgeMcp embed [--db <path>] [--reindex]
-KnowledgeMcp remember [--category <cat>] [--project <slug>] [--slot <slot>] [--ttl-days <N>] [--fact <text> | --stdin] [--batch-json] [--no-embed] [--db <path>]
+KnowledgeMcp remember [--category <cat>] [--project <slug>] [--slot <slot>] [--ttl-days <N>] [--related-files <csv>] [--fact <text> | --stdin] [--batch-json] [--no-embed] [--db <path>]
 
 # Run full test suite (.NET + Python plugin)
 dotnet test KnowledgeMcp.sln
@@ -370,7 +371,7 @@ dotnet run -c Release --project bench/KnowledgeMcp.Bench -- --docs 1000 --memori
 - Product positioning SSOT: [`.agents/product-marketing.md`](.agents/product-marketing.md)
 - Security policy & threat model: [`SECURITY.md`](SECURITY.md)
 
-### `v2.6.0` — 9-Tool Audit & Deduplication, Table-Isolated Cache/SIMD & Qwen 3.5 On-Device Summarizer (`132/132` Tests)
+### [`v2.6.0`](https://github.com/tjdskaqks/knowledge-mcp/releases/tag/v2.6.0) — 9-Tool Audit & Deduplication, Table-Isolated Cache/SIMD & Qwen 3.5 On-Device Summarizer (`132/132` Tests)
 - **On-Device LLM Summarizer Upgrade (`HardwareProbe.cs`, `goal_guard.py`)**: Prioritized 2026 local models (`qwen3.5:4b` -> `qwen3.5:2b` -> `qwen2.5:3b`), excluded embedding-only models (`nomic-embed-text`, `bge-m3`, `qwen3-embedding`), added automatic `ollama run --think=false` + pre-parse `<think>...</think>` stripping, Windows `%LOCALAPPDATA%\Programs\Ollama\ollama.exe` discovery, Windows `cp949` UTF-8 `stdin` fix (`Program.cs` UTF-8 `StreamReader` + `ensure_ascii=True`), and multi-flag `config --set` (`action="extend"`). Verified live on `i7-1360P` laptop CPU: **`9.8s` warm / `21.2s` cold**.
 - **Performance & Deduplication**: Split `doc_write_gen` / `mem_write_gen` so `remember()` keeps document `ReadCache` and document SIMD vector snapshots warm; fused `get_project_context` into 1 `UNION ALL` SQL query (`0.328 ms` p50); upgraded `ReadCache` to TTL-first + oldest-25% targeted eviction with stale-generation overwrite guard; added `SearchValues<string>` SIMD fast-path in `ContentSecurityGuard`; batched `GetBacklinksBatchAsync` in `get_item(ids)`; parallelized `SearchMultiQueryAsync`/`RecallMultiQueryAsync` via `Task.WhenAll` + `RankFusion.FuseMany`/`MergeUnique`; fixed `LocalOnnxEmbeddingProvider` lock-free `Volatile` init and throttled `PersistentQueryVectorCache` eviction checks.
 - **9-Tool Edge-Case & Security Audit Fixes**: Fixed out-of-range `from_line` 32 KB leak & `int.MaxValue` overflow in `get_item`, preserved CommonMark `## C#`/`## F#` headings & snippets, added secret/BiDi checks to `add_note(tags)`, sanitized `SimilarExisting` vector neighbors & expiry checks, enabled empty-query filtered `recall` + `around_id="auto"`, canonicalized timezone `date_start`/`date_end` bounds, fixed `RememberCliService` `Merged`/`Superseded` counts, scoped `apply_patch` scan to added `+` lines, scoped `fileContextHint` to project, supplemented active sessions with up to 2 `global` preferences, and bypassed Windows Store Python stubs in `run-py.cmd` (**132/132 automated tests**: `93 .NET` + `39 Python`).

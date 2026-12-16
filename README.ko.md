@@ -96,6 +96,7 @@ irm https://raw.githubusercontent.com/tjdskaqks/knowledge-mcp/master/scripts/ins
 | `qwen4:35b-a3b` | ~36~37 GB | **64 GB+ RAM / 고사양 GPU** | 최상급 | 32 GB RAM 초과 (스왑 발생) | 워크스테이션 전용 |
 
 > **왜 `--think=false`가 필수인가요?** `Qwen 3.5`는 기본값이 사고(`<think>`) 모드라 CPU에서 50~80초를 소모합니다. `solo-goal-harness v2.6`은 자동으로 `ollama run --think=false`를 호출하고 잔여 `<think>...</think>` 블록을 JSON 파싱 전에 제거하며, `nomic-embed-text`·`bge-m3`·`qwen3-embedding` 같은 임베딩 전용 모델은 자동 제외합니다.
+> **RAM 관리 팁:** Ollama는 기본 `keep_alive`(약 5분) 유휴 후 `qwen3.5:4b`(~3.3 GB)를 자동으로 RAM에서 해제하며, 필요 시 `ollama stop qwen3.5:4b`로 즉시 비울 수 있습니다.
 
 ```bash
 # 1) 경량 로컬 모델 1개 다운로드 (16~32 GB RAM 기준)
@@ -271,7 +272,7 @@ python plugins/solo-goal-harness/scripts/goal_guard.py config --preset strict
 | `search_tech_radar` | `query=""`, `kind?`, `limit=5` (최대 10), `detail="standard"\|"compact"`, `queries?` (최대 5개) | Dual-FTS5 + 인메모리 SIMD RRF 검색(Relaxed OR 폴백 및 단일 왕복 `queries[]` 융합), 요약·`estTokens`·`headings` 반환 |
 | `get_item` | `id=""`, `section?`, `max_chars=32000`, `query?`, `ids?` (최대 10개), `from_line?`, `line_count?` | 본문(`[500, 32000]` 캡), 배치 다중 조회(`ids`), 라인 슬라이싱(`from_line`/`line_count`), 특정 섹션, **쿼리 기반 스마트 발췌(`query`)** + `headings`·`linkedIds`·역방향 **`backlinks`** 반환 |
 | `get_recent` | `kind?`, `since_days=7`, `limit=10`, `detail="standard"\|"compact"` | 최근 항목 요약 목록을 최신순 반환(`estTokens`, `headings` 포함) |
-| `get_architecture_note` | `topic`, `limit=5`, `detail="standard"\|"compact"` | `kind='note'` 범위 개인 ADR/트러블슈팅 노트 하이브리드 검색 |
+| `get_architecture_note` | `topic=""`, `limit=5`, `detail="standard"\|"compact"` | `kind='note'` 범위 개인 ADR/트러블슈팅 노트 하이브리드 검색 |
 | `add_note` | `title`, `body_md`, `tags?` | `<private>`·임시 태그 제거, 시크릿/BiDi 차단 후 결정적 슬러그 ID로 저장 및 벡터·`doc_links` 백링크 색인 갱신 |
 
 ### 멀티 에이전트 공유 메모리 (`agent_memories` — 4종)
@@ -338,20 +339,20 @@ gemini mcp add -s user --trust knowledge "$HOME/.knowledge-mcp/KnowledgeMcp" -- 
 
 | 모델 | 크기 (양자화 기준) | 한국어·코드 검색 품질 | 로컬 CPU 부담 | 추천 시나리오 |
 | :--- | :--- | :---: | :---: | :--- |
-| **`multilingual-e5-small`** *(기본 내장)* | 118M (~123 MB, 384d) | 중상 (FTS5 보조 최적) | **매우 낮음** (`~5.5 ms` 웜) | 일반 노트북 CPU · 100~5,000건 개인 지식 DB |
+| **`multilingual-e5-small`** *(기본 내장)* | 118M (~123 MB, 384d) | 중상 (FTS5 보조 최적) | **매우 낮음** (`✓ 3.4 ms` 웜) | 일반 노트북 CPU · 100~5,000건 개인 지식 DB |
 | **`EmbeddingGemma-300M`** *(향후)* | ~300M (~300 MB) | **상** (Matryoshka 768→384d) | 낮음~중간 | 경량 업그레이드 1순위 |
 | **`Qwen3-Embedding-0.6B`** *(향후)* | ~600M (~600 MB, ~1.2 GB RAM) | **최상** (32K 컨텍스트) | 중간 (Apple Silicon 쾌적) | 대규모 한국어 문서 시맨틱 검색 |
 | **`BGE-M3`** *(향후)* | 568M (~580 MB+) | 상 | 높음 | 복합 검색 파이프라인 |
 
 ```bash
 KnowledgeMcp setup [--profile auto|fts5|e5-small] [--skip-model] [--force-model] [--no-plugin] [--dry-run] [--clients=...] [--ram-mb <MB>]
-KnowledgeMcp doctor [--db <path>] [--json] [--ram-mb <MB>]
+KnowledgeMcp doctor [--db <path>] [--json] [--fix] [--vacuum] [--ram-mb <MB>]
 KnowledgeMcp serve [--db <path>]
 KnowledgeMcp collect [--db <path>]
-KnowledgeMcp import-notes <dir> [--db <path>]
+KnowledgeMcp import-notes <dir> [--prune] [--force] [--db <path>]
 KnowledgeMcp export-notes <out-dir> [--notes-only] [--db <path>]
 KnowledgeMcp embed [--db <path>] [--reindex]
-KnowledgeMcp remember [--category <cat>] [--project <slug>] [--slot <slot>] [--ttl-days <N>] [--fact <text> | --stdin] [--batch-json] [--no-embed] [--db <path>]
+KnowledgeMcp remember [--category <cat>] [--project <slug>] [--slot <slot>] [--ttl-days <N>] [--related-files <csv>] [--fact <text> | --stdin] [--batch-json] [--no-embed] [--db <path>]
 
 # 전체 테스트 실행 (.NET + Python 플러그인)
 dotnet test KnowledgeMcp.sln
@@ -370,7 +371,7 @@ dotnet run -c Release --project bench/KnowledgeMcp.Bench -- --docs 1000 --memori
 - 제품 포지셔닝 SSOT: [`.agents/product-marketing.md`](.agents/product-marketing.md)
 - 보안 정책 및 위협 모델: [`SECURITY.md`](SECURITY.md)
 
-### `v2.6.0` — 9개 MCP 툴 전수 감사·중복 제거, 테이블 분리 캐시/SIMD, Qwen 3.5 온디바이스 요약 (`132/132` 테스트)
+### [`v2.6.0`](https://github.com/tjdskaqks/knowledge-mcp/releases/tag/v2.6.0) — 9개 MCP 툴 전수 감사·중복 제거, 테이블 분리 캐시/SIMD, Qwen 3.5 온디바이스 요약 (`132/132` 테스트)
 - **온디바이스 LLM 요약 업그레이드 (`HardwareProbe.cs`, `goal_guard.py`)**: 2026 경량 모델 우선순위(`qwen3.5:4b` → `qwen3.5:2b` → `qwen2.5:3b` 등) 적용, 임베딩 전용 모델(`nomic-embed-text`, `bge-m3`, `qwen3-embedding`) 자동 제외, `ollama run --think=false` 자동 전달 + `<think>...</think>` 사전 스트립, Windows `%LOCALAPPDATA%\Programs\Ollama\ollama.exe` 폴백 및 Windows `cp949` UTF-8 `stdin` 깨짐 수정(`Program.cs` `StreamReader(UTF-8)` + `ensure_ascii=True`), `config --set` 다중 지정(`action="extend"`) 수정. `i7-1360P` 노트북 CPU 실측 **웜 `9.8초` / 콜드 `21.2초`**.
 - **성능 최적화 & 코드 중복 제거**: `doc_write_gen` / `mem_write_gen` 테이블별 분리(`remember()` 호출 시 문서 캐시·문서 SIMD 벡터 스냅샷 유지), `get_project_context` 4개 순차 쿼리를 단일 **`UNION ALL`** SQL로 통합(p50 `0.328 ms`), `ReadCache` TTL 우선 + 최하위 25% 표적 축출 및 stale-generation 덮어쓰기 방지, `ContentSecurityGuard` `SearchValues<string>` SIMD 고속 경로, `get_item(ids)` 배치 `GetBacklinksBatchAsync`(N+1 제거), `SearchMultiQueryAsync`/`RecallMultiQueryAsync` `Task.WhenAll` 병렬화 및 `RankFusion.FuseMany`/`MergeUnique` 통합, `LocalOnnxEmbeddingProvider` lock-free `Volatile` 수정 및 `PersistentQueryVectorCache` 32회당 1회 축출 스로틀.
 - **9개 MCP 툴·보안 엣지케이스 전수 수정**: `get_item` 범위 초과 `from_line` 본문 32 KB 유출 및 `int.MaxValue` 오버플로 수정, CommonMark `## C#`/`## F#` 헤딩·스니펫 매칭 수정, `add_note` `tags` 시크릿/BiDi 검사 추가, `FindVectorNeighborsAsync` `SimilarExisting` 읽기 보안 정화 및 만료 필터 추가, 빈 쿼리 `recall(project, category)`/`around_id="auto"` 허용, 타임존 포함 `date_start`/`date_end` UTC 정규화, `RememberCliService` `Merged`/`Superseded` 카운터 수정, `goal_guard.py` `apply_patch` 추가 라인(`+`) 전용 스캔·프로젝트 스코프 `fileContextHint`·`global` `preference` 보강·`run-py.cmd` Windows Store 스텁 우회 (**132/132 자동화 테스트**: `.NET` 93 + `Python` 39).
