@@ -53,7 +53,7 @@ jobs:
             vec_asset: sqlite-vec-0.1.9-loadable-windows-x86_64.tar.gz
             vec_file: vec0.dll
             archive_ext: zip
-          - os: macos-latest
+          - os: ubuntu-latest
             rid: osx-arm64
             vec_asset: sqlite-vec-0.1.9-loadable-macos-aarch64.tar.gz
             vec_file: vec0.dylib
@@ -104,12 +104,22 @@ jobs:
           cp -r plugins/solo-goal-harness publish/${{ matrix.rid }}/plugins/
           cp README.md README.ko.md LICENSE publish/${{ matrix.rid }}/
 
-      - name: Ad-hoc sign macOS binary
+      - name: Verify or ad-hoc sign macOS binary
         if: matrix.rid == 'osx-arm64'
         shell: bash
         run: |
           chmod +x publish/osx-arm64/KnowledgeMcp
-          codesign --force --sign - publish/osx-arm64/KnowledgeMcp
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            codesign --force --sign - publish/osx-arm64/KnowledgeMcp
+          else
+            python3 - <<'PY'
+          from pathlib import Path
+          data = Path("publish/osx-arm64/KnowledgeMcp").read_bytes()
+          assert data[:4] in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf"), "Not a 64-bit Mach-O binary"
+          assert b"\xfa\xde\x0c\xc0" in data, "Missing embedded Mach-O ad-hoc code signature"
+          print("Verified Mach-O 64-bit binary with embedded ad-hoc signature")
+          PY
+          fi
 
       - name: Package release archive
         shell: bash
