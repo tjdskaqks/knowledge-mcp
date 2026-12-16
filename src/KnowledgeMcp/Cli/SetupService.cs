@@ -70,6 +70,15 @@ public static partial class SetupService
         Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
     };
 
+    private static readonly JsonSerializerOptions DoctorJsonOptions = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull,
+        WriteIndented = true,
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+        TypeInfoResolver = KnowledgeJsonContext.Default
+    };
+
     public static async Task<int> RunSetupAsync(
         string dbPath,
         bool skipModel,
@@ -103,69 +112,76 @@ public static partial class SetupService
         Console.WriteLine($"[Setup] profile : {normalizedProfile} (hardware={hw.LogicalCores}c, availRam={hw.AvailableRamMb} MB, e5Fit={e5Fit.FitLevel})");
         Console.WriteLine($"[Setup] dryRun  : {dryRun}");
 
-        if (!dryRun)
+        KnowledgeDb? setupDb = null;
+        try
         {
-            using var db = KnowledgeDb.Initialize(fullDbPath);
-            Console.WriteLine($"[Setup] SQLite WAL initialized (vec0 loaded={db.VectorEnabled})");
-        }
-
-        if (!skipModel)
-        {
-            if (hw.FreeDiskMb >= 0 && hw.FreeDiskMb < 250 && !modelAlreadyAvailable)
+            if (!dryRun)
             {
-                Console.Error.WriteLine($"[Setup] Insufficient free disk space ({hw.FreeDiskMb} MB available, >= 250 MB required for multilingual-e5-small). Re-run with '--skip-model' or '--profile=fts5'.");
-                return 1;
+                setupDb = KnowledgeDb.Initialize(fullDbPath);
+                Console.WriteLine($"[Setup] SQLite WAL initialized (vec0 loaded={setupDb.VectorEnabled})");
             }
 
-            if (string.Equals(e5Fit.FitLevel, "TooLarge", StringComparison.Ordinal))
+            if (!skipModel)
             {
-                if (normalizedProfile == "auto")
+                if (hw.FreeDiskMb >= 0 && hw.FreeDiskMb < 250 && !modelAlreadyAvailable)
                 {
-                    Console.WriteLine($"[Setup] Low RAM/resources detected ({hw.AvailableRamMb} MB avail) — auto-selecting FTS5-only profile (--profile=auto).");
-                    skipModel = true;
+                    Console.Error.WriteLine($"[Setup] Insufficient free disk space ({hw.FreeDiskMb} MB available, >= 250 MB required for multilingual-e5-small). Re-run with '--skip-model' or '--profile=fts5'.");
+                    return 1;
+                }
+
+                if (string.Equals(e5Fit.FitLevel, "TooLarge", StringComparison.Ordinal))
+                {
+                    if (normalizedProfile == "auto")
+                    {
+                        Console.WriteLine($"[Setup] Low RAM/resources detected ({hw.AvailableRamMb} MB avail) — auto-selecting FTS5-only profile (--profile=auto).");
+                        skipModel = true;
+                    }
+                    else
+                    {
+                        Console.WriteLine($"[Setup][Warn] Host has limited available RAM ({hw.AvailableRamMb} MB) — multilingual-e5-small (~350 MB RSS) may swap. Consider '--skip-model' or '--profile=auto'.");
+                    }
+                }
+            }
+
+            if (!skipModel)
+            {
+                if (dryRun)
+                {
+                    Console.WriteLine($"[Setup] (dry-run) Would ensure multilingual-e5-small ONNX files in {modelDir}");
                 }
                 else
                 {
-                    Console.WriteLine($"[Setup][Warn] Host has limited available RAM ({hw.AvailableRamMb} MB) — multilingual-e5-small (~350 MB RSS) may swap. Consider '--skip-model' or '--profile=auto'.");
+                    await DownloadModelIfNeededAsync(httpClient, modelDir, forceModel, ct);
                 }
-            }
-        }
-
-        if (!skipModel)
-        {
-            if (dryRun)
-            {
-                Console.WriteLine($"[Setup] (dry-run) Would ensure multilingual-e5-small ONNX files in {modelDir}");
             }
             else
             {
-                await DownloadModelIfNeededAsync(httpClient, modelDir, forceModel, ct);
+                Console.WriteLine("[Setup] Skipped ONNX model download (--skip-model / FTS5-only). Running in FTS5-only mode until model is installed.");
             }
-        }
-        else
-        {
-            Console.WriteLine("[Setup] Skipped ONNX model download (--skip-model / FTS5-only). Running in FTS5-only mode until model is installed.");
-        }
 
-        var selectedClients = ParseSelectedClients(clientsArg);
-        if (selectedClients.Count > 0)
-        {
-            await ConfigureClientsAsync(selectedClients, exePath, fullDbPath, dryRun, ct);
-        }
+            var selectedClients = ParseSelectedClients(clientsArg);
+            if (selectedClients.Count > 0)
+            {
+                await ConfigureClientsAsync(selectedClients, exePath, fullDbPath, dryRun, ct);
+            }
 
-        if (installPlugin)
-        {
-            InstallBundledGoalHarnessPlugin(dryRun);
-        }
+            if (installPlugin)
+            {
+                InstallBundledGoalHarnessPlugin(dryRun);
+            }
 
-        if (!dryRun)
-        {
-            using var db = KnowledgeDb.Initialize(fullDbPath);
-            var report = await InspectHealthAsync(db, ramMbOverride: ramMbOverride, ct: ct);
-            PrintDoctorReport(report);
-        }
+            if (!dryRun && setupDb is not null)
+            {
+                var report = await InspectHealthAsync(setupDb, ramMbOverride: ramMbOverride, ct: ct);
+                PrintDoctorReport(report);
+            }
 
-        return 0;
+            return 0;
+        }
+        finally
+        {
+            setupDb?.Dispose();
+        }
     }
 
     public static async Task<int> RunDoctorAsync(
@@ -280,17 +296,7 @@ public static partial class SetupService
     }
 
     public static string FormatDoctorReportJson(DoctorReport report)
-    {
-        var options = new JsonSerializerOptions
-        {
-            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-            DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull,
-            WriteIndented = true,
-            Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
-            TypeInfoResolver = KnowledgeJsonContext.Default
-        };
-        return JsonSerializer.Serialize(report, options);
-    }
+        => JsonSerializer.Serialize(report, DoctorJsonOptions);
 
     public static async Task<DoctorReport> InspectHealthAsync(
         KnowledgeDb db,

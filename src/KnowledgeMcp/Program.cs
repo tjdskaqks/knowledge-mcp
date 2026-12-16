@@ -311,7 +311,7 @@ static async Task<int> RunEmbedAsync(string dbPath, bool reindex)
         db,
         memoryTargets,
         static m => m.Id,
-        static m => $"[{m.Project}/{m.Category}] {m.Fact}",
+        static m => LocalOnnxEmbeddingProvider.BuildMemoryEmbeddingText(m.Project, m.Category, m.Fact),
         (batch, ct) => memoryRepository.UpsertMemoryVectorBatchAsync(batch, ct));
 
     var totalDocs = await repository.CountAsync();
@@ -419,6 +419,7 @@ static HttpClient CreateCollectorHttpClient()
 
 static async Task<int> RunRememberCliAsync(ParsedCli parsed)
 {
+    Console.InputEncoding = Encoding.UTF8;
     Console.OutputEncoding = Encoding.UTF8;
     using var db = KnowledgeDb.Initialize(parsed.DbPath);
     var memoryRepository = new MemoryRepository(db);
@@ -430,7 +431,8 @@ static async Task<int> RunRememberCliAsync(ParsedCli parsed)
         string rawJson;
         if (parsed.ReadStdin || Console.IsInputRedirected)
         {
-            rawJson = await Console.In.ReadToEndAsync();
+            using var reader = new StreamReader(Console.OpenStandardInput(), Encoding.UTF8, detectEncodingFromByteOrderMarks: true, leaveOpen: true);
+            rawJson = await reader.ReadToEndAsync();
         }
         else if (!string.IsNullOrWhiteSpace(parsed.Fact))
         {
@@ -457,7 +459,8 @@ static async Task<int> RunRememberCliAsync(ParsedCli parsed)
         var factText = parsed.Fact;
         if (string.IsNullOrWhiteSpace(factText) && (parsed.ReadStdin || Console.IsInputRedirected))
         {
-            factText = (await Console.In.ReadToEndAsync()).Trim();
+            using var reader = new StreamReader(Console.OpenStandardInput(), Encoding.UTF8, detectEncodingFromByteOrderMarks: true, leaveOpen: true);
+            factText = (await reader.ReadToEndAsync()).Trim();
         }
 
         if (string.IsNullOrWhiteSpace(factText))

@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -56,6 +58,7 @@ public static class TextFormatting
         }
 
         var inFrontmatter = false;
+        var inCodeFence = false;
         var lineIndex = 0;
 
         foreach (var rawLine in markdown.AsSpan().EnumerateLines())
@@ -80,7 +83,13 @@ public static class TextFormatting
                 continue;
             }
 
-            if (line.IsEmpty || line[0] == '#' || line.StartsWith("```".AsSpan(), StringComparison.Ordinal))
+            if (IsCodeFence(line))
+            {
+                inCodeFence = !inCodeFence;
+                continue;
+            }
+
+            if (inCodeFence || line.IsEmpty || line[0] == '#')
             {
                 continue;
             }
@@ -135,10 +144,42 @@ public static class TextFormatting
             return string.Empty;
         }
 
-        var sb = new StringBuilder(value.Length);
+        // Zero-allocation fast path when already trimmed and normalized to single ASCII spaces.
+        var span = value.AsSpan();
+        var needsNormalize = char.IsWhiteSpace(span[0]) || char.IsWhiteSpace(span[^1]);
+        if (!needsNormalize)
+        {
+            var prevSpace = false;
+            for (var i = 0; i < span.Length; i++)
+            {
+                var ch = span[i];
+                if (char.IsWhiteSpace(ch))
+                {
+                    if (ch != ' ' || prevSpace)
+                    {
+                        needsNormalize = true;
+                        break;
+                    }
+
+                    prevSpace = true;
+                }
+                else
+                {
+                    prevSpace = false;
+                }
+            }
+        }
+
+        if (!needsNormalize)
+        {
+            return value;
+        }
+
+        var trimmed = span.Trim();
+        var sb = new StringBuilder(trimmed.Length);
         var previousWasSpace = false;
 
-        foreach (var ch in value.Trim())
+        foreach (var ch in trimmed)
         {
             if (char.IsWhiteSpace(ch))
             {
@@ -162,22 +203,83 @@ public static class TextFormatting
 
     public static string ComputeContentHash(string title, string tags, string bodyMd)
     {
-        var input = string.Concat(title, "\0", tags, "\0", bodyMd);
-        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(input));
-        return Convert.ToHexStringLower(hash);
+        using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var buffer = ArrayPool<byte>.Shared.Rent(4096);
+        ReadOnlySpan<byte> sep = [0];
+        try
+        {
+            AppendUtf8(hasher, title, buffer);
+            hasher.AppendData(sep);
+            AppendUtf8(hasher, tags, buffer);
+            hasher.AppendData(sep);
+            AppendUtf8(hasher, bodyMd, buffer);
+
+            Span<byte> hash = stackalloc byte[32];
+            hasher.GetHashAndReset(hash);
+            return Convert.ToHexStringLower(hash);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
     }
+
+    private static void AppendUtf8(IncrementalHash hasher, string text, byte[] buffer)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return;
+        }
+
+        const int maxCharsPerChunk = 1024;
+        var offset = 0;
+        while (offset < text.Length)
+        {
+            var count = Math.Min(maxCharsPerChunk, text.Length - offset);
+            // Avoid splitting a UTF-16 surrogate pair across chunks.
+            if (offset + count < text.Length && char.IsHighSurrogate(text[offset + count - 1]))
+            {
+                count--;
+            }
+
+            var bytesWritten = Encoding.UTF8.GetBytes(text.AsSpan(offset, count), buffer);
+            hasher.AppendData(buffer.AsSpan(0, bytesWritten));
+            offset += count;
+        }
+    }
+
+    public static string? TruncateWithBanner(string? text, int maxChars)
+        => text is null || text.Length <= maxChars
+            ? text
+            : string.Concat(text.AsSpan(0, maxChars), $"\n\n...[truncated: exceeded {maxChars:N0} chars]");
+
+    public static DateTimeOffset ParseUtcIso(string? raw)
+        => DateTimeOffset.TryParse(
+            raw,
+            CultureInfo.InvariantCulture,
+            DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
+            out var dto)
+            ? dto
+            : DateTimeOffset.UtcNow;
 
     public static (IReadOnlyList<string> Headings, IReadOnlyList<string> WikiLinks) ExtractHeadingsAndWikiLinks(
         string? markdown,
         int maxLinks = 20)
+        => ScanHeadingsAndWikiLinks(markdown, collectHeadings: true, collectLinks: true, maxLinks);
+
+    private static (IReadOnlyList<string> Headings, IReadOnlyList<string> WikiLinks) ScanHeadingsAndWikiLinks(
+        string? markdown,
+        bool collectHeadings,
+        bool collectLinks,
+        int maxLinks)
     {
         if (string.IsNullOrWhiteSpace(markdown))
         {
             return ([], []);
         }
 
-        var headings = new List<string>();
-        var links = new List<string>();
+        List<string>? headings = collectHeadings ? [] : null;
+        List<string>? links = collectLinks && maxLinks > 0 ? [] : null;
         HashSet<string>? seenLinks = null;
         var inCodeFence = false;
 
@@ -195,12 +297,12 @@ public static class TextFormatting
                 continue;
             }
 
-            if (TryParseHeading(trimmed, out var level, out var headingText) && level >= 2)
+            if (headings is not null && TryParseHeading(trimmed, out var level, out var headingText) && level >= 2)
             {
                 headings.Add(headingText.ToString());
             }
 
-            if (links.Count < maxLinks && rawLine.IndexOf("[[".AsSpan(), StringComparison.Ordinal) >= 0)
+            if (links is not null && links.Count < maxLinks && rawLine.IndexOf("[[".AsSpan(), StringComparison.Ordinal) >= 0)
             {
                 var span = rawLine;
                 while (!span.IsEmpty && links.Count < maxLinks)
@@ -237,10 +339,15 @@ public static class TextFormatting
 
                     span = span[(close + 2)..];
                 }
+
+                if (!collectHeadings && links.Count >= maxLinks)
+                {
+                    break;
+                }
             }
         }
 
-        return (headings, links);
+        return (headings ?? (IReadOnlyList<string>)[], links ?? (IReadOnlyList<string>)[]);
     }
 
     public static string? SliceLines(string? text, int fromLine, int lineCount)
@@ -250,10 +357,10 @@ public static class TextFormatting
             return null;
         }
 
-        var startLine = Math.Max(1, fromLine);
-        var endLine = startLine + Math.Max(1, lineCount) - 1;
+        long startLine = Math.Max(1, fromLine);
+        long endLine = startLine + Math.Max(1, lineCount) - 1L;
         var sb = new StringBuilder();
-        var lineNum = 0;
+        long lineNum = 0;
         var captured = 0;
 
         foreach (var rawLine in text.AsSpan().EnumerateLines())
@@ -324,102 +431,10 @@ public static class TextFormatting
     }
 
     public static IReadOnlyList<string> ExtractWikiLinks(string? markdown, int maxCount = 20)
-    {
-        if (string.IsNullOrWhiteSpace(markdown) || maxCount <= 0)
-        {
-            return [];
-        }
-
-        var links = new List<string>();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var inCodeFence = false;
-
-        foreach (var rawLine in markdown.AsSpan().EnumerateLines())
-        {
-            var trimmed = rawLine.Trim();
-            if (IsCodeFence(trimmed))
-            {
-                inCodeFence = !inCodeFence;
-                continue;
-            }
-
-            if (inCodeFence)
-            {
-                continue;
-            }
-
-            var span = rawLine;
-            while (!span.IsEmpty)
-            {
-                var open = span.IndexOf("[[".AsSpan(), StringComparison.Ordinal);
-                if (open < 0)
-                {
-                    break;
-                }
-
-                span = span[(open + 2)..];
-                var close = span.IndexOf("]]".AsSpan(), StringComparison.Ordinal);
-                if (close < 0)
-                {
-                    break;
-                }
-
-                var target = span[..close].Trim();
-                var pipeIdx = target.IndexOf('|');
-                if (pipeIdx >= 0)
-                {
-                    target = target[..pipeIdx].Trim();
-                }
-
-                if (!target.IsEmpty && target.Length <= 120)
-                {
-                    var value = target.ToString();
-                    if (seen.Add(value))
-                    {
-                        links.Add(value);
-                        if (links.Count >= maxCount)
-                        {
-                            return links;
-                        }
-                    }
-                }
-
-                span = span[(close + 2)..];
-            }
-        }
-
-        return links;
-    }
+        => ScanHeadingsAndWikiLinks(markdown, collectHeadings: false, collectLinks: true, maxCount).WikiLinks;
 
     public static IReadOnlyList<string> ExtractHeadings(string? markdown)
-    {
-        if (string.IsNullOrWhiteSpace(markdown))
-        {
-            return [];
-        }
-
-        var headings = new List<string>();
-        var inCodeFence = false;
-
-        foreach (var rawLine in markdown.AsSpan().EnumerateLines())
-        {
-            var trimmed = rawLine.Trim();
-            if (IsCodeFence(trimmed))
-            {
-                inCodeFence = !inCodeFence;
-                continue;
-            }
-
-            if (inCodeFence || !TryParseHeading(trimmed, out var level, out var headingText) || level < 2)
-            {
-                continue;
-            }
-
-            headings.Add(headingText.ToString());
-        }
-
-        return headings;
-    }
+        => ScanHeadingsAndWikiLinks(markdown, collectHeadings: true, collectLinks: false, maxLinks: 0).Headings;
 
     public static string? ExtractSection(string? markdown, string sectionQuery)
     {
@@ -434,26 +449,30 @@ public static class TextFormatting
             return null;
         }
 
-        return ExtractSectionCore(markdown, query, exactMatch: true)
-            ?? ExtractSectionCore(markdown, query, exactMatch: false);
-    }
+        // Single-pass scan capturing exact match (priority) and first partial match fallback simultaneously.
+        StringBuilder? exactSb = null;
+        var exactOpen = false;
+        var exactLevel = 0;
 
-    private static string? ExtractSectionCore(string markdown, string query, bool exactMatch)
-    {
-        var sb = new StringBuilder();
+        StringBuilder? partialSb = null;
+        var partialOpen = false;
+        var partialLevel = 0;
+
         var inCodeFence = false;
-        var capturing = false;
-        var captureLevel = 0;
-
         foreach (var rawLine in markdown.AsSpan().EnumerateLines())
         {
             var trimmed = rawLine.Trim();
             if (IsCodeFence(trimmed))
             {
                 inCodeFence = !inCodeFence;
-                if (capturing)
+                if (exactOpen)
                 {
-                    sb.Append(rawLine).Append('\n');
+                    exactSb!.Append(rawLine).Append('\n');
+                }
+
+                if (partialOpen)
+                {
+                    partialSb!.Append(rawLine).Append('\n');
                 }
 
                 continue;
@@ -461,27 +480,49 @@ public static class TextFormatting
 
             if (!inCodeFence && TryParseHeading(trimmed, out var level, out var headingText))
             {
-                if (capturing)
+                if (exactOpen && level <= exactLevel)
                 {
-                    if (level <= captureLevel)
-                    {
-                        break;
-                    }
+                    exactOpen = false;
+                    break; // Exact match fully captured.
                 }
-                else if (level >= 2 && MatchesHeading(headingText, query, exactMatch))
+
+                if (partialOpen && level <= partialLevel)
                 {
-                    capturing = true;
-                    captureLevel = level;
+                    partialOpen = false;
+                }
+
+                if (exactSb is null && MatchesHeading(headingText, query, exactMatch: true))
+                {
+                    exactSb = new StringBuilder();
+                    exactOpen = true;
+                    exactLevel = level;
+                }
+
+                if (partialSb is null && exactSb is null && MatchesHeading(headingText, query, exactMatch: false))
+                {
+                    partialSb = new StringBuilder();
+                    partialOpen = true;
+                    partialLevel = level;
                 }
             }
 
-            if (capturing)
+            if (exactOpen)
             {
-                sb.Append(rawLine).Append('\n');
+                exactSb!.Append(rawLine).Append('\n');
+            }
+
+            if (partialOpen)
+            {
+                partialSb!.Append(rawLine).Append('\n');
             }
         }
 
-        return capturing ? sb.ToString().TrimEnd() : null;
+        if (exactSb is not null)
+        {
+            return exactSb.ToString().TrimEnd();
+        }
+
+        return partialSb?.ToString().TrimEnd();
     }
 
     public static string? ExtractQuerySnippets(string? markdown, string query, int maxChars)
@@ -504,10 +545,10 @@ public static class TextFormatting
             return null;
         }
 
-        var scored = new List<(int Index, int Score, string? Heading, string Text)>();
+        var scored = new List<(int Index, int Score, int HeadingLevel, string? Heading, string Text)>();
         for (var i = 0; i < blocks.Count; i++)
         {
-            var (heading, blockText) = blocks[i];
+            var (headingLevel, heading, blockText) = blocks[i];
             var distinctHits = 0;
             var totalHits = 0;
             var headingMatched = false;
@@ -531,7 +572,7 @@ public static class TextFormatting
             if (distinctHits > 0)
             {
                 var score = distinctHits * 10 + totalHits * 2 + (headingMatched ? 5 : 0);
-                scored.Add((i, score, heading, blockText));
+                scored.Add((i, score, headingLevel, heading, blockText));
             }
         }
 
@@ -547,7 +588,7 @@ public static class TextFormatting
         });
 
         var budget = Math.Max(200, maxChars - 140);
-        var selected = new List<(int Index, string? Heading, string Text)>();
+        var selected = new List<(int Index, int HeadingLevel, string? Heading, string Text)>();
         var usedChars = 0;
 
         foreach (var item in scored)
@@ -558,7 +599,7 @@ public static class TextFormatting
                 continue;
             }
 
-            selected.Add((item.Index, item.Heading, item.Text));
+            selected.Add((item.Index, item.HeadingLevel, item.Heading, item.Text));
             usedChars += blockCost;
             if (usedChars >= budget)
             {
@@ -572,7 +613,7 @@ public static class TextFormatting
         string? lastHeading = null;
         for (var i = 0; i < selected.Count; i++)
         {
-            var (_, heading, text) = selected[i];
+            var (_, headingLevel, heading, text) = selected[i];
             if (i > 0)
             {
                 sb.Append("\n\n");
@@ -582,7 +623,7 @@ public static class TextFormatting
                 && !string.Equals(heading, lastHeading, StringComparison.OrdinalIgnoreCase)
                 && !text.StartsWith('#'))
             {
-                sb.Append("## ").Append(heading).Append("\n\n");
+                sb.Append('#', Math.Clamp(headingLevel, 1, 6)).Append(' ').Append(heading).Append("\n\n");
                 lastHeading = heading;
             }
 
@@ -591,9 +632,7 @@ public static class TextFormatting
 
         sb.Append($"\n\n...[extracted {selected.Count} matching excerpts from {markdown.Length:N0} chars for query '{collapsedQuery}']");
         var result = sb.ToString();
-        return result.Length <= maxChars
-            ? result
-            : string.Concat(result.AsSpan(0, maxChars), $"\n\n...[truncated: exceeded {maxChars:N0} chars]");
+        return result.Length <= maxChars ? result : result[..maxChars];
     }
 
     private static string[] TokenizeQueryTerms(string query)
@@ -604,7 +643,7 @@ public static class TextFormatting
 
         foreach (var ch in query)
         {
-            if (char.IsLetterOrDigit(ch) || ch is '_' or '-' or '.')
+            if (char.IsLetterOrDigit(ch) || ch is '_' or '-' or '.' or '#' or '+')
             {
                 sb.Append(char.ToLowerInvariant(ch));
             }
@@ -626,16 +665,17 @@ public static class TextFormatting
     {
         var tok = sb.ToString().Trim('.', '-');
         sb.Clear();
-        if (tok.Length >= 2 && seen.Add(tok))
+        if ((tok.Length >= 2 || (tok.Length == 1 && tok[0] >= '\uAC00')) && seen.Add(tok))
         {
             terms.Add(tok);
         }
     }
 
-    private static List<(string? Heading, string Text)> SplitHeadingAwareBlocks(string markdown)
+    private static List<(int HeadingLevel, string? Heading, string Text)> SplitHeadingAwareBlocks(string markdown)
     {
-        var blocks = new List<(string? Heading, string Text)>();
+        var blocks = new List<(int HeadingLevel, string? Heading, string Text)>();
         var current = new StringBuilder();
+        var activeLevel = 2;
         string? activeHeading = null;
         var inCodeFence = false;
 
@@ -658,15 +698,12 @@ public static class TextFormatting
             {
                 if (current.Length > 0)
                 {
-                    blocks.Add((activeHeading, current.ToString().Trim()));
+                    blocks.Add((activeLevel, activeHeading, current.ToString().Trim()));
                     current.Clear();
                 }
 
-                if (level >= 2)
-                {
-                    activeHeading = headingText.ToString();
-                }
-
+                activeLevel = level;
+                activeHeading = headingText.ToString();
                 continue;
             }
 
@@ -674,7 +711,7 @@ public static class TextFormatting
             {
                 if (current.Length > 0)
                 {
-                    blocks.Add((activeHeading, current.ToString().Trim()));
+                    blocks.Add((activeLevel, activeHeading, current.ToString().Trim()));
                     current.Clear();
                 }
 
@@ -691,7 +728,7 @@ public static class TextFormatting
 
         if (current.Length > 0)
         {
-            blocks.Add((activeHeading, current.ToString().Trim()));
+            blocks.Add((activeLevel, activeHeading, current.ToString().Trim()));
         }
 
         return blocks;
@@ -734,7 +771,20 @@ public static class TextFormatting
             return false;
         }
 
-        text = trimmed[(level + 1)..].Trim().TrimEnd('#').Trim();
+        var content = trimmed[(level + 1)..].Trim();
+        // CommonMark ATX closing sequence: strip trailing '#' ONLY when preceded by whitespace (preserves "## C#", "## F#").
+        var end = content.Length;
+        while (end > 0 && content[end - 1] == '#')
+        {
+            end--;
+        }
+
+        if (end < content.Length && (end == 0 || char.IsWhiteSpace(content[end - 1])))
+        {
+            content = content[..end].TrimEnd();
+        }
+
+        text = content;
         return !text.IsEmpty;
     }
 

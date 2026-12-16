@@ -90,6 +90,8 @@ public sealed class KnowledgeDb : IDisposable
         );
 
         INSERT OR IGNORE INTO kv_meta(key, value) VALUES ('write_gen', 0);
+        INSERT OR IGNORE INTO kv_meta(key, value) VALUES ('doc_write_gen', 0);
+        INSERT OR IGNORE INTO kv_meta(key, value) VALUES ('mem_write_gen', 0);
 
         CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_fts USING fts5(
             title,
@@ -196,42 +198,47 @@ public sealed class KnowledgeDb : IDisposable
 
         DROP TRIGGER IF EXISTS knowledge_docs_gen_ai;
         CREATE TRIGGER knowledge_docs_gen_ai AFTER INSERT ON knowledge_docs BEGIN
-            UPDATE kv_meta SET value = value + 1 WHERE key = 'write_gen';
+            UPDATE kv_meta SET value = value + 1 WHERE key IN ('write_gen', 'doc_write_gen');
         END;
 
         DROP TRIGGER IF EXISTS knowledge_docs_gen_ad;
         CREATE TRIGGER knowledge_docs_gen_ad AFTER DELETE ON knowledge_docs BEGIN
-            UPDATE kv_meta SET value = value + 1 WHERE key = 'write_gen';
+            UPDATE kv_meta SET value = value + 1 WHERE key IN ('write_gen', 'doc_write_gen');
         END;
 
         DROP TRIGGER IF EXISTS knowledge_docs_gen_au;
         CREATE TRIGGER knowledge_docs_gen_au AFTER UPDATE ON knowledge_docs BEGIN
-            UPDATE kv_meta SET value = value + 1 WHERE key = 'write_gen';
+            UPDATE kv_meta SET value = value + 1 WHERE key IN ('write_gen', 'doc_write_gen');
         END;
 
         DROP TRIGGER IF EXISTS agent_memories_gen_ai;
         CREATE TRIGGER agent_memories_gen_ai AFTER INSERT ON agent_memories BEGIN
-            UPDATE kv_meta SET value = value + 1 WHERE key = 'write_gen';
+            UPDATE kv_meta SET value = value + 1 WHERE key IN ('write_gen', 'mem_write_gen');
         END;
 
         DROP TRIGGER IF EXISTS agent_memories_gen_ad;
         CREATE TRIGGER agent_memories_gen_ad AFTER DELETE ON agent_memories BEGIN
-            UPDATE kv_meta SET value = value + 1 WHERE key = 'write_gen';
+            UPDATE kv_meta SET value = value + 1 WHERE key IN ('write_gen', 'mem_write_gen');
         END;
 
         DROP TRIGGER IF EXISTS agent_memories_gen_au;
         CREATE TRIGGER agent_memories_gen_au AFTER UPDATE ON agent_memories BEGIN
-            UPDATE kv_meta SET value = value + 1 WHERE key = 'write_gen';
+            UPDATE kv_meta SET value = value + 1 WHERE key IN ('write_gen', 'mem_write_gen');
         END;
         """;
 
     private readonly Lock _genLock = new();
     private readonly bool _isMemoryDb;
+    private SqliteConnection? _memoryKeepAliveConn;
     private SqliteConnection? _genConn;
     private sqlite3_stmt? _stmtDataVersion;
     private sqlite3_stmt? _stmtWriteGen;
+    private sqlite3_stmt? _stmtDocWriteGen;
+    private sqlite3_stmt? _stmtMemWriteGen;
     private long _lastDataVersion = -1;
     private long _lastWriteGen = -1;
+    private long _lastDocWriteGen = -1;
+    private long _lastMemWriteGen = -1;
     private bool _disposed;
 
     public string DbPath { get; }
@@ -254,14 +261,31 @@ public sealed class KnowledgeDb : IDisposable
         }
 
         VecExtensionPath = ResolveVecExtensionPath(vecExtensionPath);
-        ConnectionString = new SqliteConnectionStringBuilder
+        if (_isMemoryDb)
         {
-            DataSource = DbPath,
-            Mode = SqliteOpenMode.ReadWriteCreate,
-            Cache = SqliteCacheMode.Default,
-            Pooling = true,
-            DefaultTimeout = 5
-        }.ToString();
+            var memName = $"kmcp_mem_{Guid.NewGuid():N}";
+            ConnectionString = new SqliteConnectionStringBuilder
+            {
+                DataSource = memName,
+                Mode = SqliteOpenMode.Memory,
+                Cache = SqliteCacheMode.Shared,
+                Pooling = true,
+                DefaultTimeout = 5
+            }.ToString();
+            _memoryKeepAliveConn = new SqliteConnection(ConnectionString);
+            _memoryKeepAliveConn.Open();
+        }
+        else
+        {
+            ConnectionString = new SqliteConnectionStringBuilder
+            {
+                DataSource = DbPath,
+                Mode = SqliteOpenMode.ReadWriteCreate,
+                Cache = SqliteCacheMode.Default,
+                Pooling = true,
+                DefaultTimeout = 5
+            }.ToString();
+        }
 
         VectorIndex = new InMemoryVectorIndex(this);
     }
@@ -310,11 +334,17 @@ public sealed class KnowledgeDb : IDisposable
         return connection;
     }
 
-    public long GetWriteGenerationFast()
+    public long GetWriteGenerationFast() => RefreshGenerationsFast().WriteGen;
+
+    public long GetDocWriteGenerationFast() => RefreshGenerationsFast().DocWriteGen;
+
+    public long GetMemWriteGenerationFast() => RefreshGenerationsFast().MemWriteGen;
+
+    private (long WriteGen, long DocWriteGen, long MemWriteGen) RefreshGenerationsFast()
     {
         if (_isMemoryDb)
         {
-            return ReadWriteGenerationFallback();
+            return ReadGenerationsFallback();
         }
 
         lock (_genLock)
@@ -323,24 +353,24 @@ public sealed class KnowledgeDb : IDisposable
 
             if (!EnsureGenConnectionLocked())
             {
-                return ReadWriteGenerationFallback();
+                return ReadGenerationsFallback();
             }
 
             var dataVersion = StepScalarInt64(_stmtDataVersion!);
             if (dataVersion >= 0 && dataVersion == _lastDataVersion && _lastWriteGen >= 0)
             {
-                return _lastWriteGen;
+                return (_lastWriteGen, _lastDocWriteGen, _lastMemWriteGen);
             }
 
-            var writeGen = StepScalarInt64(_stmtWriteGen!);
-            if (writeGen < 0)
-            {
-                writeGen = 0;
-            }
+            var writeGen = Math.Max(0L, StepScalarInt64(_stmtWriteGen!));
+            var docGen = Math.Max(0L, StepScalarInt64(_stmtDocWriteGen!));
+            var memGen = Math.Max(0L, StepScalarInt64(_stmtMemWriteGen!));
 
             _lastDataVersion = dataVersion;
             _lastWriteGen = writeGen;
-            return writeGen;
+            _lastDocWriteGen = docGen;
+            _lastMemWriteGen = memGen;
+            return (writeGen, docGen, memGen);
         }
     }
 
@@ -385,11 +415,19 @@ public sealed class KnowledgeDb : IDisposable
     internal static async Task IncrementWriteGenerationAsync(
         SqliteConnection connection,
         SqliteTransaction transaction,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool bumpDocs = true,
+        bool bumpMemories = true)
     {
         await using var cmd = connection.CreateCommand();
         cmd.Transaction = transaction;
-        cmd.CommandText = "UPDATE kv_meta SET value = value + 1 WHERE key = 'write_gen';";
+        cmd.CommandText = (bumpDocs, bumpMemories) switch
+        {
+            (true, true) => "UPDATE kv_meta SET value = value + 1 WHERE key IN ('write_gen', 'doc_write_gen', 'mem_write_gen');",
+            (true, false) => "UPDATE kv_meta SET value = value + 1 WHERE key IN ('write_gen', 'doc_write_gen');",
+            (false, true) => "UPDATE kv_meta SET value = value + 1 WHERE key IN ('write_gen', 'mem_write_gen');",
+            _ => "UPDATE kv_meta SET value = value + 1 WHERE key = 'write_gen';"
+        };
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
@@ -408,7 +446,11 @@ public sealed class KnowledgeDb : IDisposable
 
     private bool EnsureGenConnectionLocked()
     {
-        if (_genConn is not null && _stmtDataVersion is not null && _stmtWriteGen is not null)
+        if (_genConn is not null
+            && _stmtDataVersion is not null
+            && _stmtWriteGen is not null
+            && _stmtDocWriteGen is not null
+            && _stmtMemWriteGen is not null)
         {
             return true;
         }
@@ -442,18 +484,17 @@ public sealed class KnowledgeDb : IDisposable
             }
 
             var rc1 = raw.sqlite3_prepare_v2(handle, "PRAGMA data_version;", out var stmtDv);
-            if (rc1 != raw.SQLITE_OK || stmtDv is null)
-            {
-                stmtDv?.Dispose();
-                conn.Dispose();
-                return false;
-            }
-
             var rc2 = raw.sqlite3_prepare_v2(handle, "SELECT value FROM kv_meta WHERE key = 'write_gen' LIMIT 1;", out var stmtWg);
-            if (rc2 != raw.SQLITE_OK || stmtWg is null)
+            var rc3 = raw.sqlite3_prepare_v2(handle, "SELECT value FROM kv_meta WHERE key = 'doc_write_gen' LIMIT 1;", out var stmtDg);
+            var rc4 = raw.sqlite3_prepare_v2(handle, "SELECT value FROM kv_meta WHERE key = 'mem_write_gen' LIMIT 1;", out var stmtMg);
+
+            if (rc1 != raw.SQLITE_OK || rc2 != raw.SQLITE_OK || rc3 != raw.SQLITE_OK || rc4 != raw.SQLITE_OK
+                || stmtDv is null || stmtWg is null || stmtDg is null || stmtMg is null)
             {
+                stmtMg?.Dispose();
+                stmtDg?.Dispose();
                 stmtWg?.Dispose();
-                stmtDv.Dispose();
+                stmtDv?.Dispose();
                 conn.Dispose();
                 return false;
             }
@@ -461,8 +502,12 @@ public sealed class KnowledgeDb : IDisposable
             _genConn = conn;
             _stmtDataVersion = stmtDv;
             _stmtWriteGen = stmtWg;
+            _stmtDocWriteGen = stmtDg;
+            _stmtMemWriteGen = stmtMg;
             _lastDataVersion = -1;
             _lastWriteGen = -1;
+            _lastDocWriteGen = -1;
+            _lastMemWriteGen = -1;
             return true;
         }
         catch (SqliteException)
@@ -485,17 +530,40 @@ public sealed class KnowledgeDb : IDisposable
         }
     }
 
-    private long ReadWriteGenerationFallback()
+    private (long WriteGen, long DocWriteGen, long MemWriteGen) ReadGenerationsFallback()
     {
         using var connection = OpenConnection(loadVec: false);
         using var cmd = connection.CreateCommand();
-        cmd.CommandText = "SELECT value FROM kv_meta WHERE key = 'write_gen' LIMIT 1;";
-        var scalar = cmd.ExecuteScalar();
-        return scalar is null or DBNull ? 0L : Convert.ToInt64(scalar, CultureInfo.InvariantCulture);
+        cmd.CommandText = "SELECT key, value FROM kv_meta WHERE key IN ('write_gen', 'doc_write_gen', 'mem_write_gen');";
+        long wg = 0, dg = 0, mg = 0;
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            var key = reader.GetString(0);
+            var val = reader.GetInt64(1);
+            switch (key)
+            {
+                case "write_gen":
+                    wg = val;
+                    break;
+                case "doc_write_gen":
+                    dg = val;
+                    break;
+                case "mem_write_gen":
+                    mg = val;
+                    break;
+            }
+        }
+
+        return (wg, dg, mg);
     }
 
     private void ReleaseGenConnectionLocked()
     {
+        _stmtMemWriteGen?.Dispose();
+        _stmtMemWriteGen = null;
+        _stmtDocWriteGen?.Dispose();
+        _stmtDocWriteGen = null;
         _stmtWriteGen?.Dispose();
         _stmtWriteGen = null;
         _stmtDataVersion?.Dispose();
@@ -504,6 +572,8 @@ public sealed class KnowledgeDb : IDisposable
         _genConn = null;
         _lastDataVersion = -1;
         _lastWriteGen = -1;
+        _lastDocWriteGen = -1;
+        _lastMemWriteGen = -1;
     }
 
     private void Migrate()
@@ -1039,6 +1109,9 @@ public sealed class KnowledgeDb : IDisposable
         }
 
         VectorIndex.Dispose();
+
+        _memoryKeepAliveConn?.Dispose();
+        _memoryKeepAliveConn = null;
 
         using var conn = new SqliteConnection(ConnectionString);
         SqliteConnection.ClearPool(conn);

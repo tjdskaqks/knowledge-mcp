@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """
-Solo Goal Harness v2.5.0 — Universal Deterministic Hook Engine & Ledger CLI.
+Solo Goal Harness v2.6.0 — Universal Deterministic Hook Engine & Ledger CLI.
 
 Supports Antigravity (camelCase protojson), Claude Code, Gemini CLI, and OpenAI Codex CLI (snake_case):
   - SessionStart         : Clock-free deterministic <=2,048 B priority-weighted <solo_goal_state> + <knowledge_session_context>
                            project memory & compaction recovery + compact user-visible systemMessage banner (0 tokens when idle).
-  - PreCompact/SessionEnd: Claude Code / Gemini CLI compaction snapshot + optional detached on-device Ollama CLI summarizer (opt-in, 0 network imports).
+  - PreCompact/SessionEnd: Claude Code / Gemini CLI compaction snapshot + optional detached on-device Ollama CLI summarizer (opt-in, --think=false, 0 network imports).
   - PreCompress/BeforeAgent: Gemini CLI 2-stage compaction state & memory recovery via atomic pendingCompact flag.
   - PreToolUse/BeforeTool: Context-aware destructive command firewall (interactive=force_ask/ask, active /goal=deny),
-                           12-pattern static secret scan gate (never leaks matched secret in reason),
+                           12-pattern static secret scan gate (never leaks matched secret in reason; apply_patch checks added lines only),
                            outside-workspace write guard, repeated failing command circuit breaker,
                            and active-goal test-skip + shell test-bypass flag prevention.
   - PostToolUse/AfterTool: Redacted error telemetry, structural openErrors auto-resolution, dirtySinceLastVerify reset.
@@ -19,15 +19,11 @@ Supports Antigravity (camelCase protojson), Claude Code, Gemini CLI, and OpenAI 
 
 from __future__ import annotations
 
-import argparse
 import hashlib
-import ipaddress
 import json
 import os
 import re
-import shutil
 import signal
-import sqlite3
 import subprocess
 import sys
 import time
@@ -202,6 +198,7 @@ UNSAFE_VERIFY_CMD_RULES: list[tuple[re.Pattern[str], str]] = [
 PRIVATE_BLOCK_RE = re.compile(r"<private\b[^>]*>[\s\S]*?</private>", re.IGNORECASE)
 UNCLOSED_PRIVATE_RE = re.compile(r"<private\b[^>]*>[\s\S]*$", re.IGNORECASE)
 SOLO_GOAL_STATE_RE = re.compile(r"<solo_goal_state\b[^>]*>[\s\S]*?</solo_goal_state>", re.IGNORECASE)
+UNCLOSED_SOLO_GOAL_STATE_RE = re.compile(r"<solo_goal_state\b[^>]*>[\s\S]*$", re.IGNORECASE)
 KNOWLEDGE_SESSION_CTX_RE = re.compile(
     r"<knowledge_session_context\b[^>]*>[\s\S]*?</knowledge_session_context>", re.IGNORECASE
 )
@@ -212,17 +209,37 @@ PERSISTED_OUTPUT_RE = re.compile(r"<persisted-output\b[^>]*>[\s\S]*?</persisted-
 UNCLOSED_PERSISTED_OUTPUT_RE = re.compile(r"<persisted-output\b[^>]*>[\s\S]*$", re.IGNORECASE)
 SYSTEM_REMINDER_RE = re.compile(r"<system-reminder\b[^>]*>[\s\S]*?</system-reminder>", re.IGNORECASE)
 UNCLOSED_SYSTEM_REMINDER_RE = re.compile(r"<system-reminder\b[^>]*>[\s\S]*$", re.IGNORECASE)
+THINK_BLOCK_RE = re.compile(r"<think\b[^>]*>[\s\S]*?</think>", re.IGNORECASE)
+UNCLOSED_THINK_BLOCK_RE = re.compile(r"<think\b[^>]*>[\s\S]*$", re.IGNORECASE)
 HOOK_ERROR_LOG_MAX_BYTES = 262_144
 
 LOCAL_MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9._:/-]{0,80}$")
 PREFERRED_OLLAMA_MODELS: tuple[str, ...] = (
+    "qwen3.5:4b",
+    "qwen3.5:2b",
     "qwen2.5:3b",
+    "qwen2.5-coder:3b",
     "qwen3:4b",
     "gemma3:4b",
     "llama3.2:3b",
     "phi4-mini",
+    "gemma4:e2b",
+    "gemma3n:e2b",
+    "qwen3:1.7b",
     "qwen2.5:1.5b",
+    "qwen2.5-coder:1.5b",
+    "qwen3.5:0.8b",
+    "gemma3:1b",
     "llama3.2:1b",
+    "qwen3:0.6b",
+)
+EMBEDDING_MODEL_KEYWORDS: tuple[str, ...] = (
+    "embed",
+    "minilm",
+    "bge-",
+    "e5-",
+    "paraphrase",
+    "rerank",
 )
 
 PROMPT_INJECTION_RULES: list[tuple[re.Pattern[str], str]] = [
@@ -236,8 +253,10 @@ PROMPT_INJECTION_RULES: list[tuple[re.Pattern[str], str]] = [
 ]
 
 BIDI_SPOOF_CHARS = frozenset(
-    "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\u200b\u200c\u200d\u200e\u200f\ufeff"
+    "\u202a\u202b\u202c\u202d\u202e\u2060\u2066\u2067\u2068\u2069\u200b\u200c\u200d\u200e\u200f"
 )
+
+_CACHED_STATE_DIR: tuple[str, Path] | None = None
 
 GEMINI_ONLY_EVENTS = frozenset(
     {
@@ -269,11 +288,12 @@ def detect_secret_pattern(text: str) -> str | None:
     return None
 
 
-def redact_text_for_state(text: str) -> str:
-    """Strip ephemeral/context/private blocks (fail-closed) and redact all 12 secret patterns before persisting state."""
-    if not text:
-        return ""
+def strip_private_and_context_tags(text: str) -> str:
+    """Strip recursive context/ephemeral blocks and redact <private> blocks (fail-closed if unclosed)."""
+    if not text or "<" not in text:
+        return text or ""
     cleaned = SOLO_GOAL_STATE_RE.sub("", text)
+    cleaned = UNCLOSED_SOLO_GOAL_STATE_RE.sub("", cleaned)
     cleaned = KNOWLEDGE_SESSION_CTX_RE.sub("", cleaned)
     cleaned = UNCLOSED_KNOWLEDGE_SESSION_CTX_RE.sub("", cleaned)
     cleaned = CLAUDE_MEM_CTX_RE.sub("", cleaned)
@@ -284,6 +304,14 @@ def redact_text_for_state(text: str) -> str:
     cleaned = UNCLOSED_SYSTEM_REMINDER_RE.sub("", cleaned)
     cleaned = PRIVATE_BLOCK_RE.sub("[REDACTED]", cleaned)
     cleaned = UNCLOSED_PRIVATE_RE.sub("[REDACTED]", cleaned)
+    return cleaned
+
+
+def redact_text_for_state(text: str) -> str:
+    """Strip ephemeral/context/private blocks (fail-closed) and redact all 12 secret patterns before persisting state."""
+    if not text:
+        return ""
+    cleaned = strip_private_and_context_tags(text)
     for pattern, label in SECRET_SCAN_RULES:
         if pattern.search(cleaned):
             cleaned = pattern.sub(f"[REDACTED:{label}]", cleaned)
@@ -296,8 +324,9 @@ def detect_memory_threat_for_read(text: str) -> str | None:
     secret_label = detect_secret_pattern(text)
     if secret_label is not None:
         return secret_label
-    if any(ch in BIDI_SPOOF_CHARS for ch in text):
-        return "Invisible/BiDi Unicode Spoofing"
+    for idx, ch in enumerate(text):
+        if ch in BIDI_SPOOF_CHARS or (ch == "\ufeff" and idx > 0):
+            return "Invisible/BiDi Unicode Spoofing"
     for regex, label in PROMPT_INJECTION_RULES:
         if regex.search(text):
             return label
@@ -308,18 +337,7 @@ def sanitize_memory_fact_for_read(mem_id: str, raw_fact: str) -> str:
     """Mirror C# ContentSecurityGuard.SanitizeMemoryFactForRead for direct read-only SQLite access."""
     if not raw_fact:
         return ""
-    # Check secret / BiDi / injection BEFORE redacting secrets so poisoned rows are explicitly neutralized.
-    stripped = SOLO_GOAL_STATE_RE.sub("", raw_fact)
-    stripped = KNOWLEDGE_SESSION_CTX_RE.sub("", stripped)
-    stripped = UNCLOSED_KNOWLEDGE_SESSION_CTX_RE.sub("", stripped)
-    stripped = CLAUDE_MEM_CTX_RE.sub("", stripped)
-    stripped = UNCLOSED_CLAUDE_MEM_CTX_RE.sub("", stripped)
-    stripped = PERSISTED_OUTPUT_RE.sub("", stripped)
-    stripped = UNCLOSED_PERSISTED_OUTPUT_RE.sub("", stripped)
-    stripped = SYSTEM_REMINDER_RE.sub("", stripped)
-    stripped = UNCLOSED_SYSTEM_REMINDER_RE.sub("", stripped)
-    stripped = PRIVATE_BLOCK_RE.sub("[REDACTED]", stripped)
-    stripped = UNCLOSED_PRIVATE_RE.sub("[REDACTED]", stripped)
+    stripped = strip_private_and_context_tags(raw_fact)
     threat = detect_memory_threat_for_read(stripped)
     if threat is not None:
         return f"[BLOCKED: {threat} — forget('{mem_id}')]"
@@ -355,13 +373,22 @@ def command_hash(command: str) -> str:
 
 
 def resolve_state_dir() -> Path:
+    global _CACHED_STATE_DIR
     plugin_data = os.environ.get("PLUGIN_DATA", "").strip()
-    if plugin_data:
-        path = Path(plugin_data)
-    else:
-        path = Path.home() / ".gemini" / "antigravity" / "goal-harness-state"
+    if _CACHED_STATE_DIR is not None and _CACHED_STATE_DIR[0] == plugin_data and _CACHED_STATE_DIR[1].is_dir():
+        return _CACHED_STATE_DIR[1]
+    path = Path(plugin_data) if plugin_data else (Path.home() / ".gemini" / "antigravity" / "goal-harness-state")
     path.mkdir(parents=True, exist_ok=True)
+    _CACHED_STATE_DIR = (plugin_data, path)
     return path
+
+
+def atomic_write_json(path: Path, data: dict[str, Any], trailing_newline: bool = False) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    text = json.dumps(data, ensure_ascii=False, indent=2) + ("\n" if trailing_newline else "")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def config_file_path() -> Path:
@@ -380,10 +407,7 @@ def load_global_config() -> dict[str, Any]:
 
 
 def save_global_config(cfg: dict[str, Any]) -> None:
-    path = config_file_path()
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    atomic_write_json(config_file_path(), cfg, trailing_newline=True)
 
 
 def apply_overlay(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
@@ -457,10 +481,7 @@ def load_state(conversation_id: str) -> dict[str, Any]:
 
 
 def save_state(conversation_id: str, state: dict[str, Any]) -> None:
-    path = state_file_path(conversation_id)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    atomic_write_json(state_file_path(conversation_id), state, trailing_newline=False)
 
 
 def detect_harness(payload: dict[str, Any]) -> str:
@@ -522,10 +543,7 @@ def load_ledger(workspace: Path | None) -> tuple[Path | None, dict[str, Any] | N
 
 
 def save_ledger(path: Path, ledger: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(ledger, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    atomic_write_json(path, ledger, trailing_newline=True)
 
 
 def is_allowed_write_path(target_path: str, payload: dict[str, Any]) -> bool:
@@ -614,7 +632,14 @@ def parse_tool_invocation(payload: dict[str, Any], harness: str) -> tuple[str, s
                 paths = extract_patch_paths(patch_text)
                 if paths:
                     fp = paths[0]
-            return "write", "", fp, patch_text
+            # Scan only added lines ('+...') so deleting secrets or Skip= attributes via apply_patch is never falsely blocked.
+            added_lines = [
+                ln[1:]
+                for ln in patch_text.splitlines()
+                if ln.startswith("+") and not ln.startswith("+++")
+            ]
+            written_text = "\n".join(added_lines) if added_lines else patch_text
+            return "write", "", fp, written_text
         if tname in ("Write", "Edit", "MultiEdit"):
             fp = str(tinput.get("file_path") or tinput.get("path") or "")
             chunks = []
@@ -821,9 +846,11 @@ def resolve_project_slug(workspace: Path | None) -> str:
     return slugify_project(resolved.name)
 
 
-def open_knowledge_db_readonly(db_path: Path) -> sqlite3.Connection | None:
+def open_knowledge_db_readonly(db_path: Path) -> Any | None:
     if not db_path.is_file():
         return None
+    import sqlite3
+
     uri_path = str(db_path.resolve()).replace("\\", "/").replace("%", "%25").replace("?", "%3F").replace("#", "%23")
     if os.name == "nt" and not uri_path.startswith("/"):
         uri = f"file:///{uri_path}?mode=ro"
@@ -836,12 +863,14 @@ def open_knowledge_db_readonly(db_path: Path) -> sqlite3.Connection | None:
 
 
 def lookup_project_session_memories(project_slug: str, max_items: int = 12) -> list[dict[str, str]]:
-    """Zero-LLM read-only lookup of active project memories ordered by priority."""
+    """Zero-LLM read-only lookup of active project memories ordered by priority (plus global prefs when project is active)."""
     if not project_slug:
         return []
     conn = open_knowledge_db_readonly(resolve_knowledge_db_path())
     if conn is None:
         return []
+    import sqlite3
+
     try:
         cur = conn.cursor()
         now_iso = utc_now_iso()
@@ -864,7 +893,22 @@ def lookup_project_session_memories(project_slug: str, max_items: int = 12) -> l
             """,
             (now_iso, project_slug, max_items),
         )
-        rows = cur.fetchall()
+        rows = list(cur.fetchall())
+        if rows and project_slug != "global":
+            cur.execute(
+                """
+                SELECT id, category, fact, related_files
+                FROM agent_memories
+                WHERE valid_to IS NULL
+                  AND (expires_at IS NULL OR expires_at > ?)
+                  AND project = 'global'
+                  AND category = 'preference'
+                ORDER BY updated_at DESC
+                LIMIT 2
+                """,
+                (now_iso,),
+            )
+            rows.extend(cur.fetchall())
     except (sqlite3.Error, OSError):
         return []
     finally:
@@ -1176,6 +1220,8 @@ def is_loopback_ollama_host(raw_host: str | None) -> bool:
     """Fail-closed loopback check for OLLAMA_HOST (zero outbound telemetry guarantee)."""
     if not raw_host or not raw_host.strip():
         return True
+    import ipaddress
+
     s = raw_host.strip()
     if "://" in s:
         s = s.split("://", 1)[1]
@@ -1197,6 +1243,13 @@ def is_loopback_ollama_host(raw_host: str | None) -> bool:
         return ip.is_loopback or ip.is_unspecified
     except ValueError:
         return False
+
+
+def is_embedding_only_model_name(model_name: str) -> bool:
+    low = (model_name or "").strip().lower()
+    if not low:
+        return True
+    return any(kw in low for kw in EMBEDDING_MODEL_KEYWORDS)
 
 
 def parse_ollama_list_models(output: str) -> list[tuple[str, float]]:
@@ -1228,6 +1281,28 @@ def parse_ollama_list_models(output: str) -> list[tuple[str, float]]:
     return models
 
 
+def select_ollama_model_from_list(parsed: list[tuple[str, float]], max_size_gb: float = 4.5) -> str | None:
+    for pref in PREFERRED_OLLAMA_MODELS:
+        for name, size_gb in parsed:
+            if is_embedding_only_model_name(name):
+                continue
+            if size_gb > 0 and size_gb > max_size_gb:
+                continue
+            low = name.lower()
+            if low == pref or low.startswith(pref + ":") or low.startswith(pref + "-"):
+                return name
+
+    eligible = [
+        (name, sz)
+        for name, sz in parsed
+        if 0 < sz <= max_size_gb and not is_embedding_only_model_name(name)
+    ]
+    if eligible:
+        eligible.sort(key=lambda pair: pair[1])
+        return eligible[0][0]
+    return None
+
+
 def resolve_ollama_model(configured_model: str, ollama_bin: str) -> str | None:
     cfg = (configured_model or "").strip()
     if cfg:
@@ -1245,20 +1320,7 @@ def resolve_ollama_model(configured_model: str, ollama_bin: str) -> str | None:
         parsed = parse_ollama_list_models(proc.stdout.decode("utf-8", "replace"))
     except (OSError, subprocess.SubprocessError):
         return None
-
-    for pref in PREFERRED_OLLAMA_MODELS:
-        for name, size_gb in parsed:
-            if size_gb > 4.5:
-                continue
-            low = name.lower()
-            if low == pref or low.startswith(pref + ":") or low.startswith(pref + "-"):
-                return name
-
-    eligible = [(name, sz) for name, sz in parsed if 0 < sz <= 4.5]
-    if eligible:
-        eligible.sort(key=lambda pair: pair[1])
-        return eligible[0][0]
-    return None
+    return select_ollama_model_from_list(parsed)
 
 
 def extract_sanitized_transcript_excerpt(
@@ -1342,7 +1404,11 @@ def parse_summarizer_json(raw_output: str) -> list[dict[str, Any]]:
     """Parse strict JSON array/object from local LLM stdout into <=3 sanitized CLI remember items."""
     if not raw_output or not raw_output.strip():
         return []
-    text = raw_output.strip()
+    # Strip <think>...</think> reasoning blocks BEFORE JSON extraction (qwen3/qwen3.5/gemma4 safety).
+    text = THINK_BLOCK_RE.sub("", raw_output)
+    text = UNCLOSED_THINK_BLOCK_RE.sub("", text).strip()
+    if not text:
+        return []
     fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", text, re.IGNORECASE)
     if fence:
         text = fence.group(1).strip()
@@ -1400,7 +1466,24 @@ def parse_summarizer_json(raw_output: str) -> list[dict[str, Any]]:
     return out
 
 
+def find_ollama_binary() -> str | None:
+    import shutil
+
+    found = shutil.which("ollama")
+    if found:
+        return found
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app:
+            cand = Path(local_app) / "Programs" / "Ollama" / "ollama.exe"
+            if cand.is_file():
+                return str(cand)
+    return None
+
+
 def resolve_knowledge_mcp_binary(binary_override: str | None = None) -> str | None:
+    import shutil
+
     if binary_override:
         cand = Path(binary_override)
         return str(cand) if cand.is_file() else None
@@ -1438,7 +1521,7 @@ def persist_memories_via_cli(
         "--db",
         str(db_path),
     ]
-    payload = json.dumps(items, ensure_ascii=False).encode("utf-8")
+    payload = json.dumps(items, ensure_ascii=True).encode("utf-8")
     try:
         proc = subprocess.run(
             cmd,
@@ -1469,7 +1552,7 @@ def spawn_background_summarizer(
         return False
     if not is_loopback_ollama_host(os.environ.get("OLLAMA_HOST", "")):
         return False
-    if not shutil.which("ollama"):
+    if not find_ollama_binary():
         return False
 
     lock_path = resolve_state_dir() / f"summarize_{sanitize_id(project_slug)}.lock"
@@ -1541,7 +1624,7 @@ def run_summarize_transcript(
     else:
         if not is_loopback_ollama_host(os.environ.get("OLLAMA_HOST", "")):
             return False, [], "blocked non-loopback OLLAMA_HOST"
-        ollama_bin = shutil.which("ollama")
+        ollama_bin = find_ollama_binary()
         if not ollama_bin:
             return False, [], "ollama not found"
         model = resolve_ollama_model(configured_model, ollama_bin)
@@ -1551,14 +1634,26 @@ def run_summarize_transcript(
         env["OLLAMA_NOHISTORY"] = "1"
         try:
             proc = subprocess.run(
-                [ollama_bin, "run", model],
+                [ollama_bin, "run", "--think=false", model],
                 input=prompt.encode("utf-8"),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 env=env,
-                timeout=35,
+                timeout=75,
                 check=False,
             )
+            if proc.returncode != 0:
+                err_txt = proc.stderr.decode("utf-8", "replace")
+                if "unknown flag" in err_txt.lower() or "--think" in err_txt.lower():
+                    proc = subprocess.run(
+                        [ollama_bin, "run", model],
+                        input=prompt.encode("utf-8"),
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        env=env,
+                        timeout=75,
+                        check=False,
+                    )
             if proc.returncode != 0:
                 return False, [], proc.stderr.decode("utf-8", "replace").strip()[:200]
             raw_out = proc.stdout.decode("utf-8", "replace")
@@ -1669,62 +1764,91 @@ def resolve_knowledge_db_path() -> Path:
     return Path.home() / ".knowledge-mcp" / "knowledge.sqlite"
 
 
-def lookup_file_context_hint(target_path: str, max_bytes: int = 300) -> str | None:
+def lookup_file_context_hint(
+    target_path: str,
+    max_bytes: int = 300,
+    project_slug: str = "",
+) -> str | None:
     """Zero-LLM read-only lookup of active gotcha/decision memories linked to target_path."""
     if not target_path or not target_path.strip():
         return None
-    db_path = resolve_knowledge_db_path()
-    if not db_path.is_file():
+    conn = open_knowledge_db_readonly(resolve_knowledge_db_path())
+    if conn is None:
         return None
 
     norm_target = target_path.strip().replace("\\", "/")
-    basename = norm_target.rsplit("/", 1)[-1].lower()
+    norm_target_low = norm_target.lower()
+    basename = norm_target_low.rsplit("/", 1)[-1]
     if not basename or len(basename) < 2:
+        try:
+            conn.close()
+        except Exception:
+            pass
         return None
 
-    uri_path = str(db_path.resolve()).replace("\\", "/").replace("%", "%25").replace("?", "%3F").replace("#", "%23")
-    if os.name == "nt" and not uri_path.startswith("/"):
-        uri = f"file:///{uri_path}?mode=ro"
-    else:
-        uri = f"file:{uri_path}?mode=ro"
+    import sqlite3
 
-    conn: sqlite3.Connection | None = None
+    rows: list[Any] = []
     try:
-        conn = sqlite3.connect(uri, uri=True, timeout=0.15)
         cur = conn.cursor()
         now_iso = utc_now_iso()
-        cur.execute(
-            """
-            SELECT id, category, fact, related_files
-            FROM agent_memories
-            WHERE valid_to IS NULL
-              AND category IN ('gotcha', 'decision')
-              AND (expires_at IS NULL OR expires_at > ?)
-              AND related_files IS NOT NULL
-              AND instr(lower(related_files), ?) > 0
-            ORDER BY CASE category WHEN 'gotcha' THEN 0 ELSE 1 END, updated_at DESC
-            LIMIT 4
-            """,
-            (now_iso, basename),
-        )
-        rows = cur.fetchall()
+        if project_slug:
+            cur.execute(
+                """
+                SELECT id, category, fact, related_files, project
+                FROM agent_memories
+                WHERE valid_to IS NULL
+                  AND category IN ('gotcha', 'decision')
+                  AND (expires_at IS NULL OR expires_at > ?)
+                  AND project IN (?, 'global')
+                  AND related_files IS NOT NULL
+                  AND instr(lower(related_files), ?) > 0
+                ORDER BY CASE project WHEN ? THEN 0 ELSE 1 END,
+                         CASE category WHEN 'gotcha' THEN 0 ELSE 1 END,
+                         updated_at DESC
+                LIMIT 4
+                """,
+                (now_iso, project_slug, basename, project_slug),
+            )
+            rows = list(cur.fetchall())
+        if not rows:
+            cur.execute(
+                """
+                SELECT id, category, fact, related_files, project
+                FROM agent_memories
+                WHERE valid_to IS NULL
+                  AND category IN ('gotcha', 'decision')
+                  AND (expires_at IS NULL OR expires_at > ?)
+                  AND related_files IS NOT NULL
+                  AND instr(lower(related_files), ?) > 0
+                ORDER BY CASE category WHEN 'gotcha' THEN 0 ELSE 1 END, updated_at DESC
+                LIMIT 4
+                """,
+                (now_iso, basename),
+            )
+            rows = list(cur.fetchall())
     except (sqlite3.Error, OSError):
         return None
     finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except sqlite3.Error:
-                pass
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
 
     if not rows:
         return None
 
     matched: list[str] = []
-    for mem_id, category, raw_fact, raw_files in rows:
+    for mem_id, category, raw_fact, raw_files, row_proj in rows:
         files_norm = str(raw_files or "").replace("\\", "/").lower()
         parts = [p.strip() for p in re.split(r"[,;\n\r]+", files_norm) if p.strip()]
-        if not any(p.endswith("/" + basename) or p == basename for p in parts):
+        same_scope = not project_slug or str(row_proj or "") in (project_slug, "global")
+        if same_scope:
+            hit = any(p.endswith("/" + basename) or p == basename for p in parts)
+        else:
+            # Cross-project fallback requires multi-segment path suffix match to avoid bleeding generic filenames (e.g. Program.cs).
+            hit = any("/" in p and (norm_target_low.endswith("/" + p) or norm_target_low == p) for p in parts)
+        if not hit:
             continue
         safe_fact = sanitize_memory_fact_for_read(str(mem_id or ""), str(raw_fact or ""))
         if not safe_fact:
@@ -1937,7 +2061,7 @@ def handle_pre_tool_use(payload: dict[str, Any], harness: str) -> dict[str, Any]
         state = load_state(conv_id)
         hinted_files: list[str] = list(state.get("hintedFiles") or [])
         if norm_key not in hinted_files:
-            hint = lookup_file_context_hint(target_path)
+            hint = lookup_file_context_hint(target_path, project_slug=resolve_project_slug(workspace))
             if hint:
                 hinted_files = ([norm_key] + hinted_files)[:40]
                 state["hintedFiles"] = hinted_files
@@ -2019,10 +2143,13 @@ def handle_post_tool_use(payload: dict[str, Any], harness: str) -> dict[str, Any
             cmd_failures.pop(sig, None)
             open_errors.pop(sig, None)
         if norm_cmd:
-            workspace = resolve_workspace(payload)
-            _, ledger = load_ledger(workspace)
-            ledger_verify = normalize_command(str((ledger or {}).get("verifyCommand") or ""))
-            if VERIFICATION_CMD_RE.search(norm_cmd) or (ledger_verify and norm_cmd == ledger_verify):
+            is_verify_cmd = bool(VERIFICATION_CMD_RE.search(norm_cmd))
+            if not is_verify_cmd:
+                workspace = resolve_workspace(payload)
+                _, ledger = load_ledger(workspace)
+                ledger_verify = normalize_command(str((ledger or {}).get("verifyCommand") or ""))
+                is_verify_cmd = bool(ledger_verify and norm_cmd == ledger_verify)
+            if is_verify_cmd:
                 state["dirtySinceLastVerify"] = False
                 state["lastVerifiedCommand"] = safe_cmd[:120]
 
@@ -2313,6 +2440,8 @@ def run_hook_mode() -> int:
 
 
 def run_cli_mode(argv: list[str]) -> int:
+    import argparse
+
     parser = argparse.ArgumentParser(prog="goal_guard.py", description="Solo Goal Harness Ledger & Policy CLI")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -2348,7 +2477,7 @@ def run_cli_mode(argv: list[str]) -> int:
     p_cfg.add_argument("--show", action="store_true")
     p_cfg.add_argument("--workspace", default="")
     p_cfg.add_argument("--preset", choices=sorted(PRESETS), default=None)
-    p_cfg.add_argument("--set", nargs="+", dest="assignments", default=None)
+    p_cfg.add_argument("--set", action="extend", nargs="+", dest="assignments", default=None)
     p_cfg.add_argument("--reset", action="store_true")
 
     p_sum = sub.add_parser("summarize-transcript", help="Run opt-in local Ollama transcript summarizer")

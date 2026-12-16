@@ -21,6 +21,8 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
 
     public bool VectorEnabled => db.VectorEnabled;
 
+    internal long GetDocWriteGenerationFast() => db.GetDocWriteGenerationFast();
+
     public static string? NormalizeAndValidateKind(string? kind)
     {
         if (string.IsNullOrWhiteSpace(kind))
@@ -183,6 +185,7 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
         var pInsRowId = insertCmd.Parameters.Add("$rowid", SqliteType.Integer);
         var pInsVec = insertCmd.Parameters.Add("$vec", SqliteType.Blob);
 
+        var blob = new byte[KnowledgeDb.EmbeddingDimensions * sizeof(float)];
         var count = 0;
         foreach (var (docId, embedding) in items)
         {
@@ -201,7 +204,7 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
             }
 
             var rowId = Convert.ToInt64(scalar, CultureInfo.InvariantCulture);
-            var blob = MemoryMarshal.AsBytes(embedding.Span).ToArray();
+            MemoryMarshal.AsBytes(embedding.Span).CopyTo(blob);
 
             pDelRowId.Value = rowId;
             await deleteCmd.ExecuteNonQueryAsync(ct);
@@ -214,7 +217,7 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
 
         if (count > 0)
         {
-            await KnowledgeDb.IncrementWriteGenerationAsync(connection, transaction, ct);
+            await KnowledgeDb.IncrementWriteGenerationAsync(connection, transaction, ct, bumpDocs: true, bumpMemories: false);
         }
 
         await transaction.CommitAsync(ct);
@@ -377,6 +380,82 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
         return list;
     }
 
+    public async Task<IReadOnlyDictionary<string, IReadOnlyList<string>>> GetBacklinksBatchAsync(
+        IReadOnlyList<string> docIds,
+        int limitPerDoc = 20,
+        CancellationToken ct = default)
+    {
+        var map = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
+        if (docIds.Count == 0)
+        {
+            return map;
+        }
+
+        var distinct = new List<string>(docIds.Count);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var raw in docIds)
+        {
+            var trimmed = raw?.Trim();
+            if (!string.IsNullOrEmpty(trimmed) && seen.Add(trimmed))
+            {
+                distinct.Add(trimmed);
+            }
+        }
+
+        if (distinct.Count == 0)
+        {
+            return map;
+        }
+
+        var clampedLimit = Math.Clamp(limitPerDoc, 1, 50);
+        await using var connection = db.OpenConnection(loadVec: false);
+        await using var cmd = connection.CreateCommand();
+        var sb = new StringBuilder("""
+            SELECT dst_id, src_id
+            FROM doc_links
+            WHERE dst_id IN (
+            """);
+        for (var i = 0; i < distinct.Count; i++)
+        {
+            if (i > 0)
+            {
+                sb.Append(", ");
+            }
+
+            var pName = $"$id{i}";
+            sb.Append(pName);
+            cmd.Parameters.AddWithValue(pName, distinct[i]);
+        }
+
+        sb.Append(")\nORDER BY dst_id ASC, src_id ASC;");
+        cmd.CommandText = sb.ToString();
+
+        var buckets = new Dictionary<string, List<string>>(distinct.Count, StringComparer.Ordinal);
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            var dst = reader.GetString(0);
+            var src = reader.GetString(1);
+            if (!buckets.TryGetValue(dst, out var list))
+            {
+                list = [];
+                buckets[dst] = list;
+            }
+
+            if (list.Count < clampedLimit)
+            {
+                list.Add(src);
+            }
+        }
+
+        foreach (var kv in buckets)
+        {
+            map[kv.Key] = kv.Value;
+        }
+
+        return map;
+    }
+
     public async Task<Dictionary<string, string>> GetContentHashesAsync(CancellationToken ct = default)
     {
         await using var connection = db.OpenConnection(loadVec: false);
@@ -442,43 +521,17 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
         CancellationToken ct = default)
         => SearchLexicalInternalAsync(query, kind, Math.Clamp(limit, 1, 10), ct);
 
-    public async Task<IReadOnlyList<KnowledgeSummary>> SearchHybridAsync(
+    public Task<IReadOnlyList<KnowledgeSummary>> SearchHybridAsync(
         string query,
         ReadOnlyMemory<float>? queryEmbedding,
         string? kind = null,
         int limit = 5,
         CancellationToken ct = default)
     {
-        var validatedKind = NormalizeAndValidateKind(kind);
-        limit = Math.Clamp(limit, 1, 10);
-        if (string.IsNullOrWhiteSpace(query))
-        {
-            return [];
-        }
-
-        var candidateCount = Math.Max(limit * 3, 20);
-        var lexical = await SearchLexicalInternalAsync(query, validatedKind, candidateCount, ct);
-
-        if (!db.VectorEnabled || queryEmbedding is not { Length: KnowledgeDb.EmbeddingDimensions } vec)
-        {
-            return lexical.Count <= limit ? lexical : [.. lexical.Take(limit)];
-        }
-
-        var semantic = await SearchVectorInternalAsync(vec, validatedKind, candidateCount, ct);
-        if (semantic.Count == 0)
-        {
-            return lexical.Count <= limit ? lexical : [.. lexical.Take(limit)];
-        }
-
-        return RankFusion.Fuse(
-            lexical,
-            semantic,
-            static x => x.Id,
-            static x => x.PublishedAt,
-            limit,
-            validatedKind is null
-                ? static x => string.Equals(x.Kind, "note", StringComparison.Ordinal) ? PersonalNoteBoost : 0.0
-                : null);
+        Func<CancellationToken, Task<float[]>>? embedFn = queryEmbedding is { Length: KnowledgeDb.EmbeddingDimensions } vec
+            ? _ => Task.FromResult(vec.ToArray())
+            : null;
+        return SearchHybridAsync(query, embedFn, kind, limit, ct);
     }
 
     public async Task<IReadOnlyList<KnowledgeSummary>> SearchHybridAsync(
@@ -549,52 +602,50 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
         var validatedKind = NormalizeAndValidateKind(kind);
         limit = Math.Clamp(limit, 1, 10);
 
-        var cleaned = queries
-            .Select(static q => TextFormatting.CollapseWhitespace(q))
-            .Where(static q => !string.IsNullOrEmpty(q))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .Take(5)
-            .ToArray();
+        var cleaned = new List<string>(Math.Min(5, queries.Count));
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (var i = 0; i < queries.Count && cleaned.Count < 5; i++)
+        {
+            var q = TextFormatting.CollapseWhitespace(queries[i]);
+            if (!string.IsNullOrEmpty(q) && seen.Add(q))
+            {
+                cleaned.Add(q);
+            }
+        }
 
-        if (cleaned.Length == 0)
+        if (cleaned.Count == 0)
         {
             return [];
         }
 
-        if (cleaned.Length == 1)
+        if (cleaned.Count == 1)
         {
             return embedQueryAsync is not null && db.VectorEnabled
                 ? await SearchHybridAsync(cleaned[0], token => embedQueryAsync(cleaned[0], token), validatedKind, limit, ct)
                 : await SearchAsync(cleaned[0], validatedKind, limit, ct);
         }
 
-        var perQueryLimit = Math.Min(10, Math.Max(limit, 6));
-        var scores = new Dictionary<string, (KnowledgeSummary Item, double Score)>(StringComparer.Ordinal);
-        for (var qIdx = 0; qIdx < cleaned.Length; qIdx++)
+        if (embedQueryAsync is not null && db.VectorEnabled)
         {
-            var q = cleaned[qIdx];
-            var sub = embedQueryAsync is not null && db.VectorEnabled
-                ? await SearchHybridAsync(q, token => embedQueryAsync(q, token), validatedKind, perQueryLimit, ct)
-                : await SearchAsync(q, validatedKind, perQueryLimit, ct);
-
-            for (var r = 0; r < sub.Count; r++)
-            {
-                var item = sub[r];
-                var rrf = 1.0 / (RankFusion.DefaultK + r + 1);
-                scores[item.Id] = scores.TryGetValue(item.Id, out var existing)
-                    ? (existing.Item, existing.Score + rrf)
-                    : (item, rrf);
-            }
+            await db.VectorIndex.EnsureDocsLoadedAsync(ct);
         }
 
-        return
-        [
-            .. scores.Values
-                .OrderByDescending(static x => x.Score)
-                .ThenByDescending(static x => x.Item.PublishedAt, StringComparer.Ordinal)
-                .Take(limit)
-                .Select(static x => x.Item)
-        ];
+        var perQueryLimit = Math.Min(10, Math.Max(limit, 6));
+        var tasks = new Task<IReadOnlyList<KnowledgeSummary>>[cleaned.Count];
+        for (var qIdx = 0; qIdx < cleaned.Count; qIdx++)
+        {
+            var q = cleaned[qIdx];
+            tasks[qIdx] = embedQueryAsync is not null && db.VectorEnabled
+                ? SearchHybridAsync(q, token => embedQueryAsync(q, token), validatedKind, perQueryLimit, ct)
+                : SearchAsync(q, validatedKind, perQueryLimit, ct);
+        }
+
+        var rankedLists = await Task.WhenAll(tasks);
+        return RankFusion.FuseMany(
+            rankedLists,
+            static x => x.Id,
+            static x => x.PublishedAt,
+            limit);
     }
 
     public async Task<IReadOnlyList<KnowledgeDocument>> GetAllNotesAsync(CancellationToken ct = default)
@@ -626,7 +677,7 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
     {
         var validatedKind = NormalizeAndValidateKind(kind);
         limit = Math.Clamp(limit, 1, 10);
-        sinceDays = Math.Max(1, sinceDays);
+        sinceDays = Math.Clamp(sinceDays, 1, 36_500);
         var threshold = FormatUtc(DateTimeOffset.UtcNow.AddDays(-sinceDays));
 
         await using var connection = db.OpenConnection(loadVec: false);
@@ -680,7 +731,8 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
             return [];
         }
 
-        var split = query.Trim()
+        var sanitized = query.IndexOf('\0') >= 0 ? query.Replace("\0", " ", StringComparison.Ordinal) : query;
+        var split = sanitized.Trim()
             .Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
         if (split.Length == 0)
@@ -791,7 +843,7 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
         if (results.Count < limit && allLong)
         {
             var trigramHits = await QueryTrigramFtsAsync(connection, BuildFtsPhraseExpression(terms), validatedKind, innerLimit, limit, ct);
-            results = MergeUniqueSummaries(results, trigramHits, limit);
+            results = RankFusion.MergeUnique(results, trigramHits, static x => x.Id, limit);
         }
 
         // Stage 3: Relaxed OR fallback when strict AND returns 0 for multi-term queries (qmd#976 / doobidoo#1327)
@@ -910,50 +962,6 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
         cmd.CommandText = sql.ToString();
 
         return await ReadSummariesAsync(cmd, ct);
-    }
-
-    private static IReadOnlyList<KnowledgeSummary> MergeUniqueSummaries(
-        IReadOnlyList<KnowledgeSummary> primary,
-        IReadOnlyList<KnowledgeSummary> secondary,
-        int limit)
-    {
-        if (secondary.Count == 0)
-        {
-            return primary;
-        }
-
-        if (primary.Count == 0)
-        {
-            return secondary.Count <= limit ? secondary : [.. secondary.Take(limit)];
-        }
-
-        var merged = new List<KnowledgeSummary>(Math.Min(limit, primary.Count + secondary.Count));
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var item in primary)
-        {
-            if (seen.Add(item.Id))
-            {
-                merged.Add(item);
-                if (merged.Count >= limit)
-                {
-                    return merged;
-                }
-            }
-        }
-
-        foreach (var item in secondary)
-        {
-            if (seen.Add(item.Id))
-            {
-                merged.Add(item);
-                if (merged.Count >= limit)
-                {
-                    return merged;
-                }
-            }
-        }
-
-        return merged;
     }
 
     private async Task<IReadOnlyList<KnowledgeSummary>> SearchVectorInternalAsync(

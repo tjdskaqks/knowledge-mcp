@@ -36,7 +36,9 @@ public sealed class MemoryTools(
         ReadOnlyMemory<float>? embedding = null;
         if (embeddingProvider is not null && repository.VectorEnabled)
         {
-            embedding = await embeddingProvider.EmbedPassageAsync($"[{normalizedProject}/{normalizedCategory}] {normalizedFact}", ct);
+            embedding = await embeddingProvider.EmbedPassageAsync(
+                LocalOnnxEmbeddingProvider.BuildMemoryEmbeddingText(normalizedProject, normalizedCategory, normalizedFact),
+                ct);
         }
 
         return await repository.RememberAsync(
@@ -48,7 +50,8 @@ public sealed class MemoryTools(
             ttlDays: ttl_days,
             slot: slot,
             relatedFiles: related_files,
-            ct: ct);
+            ct: ct,
+            alreadyValidated: true);
     }
 
     [McpServerTool(Name = "recall", ReadOnly = true, Idempotent = true, OpenWorld = false)]
@@ -74,6 +77,7 @@ public sealed class MemoryTools(
         var cleanedQueries = KnowledgeTools.NormalizeQueries(query, queries);
 
         IReadOnlyList<MemoryItem> raw;
+        var cacheHit = false;
         if (cache is null)
         {
             raw = await ExecuteRecallPipelineAsync(
@@ -93,13 +97,18 @@ public sealed class MemoryTools(
         {
             var vecFlag = embeddingProvider is not null && repository.VectorEnabled ? 1 : 0;
             var qPart = string.Join('\u001F', cleanedQueries.Select(static q => q.ToLowerInvariant()));
-            var filterPart = $"{project?.Trim().ToLowerInvariant() ?? "*"}|{category?.Trim().ToLowerInvariant() ?? "*"}|{clamped}|{(include_history ? 1 : 0)}|{file?.Trim().ToLowerInvariant() ?? ""}|{date_start?.Trim() ?? ""}|{date_end?.Trim() ?? ""}";
+            var normProjKey = string.IsNullOrWhiteSpace(project) || project.Trim() == "*"
+                ? "*"
+                : MemoryRepository.NormalizeProject(project);
+            var normFileKey = string.IsNullOrWhiteSpace(file) ? "" : file.Trim().Replace('\\', '/').ToLowerInvariant();
+            var filterPart = $"{normProjKey}|{category?.Trim().ToLowerInvariant() ?? "*"}|{clamped}|{(include_history ? 1 : 0)}|{normFileKey}|{date_start?.Trim() ?? ""}|{date_end?.Trim() ?? ""}";
             var cacheKey = normalizedAroundId is not null
                 ? (isAutoTimeline
                     ? $"autotimeline:{qPart}|{filterPart}|{vecFlag}"
                     : $"timeline:{normalizedAroundId}|{filterPart}")
                 : $"recall:{qPart}|{filterPart}|{vecFlag}";
 
+            var missesBefore = cache.GetStats().Misses;
             var cached = await cache.GetOrAddAsync(
                 cacheKey,
                 token => ExecuteRecallPipelineAsync(
@@ -114,11 +123,13 @@ public sealed class MemoryTools(
                     date_start,
                     date_end,
                     token),
-                ct);
-            raw = MemoryRepository.RefreshStaleFlags(cached);
+                ct,
+                repository.GetMemWriteGenerationFast);
+            cacheHit = cache.GetStats().Misses == missesBefore;
+            raw = MemoryRepository.RefreshStaleAndExpiry(cached, KnowledgeRepository.FormatUtc(DateTimeOffset.UtcNow));
         }
 
-        return isCompact ? ProjectCompactMemories(raw, cache) : raw;
+        return isCompact ? ProjectCompactMemories(raw, cacheHit ? null : cache) : raw;
     }
 
     private async Task<IReadOnlyList<MemoryItem>> ExecuteRecallPipelineAsync(
@@ -248,6 +259,7 @@ public sealed class MemoryTools(
         var clamped = Math.Clamp(limit_per_section, 1, 10);
         var budget = Math.Clamp(max_chars, MinContextMaxChars, MaxContextMaxChars);
         ProjectContextResult raw;
+        var cacheHit = false;
         if (cache is null)
         {
             raw = await repository.GetProjectContextAsync(project, clamped, ct);
@@ -256,15 +268,18 @@ public sealed class MemoryTools(
         {
             var normalizedProject = MemoryRepository.NormalizeProject(project);
             var cacheKey = $"context:{normalizedProject}|{clamped}";
+            var missesBefore = cache.GetStats().Misses;
             var cached = await cache.GetOrAddAsync(
                 cacheKey,
                 token => repository.GetProjectContextAsync(project, clamped, token),
-                ct);
-            raw = MemoryRepository.RefreshStaleFlags(cached);
+                ct,
+                repository.GetMemWriteGenerationFast);
+            cacheHit = cache.GetStats().Misses == missesBefore;
+            raw = MemoryRepository.RefreshStaleAndExpiry(cached, KnowledgeRepository.FormatUtc(DateTimeOffset.UtcNow));
         }
 
         var budgeted = ApplyContextCharBudget(raw, budget);
-        if (!ReferenceEquals(budgeted, raw))
+        if (!cacheHit && !ReferenceEquals(budgeted, raw))
         {
             var rawChars = EstimateContextChars(raw);
             var keptChars = EstimateContextChars(budgeted);

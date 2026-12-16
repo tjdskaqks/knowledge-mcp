@@ -75,7 +75,7 @@ internal sealed class InMemoryVectorIndex(KnowledgeDb db) : IDisposable
             return null;
         }
 
-        if (snapshot.Count == 0)
+        if (snapshot.Count == 0 || queryEmbedding.Length != KnowledgeDb.EmbeddingDimensions)
         {
             return [];
         }
@@ -142,7 +142,7 @@ internal sealed class InMemoryVectorIndex(KnowledgeDb db) : IDisposable
             return null;
         }
 
-        if (snapshot.Count == 0)
+        if (snapshot.Count == 0 || queryEmbedding.Length != KnowledgeDb.EmbeddingDimensions)
         {
             return [];
         }
@@ -156,7 +156,7 @@ internal sealed class InMemoryVectorIndex(KnowledgeDb db) : IDisposable
         var hasProject = !string.IsNullOrWhiteSpace(scopeProject);
         var isGlobalOnly = string.Equals(scopeProject, "global", StringComparison.Ordinal);
         var hasCategory = !string.IsNullOrWhiteSpace(category);
-        var lowerFile = string.IsNullOrWhiteSpace(file) ? null : file.ToLowerInvariant();
+        var lowerFile = string.IsNullOrWhiteSpace(file) ? null : file.Trim().Replace('\\', '/').ToLowerInvariant();
         var hasStart = !string.IsNullOrWhiteSpace(dateStart);
         var hasEnd = !string.IsNullOrWhiteSpace(dateEnd);
 
@@ -195,7 +195,7 @@ internal sealed class InMemoryVectorIndex(KnowledgeDb db) : IDisposable
                 continue;
             }
 
-            if (lowerFile is not null && !lowerFiles[i].Contains(lowerFile, StringComparison.Ordinal))
+            if (lowerFile is not null && !MatchesNormalizedFile(lowerFiles[i], lowerFile))
             {
                 continue;
             }
@@ -233,22 +233,35 @@ internal sealed class InMemoryVectorIndex(KnowledgeDb db) : IDisposable
 
     private async Task<DocSnapshot?> GetOrReloadDocsSnapshotAsync(CancellationToken ct)
     {
-        var currentGen = db.GetWriteGenerationFast();
+        if (Volatile.Read(ref _disposed))
+        {
+            return null;
+        }
+
+        var currentGen = db.GetDocWriteGenerationFast();
         var existing = Volatile.Read(ref _docSnapshot);
         if (existing is not null && existing.WriteGen == currentGen)
         {
             return existing;
         }
 
-        if (_disposed)
+        try
+        {
+            await _docLoadLock.WaitAsync(ct);
+        }
+        catch (ObjectDisposedException)
         {
             return null;
         }
 
-        await _docLoadLock.WaitAsync(ct);
         try
         {
-            currentGen = db.GetWriteGenerationFast();
+            if (Volatile.Read(ref _disposed))
+            {
+                return null;
+            }
+
+            currentGen = db.GetDocWriteGenerationFast();
             existing = Volatile.Read(ref _docSnapshot);
             if (existing is not null && existing.WriteGen == currentGen)
             {
@@ -256,10 +269,12 @@ internal sealed class InMemoryVectorIndex(KnowledgeDb db) : IDisposable
             }
 
             await using var conn = db.OpenConnection(loadVec: true);
+            using var tx = conn.BeginTransaction();
 
             int total;
             await using (var countCmd = conn.CreateCommand())
             {
+                countCmd.Transaction = tx;
                 countCmd.CommandText = "SELECT COUNT(*) FROM knowledge_vec;";
                 total = Convert.ToInt32(await countCmd.ExecuteScalarAsync(ct));
             }
@@ -285,6 +300,7 @@ internal sealed class InMemoryVectorIndex(KnowledgeDb db) : IDisposable
             var idx = 0;
 
             await using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
             cmd.CommandText = """
                 SELECT v.embedding, d.id, d.kind, d.title, d.published_at, d.one_line_summary, d.tags, d.est_tokens, d.headings_preview
                 FROM knowledge_vec v
@@ -330,28 +346,51 @@ internal sealed class InMemoryVectorIndex(KnowledgeDb db) : IDisposable
         }
         finally
         {
-            _docLoadLock.Release();
+            if (!Volatile.Read(ref _disposed))
+            {
+                try
+                {
+                    _docLoadLock.Release();
+                }
+                catch (ObjectDisposedException)
+                {
+                    // Ignore concurrent dispose race.
+                }
+            }
         }
     }
 
     private async Task<MemorySnapshot?> GetOrReloadMemorySnapshotAsync(CancellationToken ct)
     {
-        var currentGen = db.GetWriteGenerationFast();
+        if (Volatile.Read(ref _disposed))
+        {
+            return null;
+        }
+
+        var currentGen = db.GetMemWriteGenerationFast();
         var existing = Volatile.Read(ref _memSnapshot);
         if (existing is not null && existing.WriteGen == currentGen)
         {
             return existing;
         }
 
-        if (_disposed)
+        try
+        {
+            await _memLoadLock.WaitAsync(ct);
+        }
+        catch (ObjectDisposedException)
         {
             return null;
         }
 
-        await _memLoadLock.WaitAsync(ct);
         try
         {
-            currentGen = db.GetWriteGenerationFast();
+            if (Volatile.Read(ref _disposed))
+            {
+                return null;
+            }
+
+            currentGen = db.GetMemWriteGenerationFast();
             existing = Volatile.Read(ref _memSnapshot);
             if (existing is not null && existing.WriteGen == currentGen)
             {
@@ -359,10 +398,12 @@ internal sealed class InMemoryVectorIndex(KnowledgeDb db) : IDisposable
             }
 
             await using var conn = db.OpenConnection(loadVec: true);
+            using var tx = conn.BeginTransaction();
 
             int total;
             await using (var countCmd = conn.CreateCommand())
             {
+                countCmd.Transaction = tx;
                 countCmd.CommandText = "SELECT COUNT(*) FROM agent_memories_vec;";
                 total = Convert.ToInt32(await countCmd.ExecuteScalarAsync(ct));
             }
@@ -388,6 +429,7 @@ internal sealed class InMemoryVectorIndex(KnowledgeDb db) : IDisposable
             var idx = 0;
 
             await using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
             cmd.CommandText = """
                 SELECT v.embedding, m.id, m.project, m.category, m.fact, m.updated_at, m.expires_at, m.related_files, m.valid_to, m.superseded_by
                 FROM agent_memories_vec v
@@ -427,7 +469,7 @@ internal sealed class InMemoryVectorIndex(KnowledgeDb db) : IDisposable
                     IsStale: null,
                     ValidTo: reader.IsDBNull(8) ? null : reader.GetString(8),
                     SupersededBy: reader.IsDBNull(9) ? null : reader.GetString(9));
-                lowerFiles[idx] = relatedFiles is null ? string.Empty : relatedFiles.ToLowerInvariant();
+                lowerFiles[idx] = relatedFiles is null ? string.Empty : relatedFiles.Replace('\\', '/').ToLowerInvariant();
                 idx++;
             }
 
@@ -437,8 +479,37 @@ internal sealed class InMemoryVectorIndex(KnowledgeDb db) : IDisposable
         }
         finally
         {
-            _memLoadLock.Release();
+            if (!Volatile.Read(ref _disposed))
+            {
+                try
+                {
+                    _memLoadLock.Release();
+                }
+                catch (ObjectDisposedException)
+                {
+                    // Ignore concurrent dispose race.
+                }
+            }
         }
+    }
+
+    internal static bool MatchesNormalizedFile(string normalizedRelatedFiles, string normalizedFilter)
+    {
+        if (string.IsNullOrEmpty(normalizedRelatedFiles) || string.IsNullOrEmpty(normalizedFilter))
+        {
+            return false;
+        }
+
+        foreach (var rawPart in normalizedRelatedFiles.Split([',', ';', '\n', '\r'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (string.Equals(rawPart, normalizedFilter, StringComparison.Ordinal)
+                || rawPart.EndsWith("/" + normalizedFilter, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static bool TryNormalize(ReadOnlySpan<float> source, Span<float> destination)
@@ -486,12 +557,12 @@ internal sealed class InMemoryVectorIndex(KnowledgeDb db) : IDisposable
 
     public void Dispose()
     {
-        if (_disposed)
+        if (Volatile.Read(ref _disposed))
         {
             return;
         }
 
-        _disposed = true;
+        Volatile.Write(ref _disposed, true);
         Volatile.Write(ref _docSnapshot, null);
         Volatile.Write(ref _memSnapshot, null);
         _docLoadLock.Dispose();

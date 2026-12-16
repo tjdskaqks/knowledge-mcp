@@ -48,13 +48,16 @@
 
 Every claim below is falsifiable and verified in code/CI/benchmarks:
 
-1. **Speed (Measured on Windows x64 CPU, 1,000 docs + 500 memories, real `multilingual-e5-small` ONNX + `sqlite-vec`):**
-   - Repeated hybrid search (`ReadCache`): **`0.003 ms` (`3 µs`) p50 (`4,014x` vs `v2.0.0`)**
-   - Repeated memory recall (`ReadCache`): **`0.004 ms` (`4 µs`) p50 (`1,536x` vs `v2.0.0`)**
-   - Uncached recent listing (`get_recent`): **`0.041 ms` p50 (`57.0x` vs `v2.0.0`)**
-   - Uncached warm hybrid search (50 distinct queries): **`2.325 ms` p50 (`10.8x` vs `v2.0.0`)**
+1. **Speed (Measured in `v2.6.0` on Windows x64 `i7-1360P` CPU, 1,000 docs + 500 memories, real `multilingual-e5-small` ONNX + `sqlite-vec`):**
+   - Repeated hybrid search (`ReadCache`): **`0.004 ms` (`4 µs`) p50 (`3,010x` vs `v2.0.0`)**
+   - Repeated memory recall (`ReadCache`): **`0.005 ms` (`5 µs`) p50 (`1,228x` vs `v2.0.0`)**
+   - Uncached recent listing (`get_recent`): **`0.040 ms` p50 (`58.5x` vs `v2.0.0`)**
+   - Uncached session briefing (`get_project_context`, single `UNION ALL` SQL): **`0.328 ms` p50 (`0.006 ms` cached)**
+   - Uncached warm hybrid search (50 distinct queries): **`2.510 ms` p50 (`10.0x` vs `v2.0.0`)**
    - SQLite connection open (`open_connection`): **`0.1 µs` p50 (`215x` vs `v2.1.0`)**
-   - Warm local CPU ONNX inference: **`3.5 ms` bench / `✓ 4.1 ms` `doctor` median** (16-core AVX-VNNI host)
+   - Warm local CPU ONNX inference: **`✓ 3.4 ms` `doctor` median** (`3.803 ms` bench, 16-core AVX-VNNI host)
+   - Opt-in on-device session summarization (`ollama` + `qwen3.5:4b --think=false`, 3.3 GB): **`9.8 s` warm / `21.2 s` cold** on laptop CPU (`i7-1360P`, 32 GB RAM, no NVIDIA GPU) at `$0` cloud cost
+   - Table-scoped `doc_write_gen` / `mem_write_gen` isolation: calling `remember()` no longer invalidates `knowledge_docs` `ReadCache` or reloads the document SIMD vector snapshot.
 2. **Token Efficiency:**
    - **Exactly 9 MCP tools** (`StdioServerEndToEndTests.cs` enforces the fixed 9-tool surface) + static `knowledge://stats` resource tracking cache hit rate & estimated tokens saved.
    - 3-layer + single-round-trip workflow: `queries[]` multi-query fusion -> `recall(around_id="auto")` 1-hop timeline -> batch `get_item(ids, section | from_line | query)` smart extraction + `backlinks` (**>80% char reduction** verified on 10 KB+ docs).
@@ -62,8 +65,8 @@ Every claim below is falsifiable and verified in code/CI/benchmarks:
    - **CI-enforced zero telemetry** (`SecurityEnforcementTests.cs` statically audits `src/KnowledgeMcp` and `goal_guard.py` on every push across Linux, macOS, and Windows).
    - **12 secret patterns** (AWS, GitHub Classic/PAT, Anthropic, OpenAI, Google, Slack, PEM, Stripe, HuggingFace, npm, DB URI with password — never echoed), **`<private>` pre-embedding redaction** (fail-closed if unclosed), BiDi/prompt-injection write rejection + read-time `[BLOCKED]` neutralization, `0600` Unix DB permissions, and untrusted-repo `verifyCommand` injection firewall.
 4. **Zero-Friction Setup & Automated Verification:**
-   - 1-line installer (`install.sh` / `install.ps1`), SHA-256 verified ONNX download, automatic `.bak` config backups, hardware-aware `doctor --json` + `setup --profile=auto`.
-   - **112 automated tests** (`82 .NET` + `30 Python`) running on 3-OS GitHub Actions CI + 4-OS prebuilt single-file releases (`win-x64`, `osx-arm64`, `linux-x64`, `linux-arm64`).
+   - 1-line installer (`install.sh` / `install.ps1`), SHA-256 verified ONNX download, automatic `.bak` config backups, hardware-aware `doctor --json` + `setup --profile=auto`, and automatic local Ollama detection (`Local LLM : READY`).
+   - **132 automated tests** (`93 .NET` + `39 Python`) running on 3-OS GitHub Actions CI + 4-OS prebuilt single-file releases (`win-x64`, `osx-arm64`, `linux-x64`, `linux-arm64`).
 
 ---
 
@@ -105,9 +108,9 @@ Every claim below is falsifiable and verified in code/CI/benchmarks:
 1. **Zero Tool Bloat (Fixed 9 MCP Tools)**
    - *What it costs us:* We cannot ship separate marketing-friendly tool names for `timeline`, `extract_snippets`, or `compact_search`; every capability must fit cleanly as an optional parameter or prompt.
    - *Enforced by:* `tests/KnowledgeMcp.Tests/StdioServerEndToEndTests.cs` (`Assert.Equal` exact 9 tool names).
-2. **Zero Extra LLM Calls (`$0/mo` Local-Only)**
-   - *What it costs us:* We skip background LLM auto-summarization of raw chat transcripts; the host coding agent curates concise facts while deterministic hooks track structured activity.
-   - *Enforced by:* `tests/KnowledgeMcp.Tests/SecurityEnforcementTests.cs` (`ZeroTelemetry_StaticNetworkAudit` + `RunServeAsync` zero `HttpClient` check).
+2. **Zero Cloud LLM Tax (`$0/mo` Local-Only)**
+   - *What it costs us:* Default mode runs with zero background LLM calls; optional auto-summarization runs strictly on a local loopback-only `ollama` CLI model (`qwen3.5:4b --think=false`, off by default) instead of calling paid cloud APIs.
+   - *Enforced by:* `tests/KnowledgeMcp.Tests/SecurityEnforcementTests.cs` (`ZeroTelemetry_StaticNetworkAudit` + `GoalGuardPython_HasZeroNetworkImports` + `RunServeAsync` zero `HttpClient` check).
 3. **Verifiable Security Over Convenience**
    - *What it costs us:* Strict write rejections on secrets/BiDi/injections and refusing unsafe `verifyCommand` strings in untrusted repos add friction when users intentionally test dummy keys unless wrapped or overridden.
    - *Enforced by:* `src/KnowledgeMcp/Security/ContentSecurityGuard.cs`, `plugins/solo-goal-harness/scripts/goal_guard.py`, `SECURITY.md`, and `SecurityEnforcementTests.cs`.

@@ -86,6 +86,11 @@ public sealed class KnowledgeResources(
         [Description("Document ID (e.g. note:my-adr or URL-encoded ID)")] string id,
         CancellationToken ct = default)
     {
+        if (string.IsNullOrWhiteSpace(id))
+        {
+            throw new McpException("Document ID must not be empty.");
+        }
+
         var decodedId = Uri.UnescapeDataString(id);
         var doc = await docsRepository.GetByIdAsync(decodedId, ct);
         if (doc is null)
@@ -93,11 +98,7 @@ public sealed class KnowledgeResources(
             throw new McpException($"Document not found: {decodedId}");
         }
 
-        var body = doc.BodyMd.Length <= KnowledgeTools.MaxItemBodyLength
-            ? doc.BodyMd
-            : string.Concat(
-                doc.BodyMd.AsSpan(0, KnowledgeTools.MaxItemBodyLength),
-                $"\n\n...[truncated: exceeded {KnowledgeTools.MaxItemBodyLength:N0} chars]");
+        var body = TextFormatting.TruncateWithBanner(doc.BodyMd, KnowledgeTools.MaxItemBodyLength) ?? string.Empty;
 
         return new TextResourceContents
         {
@@ -113,9 +114,10 @@ public sealed class KnowledgeResources(
         [Description("Project slug (e.g. knowledge-mcp or global)")] string project,
         CancellationToken ct = default)
     {
-        var decodedProject = Uri.UnescapeDataString(project);
+        var decodedProject = string.IsNullOrWhiteSpace(project) ? "global" : Uri.UnescapeDataString(project);
         var context = await memoryRepository.GetProjectContextAsync(decodedProject, limitPerSection: 5, ct);
-        var json = JsonSerializer.Serialize(context, ResourceJsonOptions);
+        var budgeted = MemoryTools.ApplyContextCharBudget(context, MemoryTools.DefaultContextMaxChars);
+        var json = JsonSerializer.Serialize(budgeted, ResourceJsonOptions);
 
         return new TextResourceContents
         {

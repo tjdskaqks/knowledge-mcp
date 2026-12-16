@@ -1,4 +1,4 @@
-# Solo Goal Harness (`v2.5.0`)
+# Solo Goal Harness (`v2.6.0`)
 
 **English** | [한국어](README.ko.md)
 
@@ -11,12 +11,12 @@ A universal autonomous goal harness plugin for **Antigravity**, **Claude Code**,
 | **False completion** ("All done!" with broken tests) | Deterministic `Stop` hook verifies `.agents/goal-ledger.json`, checks Git conflict markers, runs `verifyCommand`, and marks `status: "incomplete"` (with `unverifiedReason`) if continuations exhaust. |
 | **Subagent trap** (`Stop` hook blocking helper subagents) | Binds `ownerSessionId` in `.agents/goal-ledger.json` so subagents finishing 1 slice are never blocked by remaining slices. |
 | **Compaction amnesia & invisible memory** (losing saved context on startup or after `/compact`) | `SessionStart` + `PreCompact` + Gemini `PreCompress`->`BeforeAgent` work in **both regular and `/goal` sessions**: query project memories read-only from `knowledge.sqlite` (0-LLM), inject a clock-free `<= 2,048 B` `<knowledge_session_context>` (+ `<solo_goal_state>` when active), and surface a compact 3–5 line user-visible `systemMessage` banner in Claude Code & Gemini CLI (0 tokens when idle, skips `resume`). |
-| **Opt-in on-device auto-summarization** (like `claude-mem`, at `₩0` cloud cost) | Optional `localSummarizer` (`off` by default; `ollama` / `auto`) triggers a detached local `ollama` CLI worker on `PreCompact`/`SessionEnd` (0 network imports, loopback-only `OLLAMA_HOST` fail-closed, pre-redacted transcript tail, persisted via `KnowledgeMcp remember --batch-json --stdin` with `slot=auto-session-summary`). |
+| **Opt-in on-device auto-summarization** (like `claude-mem`, at `$0` cloud cost) | Optional `localSummarizer` (`off` by default; `ollama` / `auto`) triggers a detached local `ollama run --think=false` worker (recommended: `qwen3.5:4b` 3.3 GB — skips embedding-only models, strips `<think>` blocks, `9.8s` warm on laptop CPU) on `PreCompact`/`SessionEnd` (0 network imports, loopback-only `OLLAMA_HOST` fail-closed, pre-redacted transcript tail, persisted via `KnowledgeMcp remember --batch-json --stdin` with `slot=auto-session-summary`). |
 | **Runaway retry loops** (burning tokens on identical failures) | `PostToolUse` + `PreInvocation` circuit breaker halts after repeated identical failing commands (default: 3), structurally resolves `openErrors` on command success, and redacts `<private>` + secrets before writing state. |
 | **Test cheating** (`--no-verify`, `git commit -n`, `--skip-tests`, `-DskipTests`, `gradle -x test`, `.skip`) | Anti-skip gate blocks both shell test-bypass flags and test-skip file edits during active goals. |
 | **Destructive blast radius & poisoned repo ledgers** (`git reset --hard`, malicious `verifyCommand`) | `PreToolUse` / `BeforeTool` firewall + `verifyCommand` injection firewall in both `init` and `Stop` (blocks network exfil, command substitution, encoded PowerShell, `| sh`, `eval`). |
 | **Hardcoded secret leaks** (12 classes: AWS, GitHub, Anthropic, OpenAI, Google, Slack, PEM, Stripe, HuggingFace, npm, DB URIs) | Static secret scan gate inspects file writes and shell commands (`balanced`: `force_ask`/`ask` interactively, `deny` in active `/goal`) without ever echoing the matched secret value. |
-| **Missing file-level gotcha context & Windows hook hangs** | Zero-LLM read-only `PreToolUse(Read)` file-context hints (`fileContextHint`, `<= 300 B`, once/session, fail-open), TTY `stdin` hang guard, `resume` re-injection skip, 256 KB `hook-errors.log` rotation, and full process-tree cleanup on `verifyCommand` timeout. |
+| **Missing file-level gotcha context & Windows hook hangs** | Zero-LLM read-only project-scoped `PreToolUse(Read)` file-context hints (`fileContextHint`, `<= 300 B`, once/session, prevents cross-project bare filename bleed), supplements active sessions with up to 2 `global` preferences, scans only added `+` lines in `apply_patch`, bypasses Windows Store Python stubs in `run-py.cmd`, guards TTY `stdin` hangs, skips `resume` re-injection, rotates 256 KB `hook-errors.log`, and cleans up full process trees on `verifyCommand` timeout. |
 
 ## Included Skills
 
@@ -67,6 +67,6 @@ python scripts/goal_guard.py config --show
 # Switch global preset
 python scripts/goal_guard.py config --preset strict
 
-# Override a single option
-python scripts/goal_guard.py config --set outsideWriteInGoal=deny
+# Override one or more options at once
+python scripts/goal_guard.py config --set localSummarizer=ollama --set localLlmModel=qwen3.5:4b
 ```

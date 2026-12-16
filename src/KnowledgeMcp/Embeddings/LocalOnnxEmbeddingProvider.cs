@@ -42,6 +42,7 @@ public sealed class LocalOnnxEmbeddingProvider : IEmbeddingProvider, IDisposable
     private string[]? _outputNames;
     private SentencePieceTokenizer? _tokenizer;
     private bool _hasTokenTypeIds;
+    private bool _initialized;
     private bool _disposed;
     private long _inferenceCallCount;
     private OnnxTuningRecommendation? _cachedTuning;
@@ -115,8 +116,8 @@ public sealed class LocalOnnxEmbeddingProvider : IEmbeddingProvider, IDisposable
         // Fast cross-process sidecar hit: bypasses 1.2s ONNX initialization completely!
         if (TryGetDiskCachedQuery(cacheKey, out var diskCached))
         {
-            StoreCachedQuery(cacheKey, diskCached);
-            return Task.FromResult((float[])diskCached.Clone());
+            StoreCachedQuery(cacheKey, (float[])diskCached.Clone());
+            return Task.FromResult(diskCached);
         }
 
         return Task.Run(() =>
@@ -128,14 +129,14 @@ public sealed class LocalOnnxEmbeddingProvider : IEmbeddingProvider, IDisposable
 
             if (TryGetDiskCachedQuery(cacheKey, out var diskHit))
             {
-                StoreCachedQuery(cacheKey, diskHit);
-                return (float[])diskHit.Clone();
+                StoreCachedQuery(cacheKey, (float[])diskHit.Clone());
+                return diskHit;
             }
 
             var vector = EmbedCoreSingle($"query: {cacheKey}");
-            StoreCachedQuery(cacheKey, vector);
+            StoreCachedQuery(cacheKey, (float[])vector.Clone());
             StoreDiskCachedQuery(cacheKey, vector);
-            return (float[])vector.Clone();
+            return vector;
         }, ct);
     }
 
@@ -195,6 +196,9 @@ public sealed class LocalOnnxEmbeddingProvider : IEmbeddingProvider, IDisposable
         var bodyPreview = doc.BodyMd.Length <= 1500 ? doc.BodyMd : doc.BodyMd[..1500];
         return $"{doc.Title}\n{doc.OneLineSummary}\n{doc.Tags}\n{bodyPreview}";
     }
+
+    public static string BuildMemoryEmbeddingText(string project, string category, string fact)
+        => $"[{project}/{category}] {fact}";
 
     private bool TryGetCachedQuery(string key, out float[] vector)
     {
@@ -396,7 +400,7 @@ public sealed class LocalOnnxEmbeddingProvider : IEmbeddingProvider, IDisposable
 
     private void EnsureInitialized()
     {
-        if (_session is not null && _tokenizer is not null)
+        if (Volatile.Read(ref _initialized))
         {
             return;
         }
@@ -404,13 +408,13 @@ public sealed class LocalOnnxEmbeddingProvider : IEmbeddingProvider, IDisposable
         lock (_initLock)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (_session is not null && _tokenizer is not null)
+            if (_initialized)
             {
                 return;
             }
 
             using var stream = File.OpenRead(_tokenizerPath);
-            _tokenizer = SentencePieceTokenizer.Create(stream, addBeginningOfSentence: false, addEndOfSentence: false);
+            var tokenizer = SentencePieceTokenizer.Create(stream, addBeginningOfSentence: false, addEndOfSentence: false);
 
             var tuning = GetOnnxTuning();
             using var options = new SessionOptions();
@@ -419,13 +423,21 @@ public sealed class LocalOnnxEmbeddingProvider : IEmbeddingProvider, IDisposable
             options.IntraOpNumThreads = tuning.IntraOpNumThreads;
             options.InterOpNumThreads = tuning.InterOpNumThreads;
 
-            _session = new InferenceSession(_modelPath, options);
-            _runOptions = new RunOptions();
-            _hasTokenTypeIds = _session.InputMetadata.ContainsKey("token_type_ids");
-            _inputNames = _hasTokenTypeIds
+            var session = new InferenceSession(_modelPath, options);
+            var runOptions = new RunOptions();
+            var hasTokenTypeIds = session.InputMetadata.ContainsKey("token_type_ids");
+            string[] inputNames = hasTokenTypeIds
                 ? ["input_ids", "attention_mask", "token_type_ids"]
                 : ["input_ids", "attention_mask"];
-            _outputNames = [_session.OutputNames[0]];
+            string[] outputNames = [session.OutputNames[0]];
+
+            _tokenizer = tokenizer;
+            _session = session;
+            _runOptions = runOptions;
+            _hasTokenTypeIds = hasTokenTypeIds;
+            _inputNames = inputNames;
+            _outputNames = outputNames;
+            Volatile.Write(ref _initialized, true);
         }
     }
 
@@ -442,6 +454,7 @@ public sealed class LocalOnnxEmbeddingProvider : IEmbeddingProvider, IDisposable
             }
 
             _disposed = true;
+            Volatile.Write(ref _initialized, false);
             _runOptions?.Dispose();
             _runOptions = null;
             _session?.Dispose();
@@ -466,6 +479,7 @@ public sealed class LocalOnnxEmbeddingProvider : IEmbeddingProvider, IDisposable
     {
         private readonly string _connStr;
         private readonly int _capacity;
+        private int _putsSinceEvictCheck;
 
         public PersistentQueryVectorCache(string path, int capacity)
         {
@@ -560,8 +574,10 @@ public sealed class LocalOnnxEmbeddingProvider : IEmbeddingProvider, IDisposable
                     up.ExecuteNonQuery();
                 }
 
-                using (var countCmd = conn.CreateCommand())
+                if (++_putsSinceEvictCheck >= 32)
                 {
+                    _putsSinceEvictCheck = 0;
+                    using var countCmd = conn.CreateCommand();
                     countCmd.Transaction = tx;
                     countCmd.CommandText = "SELECT COUNT(*) FROM query_vec_cache;";
                     var count = Convert.ToInt32(countCmd.ExecuteScalar());

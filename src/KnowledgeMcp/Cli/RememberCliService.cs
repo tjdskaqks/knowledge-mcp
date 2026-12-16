@@ -85,7 +85,7 @@ public static class RememberCliService
                 if (embeddingProvider is not null && repository.VectorEnabled)
                 {
                     embedding = await embeddingProvider.EmbedPassageAsync(
-                        $"[{normalizedProject}/{normalizedCategory}] {normalizedFact}",
+                        LocalOnnxEmbeddingProvider.BuildMemoryEmbeddingText(normalizedProject, normalizedCategory, normalizedFact),
                         ct);
                 }
 
@@ -98,23 +98,21 @@ public static class RememberCliService
                     ttlDays: item.TtlDays,
                     slot: item.Slot,
                     relatedFiles: item.RelatedFiles,
-                    ct: ct);
+                    ct: ct,
+                    alreadyValidated: true);
 
                 savedIds.Add(saved.Memory.Id);
-                switch (saved.Status)
+                if (string.Equals(saved.Status, "merged_duplicate", StringComparison.Ordinal))
                 {
-                    case "created":
-                        created++;
-                        break;
-                    case "merged":
-                        merged++;
-                        break;
-                    case "superseded":
-                        superseded++;
-                        break;
-                    default:
-                        created++;
-                        break;
+                    merged++;
+                }
+                else if (string.Equals(saved.Status, "updated_slot", StringComparison.Ordinal) || saved.SupersededId is not null)
+                {
+                    superseded++;
+                }
+                else
+                {
+                    created++;
                 }
             }
             catch (ArgumentException ex)

@@ -51,9 +51,10 @@ public sealed class ReadCache(KnowledgeDb db, TimeSpan? ttl = null, int capacity
     public ValueTask<T> GetOrAddAsync<T>(
         string key,
         Func<CancellationToken, Task<T>> factory,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        Func<long>? writeGenProvider = null)
     {
-        var gen = db.GetWriteGenerationFast();
+        var gen = writeGenProvider is not null ? writeGenProvider() : db.GetWriteGenerationFast();
         var nowTs = Stopwatch.GetTimestamp();
 
         if (_entries.TryGetValue(key, out var existing)
@@ -76,14 +77,48 @@ public sealed class ReadCache(KnowledgeDb db, TimeSpan? ttl = null, int capacity
     {
         Interlocked.Increment(ref _missCount);
         var created = await factory(ct);
+        var nowTs = Stopwatch.GetTimestamp();
 
         if (_entries.Count >= _capacity)
         {
-            _entries.Clear();
+            EvictStaleOrOldest(nowTs);
         }
 
-        _entries[key] = new CacheEntry(initialGen, Stopwatch.GetTimestamp(), created);
+        // Prevent a slow reader from overwriting an entry stored by a newer write generation.
+        if (_entries.TryGetValue(key, out var current) && current.WriteGen > initialGen)
+        {
+            return created;
+        }
+
+        _entries[key] = new CacheEntry(initialGen, nowTs, created);
         return created;
+    }
+
+    private void EvictStaleOrOldest(long nowTs)
+    {
+        // 1. Remove TTL-expired entries first without wiping hot entries.
+        foreach (var kv in _entries)
+        {
+            if (nowTs - kv.Value.StoredTimestamp > _ttlTimestampTicks)
+            {
+                _entries.TryRemove(kv.Key, out _);
+            }
+        }
+
+        if (_entries.Count < _capacity)
+        {
+            return;
+        }
+
+        // 2. Evict oldest 25% by StoredTimestamp so hot cache stays warm.
+        var toEvict = Math.Max(1, _capacity / 4);
+        var snapshot = _entries.ToArray();
+        Array.Sort(snapshot, static (a, b) => a.Value.StoredTimestamp.CompareTo(b.Value.StoredTimestamp));
+        var limit = Math.Min(toEvict, snapshot.Length);
+        for (var i = 0; i < limit; i++)
+        {
+            _entries.TryRemove(snapshot[i].Key, out _);
+        }
     }
 
     private sealed record CacheEntry(long WriteGen, long StoredTimestamp, object? Value);

@@ -1,4 +1,4 @@
-# Solo Goal Harness (`v2.5.0`)
+# Solo Goal Harness (`v2.6.0`)
 
 [English](README.md) | **한국어**
 
@@ -11,12 +11,12 @@
 | **거짓 완료** (테스트 깨진 채 "완료했습니다") | `Stop` 훅이 `.agents/goal-ledger.json`, Git 충돌 마커, `verifyCommand`를 결정론적으로 검증하며 한도 소진 시 `status: "incomplete"`와 `unverifiedReason`을 명시 기록합니다. |
 | **서브에이전트 트랩** (남은 슬라이스 때문에 서브에이전트가 종료 불가) | `.agents/goal-ledger.json`에 `ownerSessionId`를 기록해 오케스트레이터 세션에만 `Stop` 게이트를 적용합니다. |
 | **세션 시작·압축 후 기억 상실 및 비가시성** | `SessionStart` + `PreCompact` + Gemini `PreCompress`→`BeforeAgent`가 **일반 대화와 `/goal` 모두에서** 동작합니다. `knowledge.sqlite`를 0-LLM 읽기 전용 조회해 시각 없는 `<= 2,048 B` `<knowledge_session_context>`(+ 활성 시 `<solo_goal_state>`)를 주입하고, Claude Code·Gemini CLI 화면에 3~5줄 요약 `systemMessage` 배너를 출력합니다(기억·상태 없을 시 완전 무음, `resume` 중복 방지). |
-| **선택형 온디바이스 LLM 자동 요약 (`₩0`)** | 옵트인 `localSummarizer`(기본 `off`, `ollama`/`auto`) 활성화 시 `PreCompact`/`SessionEnd`에 비동기 로컬 `ollama` CLI 워커가 `<private>`·12종 시크릿 사전 마스킹 후 핵심 기억(최대 3건, `checkpoint`는 `auto-session-summary` 슬롯 덮어쓰기)을 `KnowledgeMcp remember --batch-json --stdin`으로 안전 저장합니다(네트워크 import 0개, 비루프백 `OLLAMA_HOST` 차단). |
+| **선택형 온디바이스 LLM 자동 요약 (`₩0`)** | 옵트인 `localSummarizer`(기본 `off`, `ollama`/`auto`) 활성화 시 `PreCompact`/`SessionEnd`에 비동기 로컬 `ollama run --think=false` 워커(추천: `qwen3.5:4b` 3.3 GB — 임베딩 전용 모델 자동 제외, `<think>` 스트립, 16스레드 노트북 CPU 웜 `9.8초`)가 `<private>`·12종 시크릿 사전 마스킹 후 핵심 기억(최대 3건, `checkpoint`는 `auto-session-summary` 슬롯 덮어쓰기)을 `KnowledgeMcp remember --batch-json --stdin`으로 안전 저장합니다(네트워크 import 0개, 비루프백 `OLLAMA_HOST` 차단). |
 | **동일 오류 무한 재시도 루프** | `PostToolUse` + `PreInvocation` 회로 차단기가 동일 실패 반복(기본 3회) 시 중단하며, 동일 명령 성공 시 `openErrors`를 구조적으로 자동 해소하고 상태 저장 전 `<private>`·시크릿을 마스킹합니다. |
 | **테스트 우회/스킵** (`--no-verify`, `git commit -n`, `--skip-tests`, `-DskipTests`, `gradle -x test`, `.skip`) | 활성 목표 실행 중 셸 테스트 우회 플래그와 테스트 스킵 코드 편집을 모두 차단합니다. |
 | **파괴적 명령 & 악성 레포 `verifyCommand`** (`git reset --hard`, 오염된 `goal-ledger.json`) | `PreToolUse` 방화벽 + `init`/`Stop` 양쪽 `verifyCommand` 인젝션 방화벽(네트워크 유출, `$(...)`/백틱, 인코딩 PowerShell, `| sh`, `eval` 실행 차단). |
 | **하드코딩 시크릿 유출** (12종: AWS, GitHub, Anthropic, OpenAI, Google, Slack, PEM, Stripe, HuggingFace, npm, DB URI) | 정적 시크릿 스캔 게이트가 파일 쓰기 및 셸 명령을 검사(`balanced`: 대화형 `force_ask`/`ask`, 활성 `/goal` 중 `deny`)하며, 사유 메시지에 실제 시크릿 값을 절대 노출하지 않습니다. |
-| **파일별 주의사항 누락 & Windows 훅 정지/누수** | 0-LLM 읽기 전용 `PreToolUse(Read)` 파일 힌트(`fileContextHint`, `<= 300 B`, 세션당 1회, 절대 차단 안 함), Windows TTY `stdin` 정지 방지, `resume` 중복 주입 방지, 256 KB 로그 로테이션, `verifyCommand` 타임아웃 시 자식 프로세스 트리 정리. |
+| **파일별 주의사항 누락 & Windows 훅 정지/누수** | 0-LLM 읽기 전용 프로젝트 스코프 `PreToolUse(Read)` 파일 힌트(`fileContextHint`, `<= 300 B`, 세션당 1회, 타 프로젝트 파일명 오탐 방지), 활성 프로젝트 세션에 `global` `preference` 최대 2건 보강, `apply_patch` 삭제 라인(`-`) 오탐 방지, Windows Store 파이썬 스텁 우회(`run-py.cmd`), Windows TTY `stdin` 정지 방지, `resume` 중복 주입 방지, 256 KB 로그 로테이션, `verifyCommand` 타임아웃 시 자식 프로세스 트리 정리. |
 
 ## 포함 스킬 (3종)
 
@@ -67,6 +67,6 @@ python scripts/goal_guard.py config --show
 # 전역 프리셋 변경
 python scripts/goal_guard.py config --preset strict
 
-# 개별 옵션만 변경
-python scripts/goal_guard.py config --set outsideWriteInGoal=deny
+# 개별 옵션 여러 개 동시 변경 (둘 다 지원)
+python scripts/goal_guard.py config --set localSummarizer=ollama --set localLlmModel=qwen3.5:4b
 ```

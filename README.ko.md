@@ -10,9 +10,9 @@
 
 ### Claude Code · Codex CLI · Gemini CLI · Antigravity가 하나의 로컬 기억을 `₩0`에 공유합니다 — CI로 검증된 제로 텔레메트리.
 
-세션이 압축되거나 코딩 에이전트를 바꿀 때마다 아키텍처와 과거 버그 원인을 다시 설명하지 마세요. `KnowledgeMcp`는 하이브리드 검색(**SQLite WAL + Dual-FTS5(`unicode61`+`trigram`) + 인메모리 SIMD `TensorPrimitives.Dot` + `sqlite-vec` + Zero-Copy 로컬 CPU ONNX**), **3단계 점진적 조회**, **`<private>` 임베딩 전 자동 마스킹**, 그리고 **4-에이전트 자율 `/goal` 안전 하네스**를 단일 `.NET 11` 바이너리에 담았습니다 — Docker·백그라운드 LLM 과금 없이 프로세스 간 캐시 조회 **`0.003 ms` (`3 µs`, 기준선 대비 4,014배)**로 동작합니다.
+세션이 압축되거나 코딩 에이전트를 바꿀 때마다 아키텍처와 과거 버그 원인을 다시 설명하지 마세요. `KnowledgeMcp v2.6`은 하이브리드 검색(**SQLite WAL + Dual-FTS5(`unicode61`+`trigram`) + 테이블 분리 인메모리 SIMD `TensorPrimitives.Dot` + `sqlite-vec` + Zero-Copy 로컬 CPU ONNX**), **세션 시작/압축 직후 가시적 기억 복원 배너**, **옵트인 온디바이스 LLM(`qwen3.5:4b --think=false`) 자동 요약**, 그리고 **4-에이전트 자율 `/goal` 안전 하네스**를 단일 `.NET 11` 바이너리에 담았습니다 — Docker·클라우드 API 과금 없이 캐시 조회 **`0.004 ms` (`4 µs`)**, 비캐시 세션 브리핑 **`0.328 ms`**로 동작합니다.
 
-**[30초 1줄 설치](#30초-1줄-설치)** · **[최신 릴리즈 다운로드](https://github.com/tjdskaqks/knowledge-mcp/releases/latest)** · **[왜 KnowledgeMcp인가](#왜-knowledge-mcp인가)** · **[보안 아키텍처](SECURITY.md)** · **[실측 벤치마크](#실측-성능-벤치마크)** · **[자율 `/goal` 하네스](#번들-4-에이전트-자율-goal-하네스-pluginssolo-goal-harness)**
+**[30초 1줄 설치](#30초-1줄-설치)** · **[최신 릴리즈 다운로드](https://github.com/tjdskaqks/knowledge-mcp/releases/latest)** · **[온디바이스 자동 요약](#온디바이스-llm-자동-요약-모델-선택-가이드-0)** · **[왜 KnowledgeMcp인가](#왜-knowledge-mcp인가)** · **[실측 벤치마크](#실측-성능-벤치마크)** · **[보안 아키텍처](SECURITY.md)**
 
 ---
 
@@ -62,19 +62,49 @@ irm https://raw.githubusercontent.com/tjdskaqks/knowledge-mcp/master/scripts/ins
 
 ## 실전에서 체감하는 4가지 핵심 이점
 
-- **1. 3단계 점진적 조회 & 단일 왕복 배치 조회 (`Index` → `Timeline` → `Batch/Query 발췌`)**
-  - **1단계(경량 목록 + 멀티 쿼리):** `search_tech_radar`·`recall`이 `queries[]`(최대 5개 단일 왕복 RRF 융합), `detail="compact"`, `estTokens`, `headings` 목차를 반환합니다.
-  - **2단계(1-hop 시간축 타임라인 + 필터):** `recall(around_id="mem:..." | "auto")`로 단일 왕복 타임라인을 조회하며, `file`, `date_start`, `date_end` 필터와 `isStale` 랭킹 감점을 지원합니다.
-  - **3단계(배치/핀포인트 발췌 + 백링크):** `get_item`이 단일 `id` 외에 **배치 `ids`(최대 10개, `max_chars` 공정 분배)**, `section`, `from_line`/`line_count`, **`query` 스마트 발췌**(토큰 80% 이상 절감), 나가는 `linkedIds`, O(1) 역방향 **`backlinks`**를 반환하며, 정적 리소스 **`knowledge://stats`**로 캐시 적중률과 추정 토큰 절감량을 확인합니다(툴 9개 고정).
-- **2. 마이크로초(`3 µs`) 크로스 프로세스 캐시 + Dual-FTS5 + 인메모리 SIMD 벡터 검색**
-  - 경량 `PRAGMA data_version` 탐지 + 물리 연결당 1회 초기화 + `ValueTask` `ReadCache`로 반복 검색 **`0.003 ms` (`4,014배`)**, 반복 회상 **`0.004 ms` (`1,536배`)**, 연결 오픈 **`0.1 µs` (`215배`)**, 비캐시 하이브리드 검색 **`2.325 ms` (`10.8배`)**를 달성했습니다. Dual-FTS5(`unicode61 tokenchars '#+'` + `trigram` + Relaxed OR 폴백), `TensorPrimitives.Dot` 인메모리 SIMD 검색, 사이드카 `knowledge.qcache.sqlite`(프로세스 재시작 시 ONNX 로드 우회)를 결합합니다.
-  - 순수 `.NET 11` `HardwareProbe`가 CPU 코어·SIMD(`AVX-VNNI`/`AVX2`/`NEON`)·OS RAM(Linux cgroup v2 포함)·디스크 여유를 감지해 Zero-Copy `OrtValue` ONNX 스레드를 자동 튜닝(`✓ 4.1 ms` 웜 중앙값)하고 `doctor`에 **임베딩 적합도 표**를 출력합니다.
+- **1. 세션 시작·압축 직후 가시적 기억 복원 + 3단계 점진적 조회 (`Index` → `Timeline` → `Batch/Query 발췌`)**
+  - **세션 시작/압축 즉시 복원 (`0-LLM`, `<= 2,048 B`):** 일반 세션과 `/goal` 세션 모두에서 `SessionStart`·`PreCompact`·Gemini `PreCompress`→`BeforeAgent`가 `knowledge.sqlite`를 읽기 전용으로 조회해 화면에 3~5줄 배너를 띄우고 에이전트 컨텍스트에 복원합니다:
+    ```text
+    [KnowledgeMcp · knowledge-mcp] compact 복원: 체크포인트 1건 · 결정/함정 3건 · 전역 선호 1건
+      • [checkpoint] v2.6.0 9개 MCP 툴 감사 및 dual write_gen 분리 완료; 다음: 3-OS CI 검증
+      • [decision] 온디바이스 자동 요약은 qwen3.5:4b --think=false (3.3 GB) 사용
+      • [gotcha] Windows cp949 stdin 방지를 위해 UTF-8 StreamReader 명시 필수
+    ```
+  - **1~3단계 점진적 조회 (툴 9개 고정):** `search_tech_radar`·`recall`의 `queries[]`(병렬 RRF 융합, 최대 5개) → `recall(around_id="mem:..." | "auto")` 1-hop 시간순 타임라인 → `get_item(ids, section | from_line | query)` 배치/핀포인트 발췌(10 KB+ 문서 80% 이상 토큰 절감)와 배치 `backlinks`, 정적 리소스 `knowledge://stats`를 제공합니다.
+- **2. 테이블 분리 마이크로초(`4 µs`) 크로스 프로세스 캐시 + 단일 `UNION ALL` 브리핑 + 인메모리 SIMD**
+  - `doc_write_gen`과 `mem_write_gen`을 물리적으로 분리해 `remember()` 호출 시에도 `knowledge_docs` `ReadCache`와 문서 SIMD 벡터 스냅샷이 무효화되지 않습니다. `get_project_context`는 4개 순차 쿼리를 단일 `UNION ALL` SQL로 통합해 비캐시 **`0.328 ms`**, 캐시 **`0.006 ms`**에 응답합니다.
+  - 순수 `.NET 11` `HardwareProbe`가 CPU 코어·SIMD(`AVX-VNNI`/`AVX2`/`NEON`)·OS RAM·로컬 `ollama` 런타임을 감지해 Zero-Copy `OrtValue` ONNX 스레드를 자동 튜닝(`✓ 3.4 ms` 웜 중앙값)하고 `doctor`에 임베딩·로컬 LLM 준비 상태를 출력합니다.
 - **3. 보안 최우선 설계 & CI 강제 제로 텔레메트리 ([`SECURITY.md`](SECURITY.md))**
-  - **CI 정적 제로 텔레메트리 감사:** `SecurityEnforcementTests.cs`가 Linux·macOS·Windows CI에서 매 커밋마다 `src/KnowledgeMcp/`와 `goal_guard.py` 소스를 전수 검사해 `serve` 중 외부 네트워크 호출이 없음을 증명합니다.
-  - **`<private>` 임베딩 전 마스킹 & 임시 태그 자동 제거:** `<private>...</private>`(미닫힘 시 Fail-Closed)을 ONNX 임베딩·SQLite·내보내기 **이전**에 `[REDACTED]`로 치환하며, `<solo_goal_state>`·`<claude-mem-context>`·`<persisted-output>`·`<system-reminder>` 태그도 자동 제거합니다.
-  - **12종 시크릿 + BiDi·프롬프트 인젝션 방어:** AWS·GitHub·Anthropic·OpenAI·Google·Slack·PEM·Stripe·HuggingFace·npm·비밀번호 포함 DB URI 12종(실제 값 비노출), BiDi 스푸핑, 프롬프트 인젝션을 쓰기 시 차단하고, 기존 변조 행은 읽기 시 `[BLOCKED: ... — forget('<id>')]`로 무력화하며, Linux/macOS에서 DB 파일 권한을 `0600`으로 잠급니다.
-- **4. 증거 기반 4-에이전트 자율 `/goal` 하네스**
-  - 번들 `plugins/solo-goal-harness`가 **Antigravity · Claude Code · Gemini CLI**(`PreCompress`→`BeforeAgent` 포함) · **Codex CLI**에서 동작합니다. 파괴적 명령, 12종 시크릿 유출, 셸 테스트 우회(`--no-verify`, `git commit -n`, `-DskipTests`, `gradle -x test`), 악성 `verifyCommand`를 차단(타임아웃 시 자식 프로세스 트리 완전 종료)하며, 0-LLM 읽기 전용 `PreToolUse(Read)` 파일 주의사항 힌트(`<= 300 B`, 세션당 1회, fail-open)와 `resume` 중복 주입 방지를 포함합니다.
+  - **CI 정적 제로 텔레메트리 감사:** `SecurityEnforcementTests.cs`가 Linux·macOS·Windows CI에서 매 커밋마다 `src/KnowledgeMcp/`와 `goal_guard.py` 소스를 전수 검사해 `serve` 중 외부 네트워크 호출과 훅 스크립트 네트워크 import가 **0건**임을 증명합니다.
+  - **`<private>` 임베딩 전 SIMD 마스킹 & Fail-Closed 태그 제거:** `SearchValues<string>` 고속 경로로 `<private>`·`<solo_goal_state>`·`<knowledge_session_context>`·`<claude-mem-context>`·`<persisted-output>`·`<system-reminder>`(모두 미닫힘 시 Fail-Closed)을 임베딩·저장 전에 제거합니다.
+  - **12종 시크릿 + BiDi·프롬프트 인젝션 방어:** `fact`·`title`·`body_md`·`tags` 전 경로에서 12종 시크릿(실제 값 비노출), BiDi 스푸핑(`\u200E`/`\u200F`/`\u2060` 포함), 프롬프트 인젝션을 쓰기 시 차단하고, 기존·이웃 벡터(`SimilarExisting`) 변조 행은 읽기 시 `[BLOCKED: ...]`로 무력화하며 Unix DB 권한을 `0600`으로 잠급니다.
+- **4. 증거 기반 4-에이전트 자율 `/goal` 하네스 + 옵트인 온디바이스 LLM 자동 요약 (`₩0`)**
+  - 번들 `plugins/solo-goal-harness`가 **Antigravity · Claude Code · Gemini CLI · Codex CLI**에서 파괴적 명령, 12종 시크릿 유출(`apply_patch` 삭제 라인 오탐 방지), 셸 테스트 우회(`--no-verify`, `-DskipTests` 등), 악성 `verifyCommand`를 차단하며, 프로젝트 스코프 `PreToolUse(Read)` 파일 힌트(`<= 300 B`)를 제공합니다.
+
+---
+
+## 온디바이스 LLM 자동 요약 모델 선택 가이드 (`₩0`)
+
+기본값(`localSummarizer=off`)은 **LLM 호출 0회**로 동작합니다. 로컬 Ollama를 설치해 `localSummarizer=ollama`를 켜면 `PreCompact`·`SessionEnd` 시 `claude-mem`처럼 백그라운드에서 핵심 기억(최대 3건)을 자동 요약 저장합니다 — **클라우드 과금 `₩0`, 비루프백 `OLLAMA_HOST` Fail-Closed 차단, `<private>`·12종 시크릿 사전 마스킹**.
+
+| 온디바이스 모델 | 디스크 크기 | 권장 PC 사양 | 한국어 + JSON 추출 품질 | 16스레드 CPU 실측 (`i7-1360P`, 32 GB) | 추천 등급 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`qwen3.5:4b`** *(`--think=false`)* | **3.3 GB** | **16~32 GB RAM** (외장 GPU 불필요) | **최상** (256K 컨텍스트 · 한국어/코드 최강) | **웜 `9.8초` / 콜드 `21.2초`** (`✓ 실측`) | **1순위 기본 추천** |
+| **`qwen3.5:2b`** *(`--think=false`)* | 1.9 GB | 8~16 GB RAM | 상 | ~5~8초 (추정) | 초경량 추천 |
+| **`qwen2.5:3b`** | 1.9 GB | 8~16 GB RAM | 중상 (비추론형, 안정적 JSON) | ~6~9초 (추정) | 안정 폴백 |
+| `gemma4:e2b` | 4.6~7.2 GB | 16~32 GB RAM | 중상 (멀티모달 오버헤드 존재) | 느림 (비전/오디오 가중치 포함) | 텍스트 요약 비효율 |
+| `qwen4:35b-a3b` | ~36~37 GB | **64 GB+ RAM / 고사양 GPU** | 최상급 | 32 GB RAM 초과 (스왑 발생) | 워크스테이션 전용 |
+
+> **왜 `--think=false`가 필수인가요?** `Qwen 3.5`는 기본값이 사고(`<think>`) 모드라 CPU에서 50~80초를 소모합니다. `solo-goal-harness v2.6`은 자동으로 `ollama run --think=false`를 호출하고 잔여 `<think>...</think>` 블록을 JSON 파싱 전에 제거하며, `nomic-embed-text`·`bge-m3`·`qwen3-embedding` 같은 임베딩 전용 모델은 자동 제외합니다.
+
+```bash
+# 1) 경량 로컬 모델 1개 다운로드 (16~32 GB RAM 기준)
+ollama pull qwen3.5:4b
+
+# 2) 온디바이스 자동 요약 활성화 + doctor 확인
+python ~/.gemini/config/plugins/solo-goal-harness/scripts/goal_guard.py config --set localSummarizer=ollama --set localLlmModel=qwen3.5:4b
+~/.knowledge-mcp/KnowledgeMcp doctor
+```
 
 ---
 
@@ -85,7 +115,7 @@ irm https://raw.githubusercontent.com/tjdskaqks/knowledge-mcp/master/scripts/ins
 | 핵심 역량 | **KnowledgeMcp** | `claude-mem` | `context-mode` | `OpenMemory` / `Mem0` | `Basic Memory` |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **런타임 무게** | **단일 바이너리(`.NET 11`) + SQLite 1개** | Node + SQLite + Chroma | Node 24 + SQLite + Git Bash | Python + Docker + 벡터 DB | Python + SQLite + MD |
-| **메모리 추출 추가 LLM 비용** | **`₩0` (백그라운드 LLM 호출 0회)** | 백그라운드 LLM 호출 | `₩0` | 매 턴 LLM 추출 비용 | `₩0` |
+| **메모리 추출 추가 LLM 비용** | **`₩0` (기본 0회 · 옵트인 로컬 `qwen3.5:4b` ₩0)** | 클라우드 백그라운드 LLM 호출 | `₩0` | 매 턴 LLM 추출 비용 | `₩0` |
 | **멀티 에이전트 동시 공유** | **Claude · Codex · Gemini · Antigravity** | Claude 중심 | 프로젝트별 훅 | API 중심 | MCP 클라이언트 |
 | **하이브리드 검색 (FTS5 + 로컬 ONNX)** | **지원 (Dual-FTS5 + SIMD + `sqlite-vec` + E5)** | 지원 (Chroma) | FTS5 단독 (벡터 없음) | 벡터 편중 | FTS + 그래프 |
 | **3단계 조회 (`목록` → `타임라인` → `쿼리 발췌`)** | **지원 (`queries[]`, `around_id="auto"`, 배치 `get_item(ids, query)`, `backlinks`, `knowledge://stats`)** | 지원 (`search`/`timeline`/`get`) | 스마트 스니펫 (`ctx_search`) | 전체 팩트 반환 | 마크다운 파일 |
@@ -98,46 +128,48 @@ irm https://raw.githubusercontent.com/tjdskaqks/knowledge-mcp/master/scripts/ins
 
 ## 실측 성능 벤치마크
 
-`bench/KnowledgeMcp.Bench` 동일 조건(`--docs 1000 --memories 500 --iterations 200 --repeat 3`, 실 `multilingual-e5-small` ONNX + `sqlite-vec`, Windows x64 CPU) 3회 반복 중앙값:
+`bench/KnowledgeMcp.Bench` 동일 조건(`--docs 1000 --memories 500 --iterations 200 --repeat 3`, 실 `multilingual-e5-small` ONNX + `sqlite-vec`, Windows x64 `i7-1360P` CPU) 3회 반복 중앙값:
 
-| 워크로드 (p50 지연시간) | `v2.0.0` 기준선 | `v2.4.0` (비캐시) | `v2.4.0` (`ReadCache`) | 기준선 대비 배수 |
+| 워크로드 (p50 지연시간) | `v2.0.0` 기준선 | `v2.6.0` (비캐시) | `v2.6.0` (`ReadCache`) | 기준선 대비 배수 |
 | :--- | :---: | :---: | :---: | :---: |
-| 반복 하이브리드 검색 (`search_tech_radar`) | `12.042 ms` | `2.568 ms` (`4.7배`) | **`0.003 ms`** (`3 µs`) | **4,014배** |
-| 공유 메모리 조회 (`recall`) | `6.142 ms` | **`0.921 ms`** (`6.7배`) | **`0.004 ms`** (`4 µs`) | **1,536배** |
-| 최신 항목 목록 (`get_recent`) | `2.338 ms` | **`0.041 ms`** (`57.0배`) | **`0.003 ms`** (`3 µs`) | **779배** |
-| 세션 브리핑 (`get_project_context`) | `0.440 ms` | **`0.199 ms`** (`2.2배`) | **`0.005 ms`** (`5 µs`) | **88배** |
-| 웜 하이브리드 검색 (서로 다른 50개 쿼리) | `25.008 ms` | **`2.325 ms`** | — | **10.8배** |
-| 2글자 한글/영문 검색 (`AI`, `C#`, `검색`) | `9.092 ms` | **`1.509 ms`** | — | **6.0배** |
+| 반복 하이브리드 검색 (`search_tech_radar`) | `12.042 ms` | `2.779 ms` (`4.3배`) | **`0.004 ms`** (`4 µs`) | **3,010배** |
+| 공유 메모리 조회 (`recall`) | `6.142 ms` | **`1.131 ms`** (`5.4배`) | **`0.005 ms`** (`5 µs`) | **1,228배** |
+| 최신 항목 목록 (`get_recent`) | `2.338 ms` | **`0.040 ms`** (`58.5배`) | **`0.004 ms`** (`4 µs`) | **585배** |
+| 세션 브리핑 (`get_project_context`, 단일 `UNION ALL`) | `0.440 ms` | **`0.328 ms`** | **`0.006 ms`** (`6 µs`) | **73배** |
+| 웜 하이브리드 검색 (서로 다른 50개 쿼리) | `25.008 ms` | **`2.510 ms`** | — | **10.0배** |
+| 2글자 한글/영문 검색 (`AI`, `C#`, `검색`) | `9.092 ms` | **`1.627 ms`** | — | **5.6배** |
+| 30 KB 문서 단건 조회 (`get_item`) | — | **`0.111 ms`** | — | 서브밀리초 |
 | SQLite 연결 오픈 (`open_connection`) | `21.5 µs` (`v2.1`) | **`0.1 µs`** p50 | — | **215배** (`v2.1` 대비) |
-| 콜드 첫 검색 (`cold_first_search`) | `~1,256 ms` (`v2.1`) | **`699.35 ms`** | — | **1.8배** (사이드카 `qcache`로 재시작 시 ONNX 로드 우회) |
-| 대량 ONNX 인덱싱 (`200 docs`) | `14.71 docs/s` | **`18.44 docs/s`** | — | **1.25배** |
+| 콜드 첫 검색 (`cold_first_search`) | `~1,256 ms` (`v2.1`) | **`732.44 ms`** | — | **1.7배** (사이드카 `qcache`로 재시작 시 ONNX 로드 우회) |
+| 온디바이스 자동 요약 (`qwen3.5:4b --think=false`) | — | **웜 `9.8 s`** (콜드 `21.2 s`) | — | **클라우드 비용 `₩0`** (`i7-1360P` CPU) |
 
-> 700배~4,014배 가속은 프로세스 간 `PRAGMA data_version` + `write_gen`으로 0 ms 정합성이 보장되는 `ReadCache` 반복 조회(`0.003~0.005 ms`) 수치이며, 비캐시 경로에서도 Dual-FTS5(`unicode61 tokenchars '#+'` + `prefix='2'`), 인메모리 SIMD `TensorPrimitives.Dot` 벡터 검색, 물리 연결당 1회 초기화(`open_connection` `215배`), Zero-Copy `OrtValue` ONNX 추론으로 `2.2배~57.0배` 빨라졌습니다.
+> 585배~3,010배 가속은 프로세스 간 `PRAGMA data_version` + 테이블별 `doc_write_gen`/`mem_write_gen`으로 정합성이 보장되는 `ReadCache` 반복 조회(`0.004~0.006 ms`) 수치입니다. `v2.6.0`부터는 `remember()` 호출이 문서 캐시와 문서 SIMD 벡터 스냅샷을 무효화하지 않으며, 비캐시 경로에서도 Dual-FTS5, 인메모리 SIMD, 단일 `UNION ALL` 컨텍스트 조회, Zero-Copy `OrtValue` ONNX(`✓ 3.4 ms`)로 일관된 서브-3ms 응답을 제공합니다.
 
 <details>
-<summary>실제 <code>KnowledgeMcp doctor</code> 출력 예시 (하드웨어 프로브 · 콜드/웜 분리 · 임베딩 적합도 표 · 스킬 위생)</summary>
+<summary>실제 <code>KnowledgeMcp doctor</code> 출력 예시 (<code>v2.6.0</code> · 하드웨어 프로브 · <code>Local LLM: READY</code> · 임베딩 적합도 표 · 스킬 위생)</summary>
 
 ```text
 ======================================================================
- KnowledgeMcp Doctor — v2.4.0 (win-x64)
+ KnowledgeMcp Doctor — v2.6.0 (win-x64)
 ======================================================================
  Hardware       : 16 logical cores | X64 (AVX-VNNI, AVX2)
- Memory / Disk  : 18.9 GB avail / 31.6 GB total | 653.5 GB free
+ Memory / Disk  : 16.0 GB avail / 31.6 GB total | 649.5 GB free
  ONNX Tuning    : intra_op=6, inter_op=1, batch_parallel=4
  DB Path        : ~/.knowledge-mcp/knowledge.sqlite
- SQLite WAL     : OK (schema v2, WAL 595.5 KB)
- Knowledge Docs : 384 docs (384 vectorized, 0 orphan vec)
- Agent Memories : 31 active (31 vectorized, 0 orphan vec)
+ SQLite WAL     : OK (schema v2, WAL 100.6 KB)
+ Knowledge Docs : 451 docs (451 vectorized, 0 orphan vec)
+ Agent Memories : 33 active (33 vectorized, 0 orphan vec)
  sqlite-vec     : LOADED
  Local ONNX     : READY (multilingual-e5-small)
- ONNX Latency   : cold=1025.8 ms | warm median=✓ 4.1 ms (384-dim cosine)
+ ONNX Latency   : cold=1338.8 ms | warm median=✓ 3.4 ms (384-dim cosine)
  Skill Hygiene  : PASS (3 skills scanned, 0 issues)
  MCP Clients    : Antigravity, Gemini CLI
+ Local LLM      : READY (ollama: qwen3.5:4b — enable via 'goal_guard.py config --set localSummarizer=ollama --set localLlmModel=qwen3.5:4b')
 ----------------------------------------------------------------------
- Embedding Fit Matrix (Sidecar RAM budget: 7.57 GB)
+ Embedding Fit Matrix (Sidecar RAM budget: 6.39 GB)
  Profile                   Dim    Disk  Est RSS     Latency  Fit       Status
  FTS5-only                   -    0 MB    25 MB    ~ 0.5 ms  Perfect   (supported)
- multilingual-e5-small     384  123 MB   350 MB    ✓ 4.1 ms  Perfect   [ACTIVE]
+ multilingual-e5-small     384  123 MB   350 MB    ✓ 3.4 ms  Perfect   [ACTIVE]
  EmbeddingGemma-300M       768  300 MB   650 MB   ~ 13.5 ms  Perfect   (future / MRL 384d)
  Qwen3-Embedding-0.6B     1024  600 MB  1200 MB   ~ 28.5 ms  Perfect   (future / MRL 384d)
  BGE-M3                   1024  580 MB  1500 MB   ~ 37.5 ms  Perfect   (future)
@@ -159,13 +191,13 @@ flowchart LR
         GC[Gemini CLI]
     end
 
-    subgraph Engine["KnowledgeMcp v2.4 (단일 .NET 11 바이너리 · 제로 텔레메트리)"]
+    subgraph Engine["KnowledgeMcp v2.6 (단일 .NET 11 바이너리 · 제로 텔레메트리)"]
         MCP["MCP 툴 9종 + 프롬프트 3종\n+ 템플릿 2종 + knowledge://stats"]
-        SEC["ContentSecurityGuard\n<private> · 임시태그 제거 · 12종 시크릿 · BiDi"]
-        CACHE["3µs 프로세스 간 ReadCache\n(PRAGMA data_version + write_gen)"]
-        RRF["Dual-FTS5 + SIMD 벡터 RRF\nunicode61 + trigram + TensorPrimitives.Dot"]
-        ONNX["Zero-Copy OrtValue ONNX\n+ 사이드카 knowledge.qcache.sqlite (₩0)"]
-        CLI["CLI: setup --profile · doctor --fix/--json\ncollect · 증분 import/export-notes · embed"]
+        SEC["ContentSecurityGuard (SIMD)\n<private> · Fail-Closed 태그 · 12종 시크릿 · BiDi"]
+        CACHE["4µs 테이블 분리 ReadCache\n(PRAGMA data_version + doc/mem_write_gen)"]
+        RRF["Dual-FTS5 + SIMD 벡터 RRF\n+ 단일 UNION ALL get_project_context"]
+        ONNX["Zero-Copy OrtValue ONNX (3.4ms)\n+ 사이드카 qcache + 옵트인 Ollama qwen3.5:4b"]
+        CLI["CLI: setup --profile · doctor --fix/--json\ncollect · remember --batch-json · import/export"]
     end
 
     subgraph Storage["~/.knowledge-mcp/knowledge.sqlite (WAL · Unix 0600)"]
@@ -333,10 +365,21 @@ dotnet run -c Release --project bench/KnowledgeMcp.Bench -- --docs 1000 --memori
 </details>
 
 <details>
-<summary>변경 이력 (<code>v2.3.0</code> → <code>v1.0.0</code>) 및 포지셔닝 문서</summary>
+<summary>변경 이력 (<code>v2.6.0</code> → <code>v1.0.0</code>) 및 포지셔닝 문서</summary>
 
 - 제품 포지셔닝 SSOT: [`.agents/product-marketing.md`](.agents/product-marketing.md)
 - 보안 정책 및 위협 모델: [`SECURITY.md`](SECURITY.md)
+
+### `v2.6.0` — 9개 MCP 툴 전수 감사·중복 제거, 테이블 분리 캐시/SIMD, Qwen 3.5 온디바이스 요약 (`132/132` 테스트)
+- **온디바이스 LLM 요약 업그레이드 (`HardwareProbe.cs`, `goal_guard.py`)**: 2026 경량 모델 우선순위(`qwen3.5:4b` → `qwen3.5:2b` → `qwen2.5:3b` 등) 적용, 임베딩 전용 모델(`nomic-embed-text`, `bge-m3`, `qwen3-embedding`) 자동 제외, `ollama run --think=false` 자동 전달 + `<think>...</think>` 사전 스트립, Windows `%LOCALAPPDATA%\Programs\Ollama\ollama.exe` 폴백 및 Windows `cp949` UTF-8 `stdin` 깨짐 수정(`Program.cs` `StreamReader(UTF-8)` + `ensure_ascii=True`), `config --set` 다중 지정(`action="extend"`) 수정. `i7-1360P` 노트북 CPU 실측 **웜 `9.8초` / 콜드 `21.2초`**.
+- **성능 최적화 & 코드 중복 제거**: `doc_write_gen` / `mem_write_gen` 테이블별 분리(`remember()` 호출 시 문서 캐시·문서 SIMD 벡터 스냅샷 유지), `get_project_context` 4개 순차 쿼리를 단일 **`UNION ALL`** SQL로 통합(p50 `0.328 ms`), `ReadCache` TTL 우선 + 최하위 25% 표적 축출 및 stale-generation 덮어쓰기 방지, `ContentSecurityGuard` `SearchValues<string>` SIMD 고속 경로, `get_item(ids)` 배치 `GetBacklinksBatchAsync`(N+1 제거), `SearchMultiQueryAsync`/`RecallMultiQueryAsync` `Task.WhenAll` 병렬화 및 `RankFusion.FuseMany`/`MergeUnique` 통합, `LocalOnnxEmbeddingProvider` lock-free `Volatile` 수정 및 `PersistentQueryVectorCache` 32회당 1회 축출 스로틀.
+- **9개 MCP 툴·보안 엣지케이스 전수 수정**: `get_item` 범위 초과 `from_line` 본문 32 KB 유출 및 `int.MaxValue` 오버플로 수정, CommonMark `## C#`/`## F#` 헤딩·스니펫 매칭 수정, `add_note` `tags` 시크릿/BiDi 검사 추가, `FindVectorNeighborsAsync` `SimilarExisting` 읽기 보안 정화 및 만료 필터 추가, 빈 쿼리 `recall(project, category)`/`around_id="auto"` 허용, 타임존 포함 `date_start`/`date_end` UTC 정규화, `RememberCliService` `Merged`/`Superseded` 카운터 수정, `goal_guard.py` `apply_patch` 추가 라인(`+`) 전용 스캔·프로젝트 스코프 `fileContextHint`·`global` `preference` 보강·`run-py.cmd` Windows Store 스텁 우회 (**132/132 자동화 테스트**: `.NET` 93 + `Python` 39).
+
+### `v2.5.0` — 세션 시작/압축 직후 가시적 기억 복원 & 옵트인 온디바이스 LLM 자동 요약
+- 일반 대화·`/goal` 세션 모두에서 `SessionStart`·`PreCompact`·Gemini `PreCompress`→`BeforeAgent`가 `knowledge.sqlite`를 읽기 전용 조회해 `<knowledge_session_context>` 주입 및 3~5줄 `systemMessage` 배너 출력; 옵트인 루프백 전용 `ollama` CLI 백그라운드 요약 워커 및 `KnowledgeMcp remember --batch-json --stdin` CLI 추가.
+
+### `v2.4.0` — 100배+ 로컬 검색 가속 (Dual-FTS5 + 인메모리 SIMD + Zero-Copy ONNX + 사이드카 `qcache`)
+- 스키마 v2(`docs_fts_trigram`, `doc_links`, `kv_meta`), `TensorPrimitives.Dot` 인메모리 SIMD 벡터 검색, Zero-Copy `OrtValue` ONNX 추론, 사이드카 `knowledge.qcache.sqlite`, `queries[]`·배치 `get_item(ids)`·`backlinks`·`knowledge://stats` 리소스 추가.
 
 ### `v2.3.0` — Claude-Mem + Context-Mode 장점 흡수, 보안 강화 & CI 제로 텔레메트리 감사
 - **보안 강화 & CI 제로 텔레메트리 (`SECURITY.md`, `SecurityEnforcementTests.cs`)**: `serve` 실행 경로와 `goal_guard.py`의 외부 네트워크 호출 0건을 CI에서 정적 검증; 시크릿 탐지를 8종 → **12종**(Stripe·HuggingFace·npm·비밀번호 포함 DB URI 추가)으로 C#/Python 동시 확장; `remember`/`add_note`/`import-notes`/`export-notes` 저장·임베딩 전 `<private>...</private>` 마스킹(닫히지 않은 태그도 Fail-Closed) 및 재귀 훅 태그 제거; Linux/macOS DB 파일 `0600` 권한 잠금, `export-notes` 경로 탈출 차단, 모델 다운로드 HTTPS 외부 URI 검증 추가.

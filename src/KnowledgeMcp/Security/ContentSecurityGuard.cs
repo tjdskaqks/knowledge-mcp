@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Net;
 using System.Text.RegularExpressions;
 
@@ -6,6 +7,10 @@ namespace KnowledgeMcp.Security;
 public static partial class ContentSecurityGuard
 {
     public const string RedactedMarker = "[REDACTED]";
+
+    private static readonly SearchValues<string> ContextTagNeedles = SearchValues.Create(
+        ["<private", "<solo_goal_state", "<knowledge_session_context", "<claude-mem-context", "<persisted-output", "<system-reminder"],
+        StringComparison.OrdinalIgnoreCase);
 
     private static readonly (Regex Pattern, string Label)[] SecretRules =
     [
@@ -41,16 +46,18 @@ public static partial class ContentSecurityGuard
             return string.Empty;
         }
 
-        if (text.IndexOf('<') < 0)
+        if (text.AsSpan().IndexOfAny(ContextTagNeedles) < 0)
         {
             return text;
         }
 
-        // Remove recursive injected harness/context and ephemeral agent blocks completely.
+        // Remove recursive injected harness/context and ephemeral agent blocks completely (fail-closed if unclosed).
         var cleaned = SoloGoalStateTagRegex().Replace(text, string.Empty);
+        cleaned = UnclosedSoloGoalStateTagRegex().Replace(cleaned, string.Empty);
         cleaned = KnowledgeSessionContextTagRegex().Replace(cleaned, string.Empty);
         cleaned = UnclosedKnowledgeSessionContextTagRegex().Replace(cleaned, string.Empty);
         cleaned = ClaudeMemContextTagRegex().Replace(cleaned, string.Empty);
+        cleaned = UnclosedClaudeMemContextTagRegex().Replace(cleaned, string.Empty);
         cleaned = PersistedOutputTagRegex().Replace(cleaned, string.Empty);
         cleaned = UnclosedPersistedOutputTagRegex().Replace(cleaned, string.Empty);
         cleaned = SystemReminderTagRegex().Replace(cleaned, string.Empty);
@@ -71,13 +78,23 @@ public static partial class ContentSecurityGuard
             return true;
         }
 
-        var withoutMarkers = text.Replace(RedactedMarker, string.Empty, StringComparison.Ordinal);
-        foreach (var ch in withoutMarkers)
+        var span = text.AsSpan();
+        var marker = RedactedMarker.AsSpan();
+        var i = 0;
+        while (i < span.Length)
         {
-            if (char.IsLetterOrDigit(ch))
+            if (span[i..].StartsWith(marker, StringComparison.Ordinal))
+            {
+                i += marker.Length;
+                continue;
+            }
+
+            if (char.IsLetterOrDigit(span[i]))
             {
                 return false;
             }
+
+            i++;
         }
 
         return true;
@@ -95,7 +112,15 @@ public static partial class ContentSecurityGuard
 
         foreach (var (pattern, label) in SecretRules)
         {
-            if (!pattern.IsMatch(result))
+            var matched = false;
+            var replacement = $"[REDACTED:{label}]";
+            var updated = pattern.Replace(result, _ =>
+            {
+                matched = true;
+                return replacement;
+            });
+
+            if (!matched)
             {
                 continue;
             }
@@ -106,7 +131,7 @@ public static partial class ContentSecurityGuard
                 labels.Add(label);
             }
 
-            result = pattern.Replace(result, $"[REDACTED:{label}]");
+            result = updated;
         }
 
         return (result, labels ?? (IReadOnlyList<string>)[]);
@@ -194,7 +219,7 @@ public static partial class ContentSecurityGuard
         for (var i = 0; i < text.Length; i++)
         {
             var ch = text[i];
-            if (ch is (>= '\u200B' and <= '\u200D')
+            if (ch is (>= '\u200B' and <= '\u200F')
                 or '\u2060'
                 or (>= '\u202A' and <= '\u202E')
                 or (>= '\u2066' and <= '\u2069')
@@ -274,6 +299,9 @@ public static partial class ContentSecurityGuard
     [GeneratedRegex(@"<solo_goal_state\b[^>]*>[\s\S]*?</solo_goal_state>", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex SoloGoalStateTagRegex();
 
+    [GeneratedRegex(@"<solo_goal_state\b[^>]*>[\s\S]*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex UnclosedSoloGoalStateTagRegex();
+
     [GeneratedRegex(@"<knowledge_session_context\b[^>]*>[\s\S]*?</knowledge_session_context>", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex KnowledgeSessionContextTagRegex();
 
@@ -282,6 +310,9 @@ public static partial class ContentSecurityGuard
 
     [GeneratedRegex(@"<claude-mem-context\b[^>]*>[\s\S]*?</claude-mem-context>", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex ClaudeMemContextTagRegex();
+
+    [GeneratedRegex(@"<claude-mem-context\b[^>]*>[\s\S]*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex UnclosedClaudeMemContextTagRegex();
 
     [GeneratedRegex(@"<persisted-output\b[^>]*>[\s\S]*?</persisted-output>", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex PersistedOutputTagRegex();

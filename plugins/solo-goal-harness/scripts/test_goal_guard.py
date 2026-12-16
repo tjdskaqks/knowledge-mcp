@@ -2106,6 +2106,125 @@ class GoalGuardTests(unittest.TestCase):
         self.assertEqual(len(piped), 2)
         self.assertEqual(piped[0]["slot"], "auto-session-summary")
 
+    def test_v26_model_selector_strips_embedding_models_and_parses_think_blocks(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("goal_guard_v26", SCRIPT_PATH)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # 1. Model selector prioritizes qwen3.5:4b and ignores embedding-only models
+        picked = mod.select_ollama_model_from_list(
+            [
+                ("nomic-embed-text:latest", 0.27),
+                ("qwen3-embedding:0.6b", 0.64),
+                ("qwen2.5:3b", 1.9),
+                ("qwen3.5:4b", 3.4),
+            ]
+        )
+        self.assertEqual(picked, "qwen3.5:4b")
+
+        none_picked = mod.select_ollama_model_from_list(
+            [
+                ("nomic-embed-text:latest", 0.27),
+                ("bge-m3:latest", 1.2),
+                ("mxbai-embed-large:latest", 0.67),
+            ]
+        )
+        self.assertIsNone(none_picked)
+
+        # 2. <think>...</think> blocks containing fake JSON are stripped BEFORE JSON parsing
+        noisy_output = (
+            '<think>Let me draft {"memories":[{"category":"gotcha","fact":"FAKE THOUGHT"}]} first.</think>\n'
+            '{"memories":[{"category":"decision","fact":"Real extracted decision from Qwen 3.5."}]}'
+        )
+        parsed = mod.parse_summarizer_json(noisy_output)
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0]["fact"], "Real extracted decision from Qwen 3.5.")
+
+    def test_v26_apply_patch_allows_deleting_secrets_and_skips_while_blocking_additions(self) -> None:
+        openai_token = "sk-proj-" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6"
+        self._init_active_goal("--session-id", "codex-v26")
+
+        # Removing an old hardcoded secret and removing [Fact(Skip=...)] MUST be allowed
+        cleanup_patch = self._run_hook(
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": "codex-v26",
+                "turn_id": "turn-1",
+                "cwd": str(self.workspace),
+                "tool_name": "apply_patch",
+                "tool_input": {
+                    "patch": (
+                        "*** Begin Patch\n"
+                        "*** Update File: tests/CleanTests.cs\n"
+                        f'-var oldKey = "{openai_token}";\n'
+                        '-[Fact(Skip = "legacy")]\n'
+                        '+[Fact]\n'
+                        "*** End Patch\n"
+                    )
+                },
+                "tool_use_id": "call-clean-1",
+            }
+        )
+        self.assertEqual(cleanup_patch, {})
+
+    def test_v26_project_scoped_file_hint_and_global_preferences_supplement(self) -> None:
+        db_path = self._create_memory_db(
+            [
+                ("mem:other-prog", "other-project", "gotcha", "Other project Program.cs warning.", "Program.cs"),
+                ("mem:my-prog", "workspace", "gotcha", "Current workspace Program.cs warning.", "src/Program.cs"),
+                ("mem:my-dec", "workspace", "decision", "Use SQLite WAL mode.", None),
+                ("mem:glob-pref", "global", "preference", "Always respond in Korean.", None),
+            ]
+        )
+        extra_env = {"KNOWLEDGE_MCP_DB": str(db_path)}
+
+        # 1. File hint prefers same project and does NOT bleed bare Program.cs from other-project
+        hint = self._run_hook(
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": "cc-v26-hint",
+                "cwd": str(self.workspace),
+                "tool_name": "Read",
+                "tool_input": {"file_path": str(self.workspace / "src" / "Program.cs")},
+            },
+            extra_env=extra_env,
+        )
+        ctx = hint.get("hookSpecificOutput", {}).get("additionalContext", "")
+        self.assertIn("Current workspace Program.cs warning", ctx)
+        self.assertNotIn("Other project Program.cs warning", ctx)
+
+        # 2. SessionStart supplements active project with global preference
+        start = self._run_hook(
+            {"hook_event_name": "SessionStart", "session_id": "cc-v26-start", "cwd": str(self.workspace)},
+            extra_env=extra_env,
+        )
+        start_ctx = start["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("Use SQLite WAL mode", start_ctx)
+        self.assertIn("Always respond in Korean", start_ctx)
+
+        # 3. Repeated --set flags accumulate via action="extend" instead of overwriting
+        cfg_proc = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT_PATH),
+                "config",
+                "--set",
+                "localSummarizer=ollama",
+                "--set",
+                "localLlmModel=qwen3.5:4b",
+            ],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "PLUGIN_DATA": str(self.plugin_data)},
+            check=True,
+        )
+        cfg_out = json.loads(cfg_proc.stdout)
+        self.assertEqual(cfg_out["localSummarizer"], "ollama")
+        self.assertEqual(cfg_out["localLlmModel"], "qwen3.5:4b")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -319,14 +319,52 @@ public static class HardwareProbe
 
     private static readonly string[] PreferredLocalSummarizerModels =
     [
+        "qwen3.5:4b",
+        "qwen3.5:2b",
         "qwen2.5:3b",
+        "qwen2.5-coder:3b",
         "qwen3:4b",
         "gemma3:4b",
         "llama3.2:3b",
         "phi4-mini",
+        "gemma4:e2b",
+        "gemma3n:e2b",
+        "qwen3:1.7b",
         "qwen2.5:1.5b",
-        "llama3.2:1b"
+        "qwen2.5-coder:1.5b",
+        "qwen3.5:0.8b",
+        "gemma3:1b",
+        "llama3.2:1b",
+        "qwen3:0.6b"
     ];
+
+    private static readonly string[] EmbeddingModelKeywords =
+    [
+        "embed",
+        "minilm",
+        "bge-",
+        "e5-",
+        "paraphrase",
+        "rerank"
+    ];
+
+    internal static bool IsEmbeddingOnlyModelName(string modelName)
+    {
+        if (string.IsNullOrWhiteSpace(modelName))
+        {
+            return true;
+        }
+
+        foreach (var kw in EmbeddingModelKeywords)
+        {
+            if (modelName.Contains(kw, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     public static bool IsLoopbackOllamaHost(string? rawHost)
     {
@@ -386,7 +424,7 @@ public static class HardwareProbe
                 InstalledModels: [],
                 RecommendedModel: null,
                 HostBlocked: false,
-                StatusMessage: "NOT FOUND (optional: install Ollama + e.g. 'ollama pull qwen2.5:3b' for local auto-summarization)");
+                StatusMessage: "NOT FOUND (optional: install Ollama + e.g. 'ollama pull qwen3.5:4b' for local auto-summarization)");
         }
 
         if (string.Equals(runtime, "ollama", StringComparison.OrdinalIgnoreCase))
@@ -430,8 +468,8 @@ public static class HardwareProbe
                 RecommendedModel: null,
                 HostBlocked: false,
                 StatusMessage: names.Length == 0
-                    ? "INSTALLED (ollama found, no lightweight model pulled yet — run 'ollama pull qwen2.5:3b')"
-                    : $"INSTALLED (ollama found with {names.Length} model(s), none <= 4.5 GB — run 'ollama pull qwen2.5:3b')");
+                    ? "INSTALLED (ollama found, no lightweight model pulled yet — run 'ollama pull qwen3.5:4b')"
+                    : $"INSTALLED (ollama found with {names.Length} model(s), none <= 4.5 GB chat-capable — run 'ollama pull qwen3.5:4b')");
         }
 
         return new LocalLlmProbeReport(
@@ -513,6 +551,11 @@ public static class HardwareProbe
         {
             foreach (var (name, sizeGb) in models)
             {
+                if (IsEmbeddingOnlyModelName(name))
+                {
+                    continue;
+                }
+
                 if (sizeGb > 0 && sizeGb > maxSizeGb)
                 {
                     continue;
@@ -531,6 +574,11 @@ public static class HardwareProbe
         var smallestSize = double.MaxValue;
         foreach (var (name, sizeGb) in models)
         {
+            if (IsEmbeddingOnlyModelName(name))
+            {
+                continue;
+            }
+
             if (sizeGb > 0 && sizeGb <= maxSizeGb && sizeGb < smallestSize)
             {
                 smallestSize = sizeGb;
@@ -916,7 +964,7 @@ public static partial class SkillHygieneScanner
                 continue;
             }
 
-            if (!inFence && PipeToShellRegex().IsMatch(trimmed.ToString()))
+            if (!inFence && PipeToShellRegex().IsMatch(trimmed))
             {
                 return true;
             }

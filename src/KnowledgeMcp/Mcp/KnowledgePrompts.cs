@@ -41,6 +41,7 @@ public sealed class KnowledgePrompts
             ? "Include `related_files` (comma-separated paths) if this decision is bound to specific source files."
             : $"Pass `related_files=\"{related_files.Trim()}\"` so staleness is detected automatically when those files change.";
 
+        var safeSummary = (summary ?? string.Empty).Trim();
         return new PromptMessage
         {
             Role = Role.User,
@@ -48,7 +49,7 @@ public sealed class KnowledgePrompts
             {
                 Text = $"""
                     Persist this durable engineering finding for project '{proj}' without creating duplicate noise:
-                    Summary: {summary.Trim()}
+                    Summary: {safeSummary}
                     1. Evidence-only rule: persist ONLY facts verified by actual source files, executed tests, or command output — never speculative hypotheses, secrets, or invisible BiDi control characters.
                     2. If concise (<= 500 chars), call `remember(fact="...", category="decision"|"gotcha", project="{proj}")`. {filesLine}
                     3. If `remember` returns `similarExisting`, either confirm the auto-merge or pass `supersede_id` to archive the superseded decision into bitemporal history.
