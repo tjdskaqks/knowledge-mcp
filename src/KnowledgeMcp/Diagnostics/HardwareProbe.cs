@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using System.Globalization;
+using System.Net;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics.Arm;
 using System.Runtime.Intrinsics.X86;
@@ -46,6 +48,15 @@ public sealed record SkillHygieneReport(
     int SkillsScanned,
     bool Passed,
     IReadOnlyList<SkillHygieneIssue> Issues);
+
+public sealed record LocalLlmProbeReport(
+    bool Detected,
+    string? Runtime,
+    string? ExecutablePath,
+    IReadOnlyList<string> InstalledModels,
+    string? RecommendedModel,
+    bool HostBlocked,
+    string StatusMessage);
 
 public static class HardwareProbe
 {
@@ -303,6 +314,322 @@ public static class HardwareProbe
         catch (Exception)
         {
             return -1;
+        }
+    }
+
+    private static readonly string[] PreferredLocalSummarizerModels =
+    [
+        "qwen2.5:3b",
+        "qwen3:4b",
+        "gemma3:4b",
+        "llama3.2:3b",
+        "phi4-mini",
+        "qwen2.5:1.5b",
+        "llama3.2:1b"
+    ];
+
+    public static bool IsLoopbackOllamaHost(string? rawHost)
+    {
+        if (string.IsNullOrWhiteSpace(rawHost))
+        {
+            return true;
+        }
+
+        var trimmed = rawHost.Trim();
+        var candidate = trimmed.Contains("://", StringComparison.Ordinal)
+            ? trimmed
+            : "http://" + trimmed;
+
+        if (!Uri.TryCreate(candidate, UriKind.Absolute, out var uri))
+        {
+            return false;
+        }
+
+        var host = uri.DnsSafeHost;
+        if (string.IsNullOrWhiteSpace(host))
+        {
+            return false;
+        }
+
+        if (string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase)
+            || host.EndsWith(".localhost", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (IPAddress.TryParse(host, out var ip))
+        {
+            return IPAddress.IsLoopback(ip)
+                || ip.Equals(IPAddress.Any)
+                || ip.Equals(IPAddress.IPv6Any);
+        }
+
+        return false;
+    }
+
+    public static LocalLlmProbeReport DetectLocalLlm(
+        long availableRamMb,
+        string? ollamaHostOverride = null,
+        string? pathEnvOverride = null,
+        Func<string, string?>? runOllamaList = null)
+    {
+        var rawHost = ollamaHostOverride ?? Environment.GetEnvironmentVariable("OLLAMA_HOST");
+        var hostLoopback = IsLoopbackOllamaHost(rawHost);
+
+        var (runtime, exePath) = FindLocalLlmRuntime(pathEnvOverride);
+        if (runtime is null || exePath is null)
+        {
+            return new LocalLlmProbeReport(
+                Detected: false,
+                Runtime: null,
+                ExecutablePath: null,
+                InstalledModels: [],
+                RecommendedModel: null,
+                HostBlocked: false,
+                StatusMessage: "NOT FOUND (optional: install Ollama + e.g. 'ollama pull qwen2.5:3b' for local auto-summarization)");
+        }
+
+        if (string.Equals(runtime, "ollama", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!hostLoopback)
+            {
+                return new LocalLlmProbeReport(
+                    Detected: true,
+                    Runtime: "ollama",
+                    ExecutablePath: exePath,
+                    InstalledModels: [],
+                    RecommendedModel: null,
+                    HostBlocked: true,
+                    StatusMessage: "BLOCKED (non-loopback OLLAMA_HOST detected — fail-closed for zero-telemetry safety)");
+            }
+
+            var listOutput = runOllamaList is not null
+                ? runOllamaList(exePath)
+                : RunLocalCliCommand(exePath, "list", timeoutMs: 2000);
+            var parsed = ParseOllamaListOutput(listOutput);
+            var names = parsed.Select(static m => m.Name).ToArray();
+            var recommended = SelectRecommendedLocalModel(parsed, availableRamMb);
+
+            if (recommended is not null)
+            {
+                return new LocalLlmProbeReport(
+                    Detected: true,
+                    Runtime: "ollama",
+                    ExecutablePath: exePath,
+                    InstalledModels: names,
+                    RecommendedModel: recommended,
+                    HostBlocked: false,
+                    StatusMessage: $"READY (ollama: {recommended} — enable via 'goal_guard.py config --set localSummarizer=ollama --set localLlmModel={recommended}')");
+            }
+
+            return new LocalLlmProbeReport(
+                Detected: true,
+                Runtime: "ollama",
+                ExecutablePath: exePath,
+                InstalledModels: names,
+                RecommendedModel: null,
+                HostBlocked: false,
+                StatusMessage: names.Length == 0
+                    ? "INSTALLED (ollama found, no lightweight model pulled yet — run 'ollama pull qwen2.5:3b')"
+                    : $"INSTALLED (ollama found with {names.Length} model(s), none <= 4.5 GB — run 'ollama pull qwen2.5:3b')");
+        }
+
+        return new LocalLlmProbeReport(
+            Detected: true,
+            Runtime: runtime,
+            ExecutablePath: exePath,
+            InstalledModels: [],
+            RecommendedModel: null,
+            HostBlocked: false,
+            StatusMessage: $"DETECTED ({runtime} at {exePath}; automatic hook summarization currently targets Ollama CLI)");
+    }
+
+    internal static List<(string Name, double SizeGb)> ParseOllamaListOutput(string? output)
+    {
+        var result = new List<(string Name, double SizeGb)>();
+        if (string.IsNullOrWhiteSpace(output))
+        {
+            return result;
+        }
+
+        foreach (var rawLine in output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            var line = rawLine.Trim();
+            if (line.Length == 0 || line.StartsWith("NAME", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            var tokens = line.Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries);
+            if (tokens.Length < 1)
+            {
+                continue;
+            }
+
+            var name = tokens[0].Trim();
+            if (name.Length == 0)
+            {
+                continue;
+            }
+
+            double sizeGb = 0;
+            for (var i = 1; i + 1 < tokens.Length; i++)
+            {
+                if (double.TryParse(tokens[i], NumberStyles.Float, CultureInfo.InvariantCulture, out var num))
+                {
+                    var unit = tokens[i + 1].ToUpperInvariant();
+                    if (unit == "GB")
+                    {
+                        sizeGb = num;
+                        break;
+                    }
+
+                    if (unit == "MB")
+                    {
+                        sizeGb = num / 1024.0;
+                        break;
+                    }
+                }
+            }
+
+            result.Add((name, sizeGb));
+        }
+
+        return result;
+    }
+
+    internal static string? SelectRecommendedLocalModel(
+        IReadOnlyList<(string Name, double SizeGb)> models,
+        long availableRamMb)
+    {
+        if (models.Count == 0)
+        {
+            return null;
+        }
+
+        var maxSizeGb = availableRamMb > 0 && availableRamMb < 4096 ? 2.5 : 4.5;
+
+        foreach (var preferred in PreferredLocalSummarizerModels)
+        {
+            foreach (var (name, sizeGb) in models)
+            {
+                if (sizeGb > 0 && sizeGb > maxSizeGb)
+                {
+                    continue;
+                }
+
+                if (string.Equals(name, preferred, StringComparison.OrdinalIgnoreCase)
+                    || name.StartsWith(preferred + ":", StringComparison.OrdinalIgnoreCase)
+                    || name.StartsWith(preferred + "-", StringComparison.OrdinalIgnoreCase))
+                {
+                    return name;
+                }
+            }
+        }
+
+        string? smallestName = null;
+        var smallestSize = double.MaxValue;
+        foreach (var (name, sizeGb) in models)
+        {
+            if (sizeGb > 0 && sizeGb <= maxSizeGb && sizeGb < smallestSize)
+            {
+                smallestSize = sizeGb;
+                smallestName = name;
+            }
+        }
+
+        return smallestName;
+    }
+
+    private static (string? Runtime, string? ExecutablePath) FindLocalLlmRuntime(string? pathEnvOverride)
+    {
+        var pathEnv = pathEnvOverride ?? Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+        var dirs = pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+        (string Runtime, string BaseName)[] candidates =
+        [
+            ("ollama", "ollama"),
+            ("llama-cli", "llama-cli"),
+            ("lmstudio", "lms"),
+            ("foundry", "foundry")
+        ];
+
+        string[] exts = OperatingSystem.IsWindows() ? [".exe", ".cmd", ".bat", ""] : [""];
+
+        foreach (var (runtime, baseName) in candidates)
+        {
+            foreach (var dir in dirs)
+            {
+                foreach (var ext in exts)
+                {
+                    var full = Path.Combine(dir, baseName + ext);
+                    if (File.Exists(full))
+                    {
+                        return (runtime, full);
+                    }
+                }
+            }
+
+            if (OperatingSystem.IsWindows()
+                && pathEnvOverride is null
+                && string.Equals(runtime, "ollama", StringComparison.OrdinalIgnoreCase))
+            {
+                var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                if (!string.IsNullOrWhiteSpace(localAppData))
+                {
+                    var fallback = Path.Combine(localAppData, "Programs", "Ollama", "ollama.exe");
+                    if (File.Exists(fallback))
+                    {
+                        return ("ollama", fallback);
+                    }
+                }
+            }
+        }
+
+        return (null, null);
+    }
+
+    private static string? RunLocalCliCommand(string executablePath, string arguments, int timeoutMs)
+    {
+        try
+        {
+            using var proc = new Process
+            {
+                StartInfo = new ProcessStartInfo
+                {
+                    FileName = executablePath,
+                    Arguments = arguments,
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true
+                }
+            };
+            if (!proc.Start())
+            {
+                return null;
+            }
+
+            var output = proc.StandardOutput.ReadToEnd();
+            if (!proc.WaitForExit(timeoutMs))
+            {
+                try
+                {
+                    proc.Kill(entireProcessTree: true);
+                }
+                catch (Exception)
+                {
+                    // Ignore best-effort cleanup failure.
+                }
+
+                return null;
+            }
+
+            return proc.ExitCode == 0 ? output : null;
+        }
+        catch (Exception)
+        {
+            return null;
         }
     }
 

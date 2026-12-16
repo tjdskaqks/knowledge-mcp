@@ -31,6 +31,7 @@ return parsed.Command switch
     "import-notes" => await RunImportNotesAsync(parsed.DbPath, parsed.TargetDirectory, parsed.Prune, parsed.Force),
     "export-notes" => await RunExportNotesAsync(parsed.DbPath, parsed.TargetDirectory, !parsed.NotesOnly),
     "embed" => await RunEmbedAsync(parsed.DbPath, parsed.Reindex),
+    "remember" => await RunRememberCliAsync(parsed),
     "setup" => await RunSetupCommandAsync(parsed),
     "doctor" => await SetupService.RunDoctorAsync(parsed.DbPath, parsed.JsonOutput, parsed.RamMbOverride, parsed.Fix, parsed.Vacuum),
     _ => UnknownCommand(parsed.Command)
@@ -416,6 +417,77 @@ static HttpClient CreateCollectorHttpClient()
     return client;
 }
 
+static async Task<int> RunRememberCliAsync(ParsedCli parsed)
+{
+    Console.OutputEncoding = Encoding.UTF8;
+    using var db = KnowledgeDb.Initialize(parsed.DbPath);
+    var memoryRepository = new MemoryRepository(db);
+    using var embedder = parsed.NoEmbed ? null : TryCreateLocalEmbedder(db);
+
+    List<CliRememberItem> items;
+    if (parsed.BatchJson)
+    {
+        string rawJson;
+        if (parsed.ReadStdin || Console.IsInputRedirected)
+        {
+            rawJson = await Console.In.ReadToEndAsync();
+        }
+        else if (!string.IsNullOrWhiteSpace(parsed.Fact))
+        {
+            rawJson = parsed.Fact;
+        }
+        else
+        {
+            Console.Error.WriteLine("Missing JSON payload. Pipe a JSON array via stdin with '--batch-json --stdin'.");
+            return 1;
+        }
+
+        try
+        {
+            items = RememberCliService.ParseBatchJson(rawJson);
+        }
+        catch (JsonException ex)
+        {
+            Console.Error.WriteLine($"Invalid --batch-json payload: {ex.Message}");
+            return 1;
+        }
+    }
+    else
+    {
+        var factText = parsed.Fact;
+        if (string.IsNullOrWhiteSpace(factText) && (parsed.ReadStdin || Console.IsInputRedirected))
+        {
+            factText = (await Console.In.ReadToEndAsync()).Trim();
+        }
+
+        if (string.IsNullOrWhiteSpace(factText))
+        {
+            Console.Error.WriteLine("Missing memory fact. Pass '--fact <text>' or '--stdin'.");
+            return 1;
+        }
+
+        items =
+        [
+            new CliRememberItem(
+                Fact: factText,
+                Category: parsed.Category ?? "checkpoint",
+                Project: parsed.Project,
+                Slot: parsed.Slot,
+                TtlDays: parsed.TtlDays,
+                RelatedFiles: parsed.RelatedFiles)
+        ];
+    }
+
+    var result = await RememberCliService.ExecuteBatchAsync(
+        memoryRepository,
+        items,
+        defaultProject: parsed.Project,
+        embeddingProvider: embedder);
+
+    Console.WriteLine(RememberCliService.SerializeResult(result));
+    return result.SavedIds.Count > 0 || items.Count == 0 ? 0 : 1;
+}
+
 static int UnknownCommand(string? command)
 {
     Console.Error.WriteLine($"Unknown command: '{command}'");
@@ -434,6 +506,7 @@ static void PrintUsage()
           KnowledgeMcp import-notes <dir> [--prune] [--force] [--db <path>]
           KnowledgeMcp export-notes <out-dir> [--notes-only] [--db <path>]
           KnowledgeMcp embed [--db <path>] [--reindex]
+          KnowledgeMcp remember [--category <cat>] [--project <slug>] [--slot <slot>] [--ttl-days <N>] [--related-files <csv>] [--fact <text> | --stdin] [--batch-json] [--no-embed] [--db <path>]
 
         Default DB path:
           ~/.knowledge-mcp/knowledge.sqlite (or KNOWLEDGE_MCP_DB env var)
@@ -447,6 +520,12 @@ static ParsedCli ParseArguments(string[] cliArgs)
     string? targetDir = null;
     string? clients = null;
     string? profile = null;
+    string? category = null;
+    string? project = null;
+    string? slot = null;
+    string? relatedFiles = null;
+    string? fact = null;
+    int? ttlDays = null;
     long? ramMbOverride = null;
     var showHelp = false;
     var reindex = false;
@@ -460,6 +539,9 @@ static ParsedCli ParseArguments(string[] cliArgs)
     var vacuum = false;
     var prune = false;
     var force = false;
+    var readStdin = false;
+    var batchJson = false;
+    var noEmbed = false;
 
     for (var i = 0; i < cliArgs.Length; i++)
     {
@@ -502,6 +584,37 @@ static ParsedCli ParseArguments(string[] cliArgs)
             case "--force":
                 force = true;
                 break;
+            case "--stdin":
+                readStdin = true;
+                break;
+            case "--batch-json":
+                batchJson = true;
+                break;
+            case "--no-embed":
+                noEmbed = true;
+                break;
+            case "--category" when i + 1 < cliArgs.Length:
+                category = cliArgs[++i];
+                break;
+            case "--project" when i + 1 < cliArgs.Length:
+                project = cliArgs[++i];
+                break;
+            case "--slot" when i + 1 < cliArgs.Length:
+                slot = cliArgs[++i];
+                break;
+            case "--related-files" when i + 1 < cliArgs.Length:
+                relatedFiles = cliArgs[++i];
+                break;
+            case "--fact" when i + 1 < cliArgs.Length:
+                fact = cliArgs[++i];
+                break;
+            case "--ttl-days" when i + 1 < cliArgs.Length:
+                if (int.TryParse(cliArgs[++i], out var ttlVal) && ttlVal >= 0)
+                {
+                    ttlDays = ttlVal;
+                }
+
+                break;
             case "--db" when i + 1 < cliArgs.Length:
                 dbPath = cliArgs[++i];
                 break;
@@ -535,6 +648,31 @@ static ParsedCli ParseArguments(string[] cliArgs)
                     && long.TryParse(arg["--ram-mb=".Length..], out var eqRam) && eqRam > 0)
                 {
                     ramMbOverride = eqRam;
+                }
+                else if (arg.StartsWith("--category=", StringComparison.Ordinal))
+                {
+                    category = arg["--category=".Length..];
+                }
+                else if (arg.StartsWith("--project=", StringComparison.Ordinal))
+                {
+                    project = arg["--project=".Length..];
+                }
+                else if (arg.StartsWith("--slot=", StringComparison.Ordinal))
+                {
+                    slot = arg["--slot=".Length..];
+                }
+                else if (arg.StartsWith("--related-files=", StringComparison.Ordinal))
+                {
+                    relatedFiles = arg["--related-files=".Length..];
+                }
+                else if (arg.StartsWith("--fact=", StringComparison.Ordinal))
+                {
+                    fact = arg["--fact=".Length..];
+                }
+                else if (arg.StartsWith("--ttl-days=", StringComparison.Ordinal)
+                    && int.TryParse(arg["--ttl-days=".Length..], out var eqTtl) && eqTtl >= 0)
+                {
+                    ttlDays = eqTtl;
                 }
                 else if (command is null)
                 {
@@ -570,7 +708,7 @@ static ParsedCli ParseArguments(string[] cliArgs)
             "knowledge.sqlite");
     }
 
-    return new ParsedCli(command, dbPath, targetDir, showHelp, reindex, skipModel, forceModel, noPlugin, dryRun, notesOnly, clients, jsonOutput, profile, ramMbOverride, fix, vacuum, prune, force);
+    return new ParsedCli(command, dbPath, targetDir, showHelp, reindex, skipModel, forceModel, noPlugin, dryRun, notesOnly, clients, jsonOutput, profile, ramMbOverride, fix, vacuum, prune, force, category, project, slot, relatedFiles, fact, ttlDays, readStdin, batchJson, noEmbed);
 }
 
 internal sealed record ParsedCli(
@@ -591,4 +729,13 @@ internal sealed record ParsedCli(
     bool Fix,
     bool Vacuum,
     bool Prune,
-    bool Force);
+    bool Force,
+    string? Category = null,
+    string? Project = null,
+    string? Slot = null,
+    string? RelatedFiles = null,
+    string? Fact = null,
+    int? TtlDays = null,
+    bool ReadStdin = false,
+    bool BatchJson = false,
+    bool NoEmbed = false);

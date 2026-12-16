@@ -1,4 +1,4 @@
-# Solo Goal Harness (`v2.4.0`)
+# Solo Goal Harness (`v2.5.0`)
 
 **English** | [한국어](README.ko.md)
 
@@ -10,7 +10,8 @@ A universal autonomous goal harness plugin for **Antigravity**, **Claude Code**,
 |---|---|
 | **False completion** ("All done!" with broken tests) | Deterministic `Stop` hook verifies `.agents/goal-ledger.json`, checks Git conflict markers, runs `verifyCommand`, and marks `status: "incomplete"` (with `unverifiedReason`) if continuations exhaust. |
 | **Subagent trap** (`Stop` hook blocking helper subagents) | Binds `ownerSessionId` in `.agents/goal-ledger.json` so subagents finishing 1 slice are never blocked by remaining slices. |
-| **Compaction amnesia** (losing progress after context compact) | `SessionStart` + Gemini `PreCompress`->`BeforeAgent` inject a deterministic, clock-free, priority-weighted `<= 2,048 B` inline `<solo_goal_state>` block (`open_errors` > `pending_slices` + `dirtySinceLastVerify` > `last_passed` `--evidence` > `recent_edits`; silent when idle). |
+| **Compaction amnesia & invisible memory** (losing saved context on startup or after `/compact`) | `SessionStart` + `PreCompact` + Gemini `PreCompress`->`BeforeAgent` work in **both regular and `/goal` sessions**: query project memories read-only from `knowledge.sqlite` (0-LLM), inject a clock-free `<= 2,048 B` `<knowledge_session_context>` (+ `<solo_goal_state>` when active), and surface a compact 3–5 line user-visible `systemMessage` banner in Claude Code & Gemini CLI (0 tokens when idle, skips `resume`). |
+| **Opt-in on-device auto-summarization** (like `claude-mem`, at `₩0` cloud cost) | Optional `localSummarizer` (`off` by default; `ollama` / `auto`) triggers a detached local `ollama` CLI worker on `PreCompact`/`SessionEnd` (0 network imports, loopback-only `OLLAMA_HOST` fail-closed, pre-redacted transcript tail, persisted via `KnowledgeMcp remember --batch-json --stdin` with `slot=auto-session-summary`). |
 | **Runaway retry loops** (burning tokens on identical failures) | `PostToolUse` + `PreInvocation` circuit breaker halts after repeated identical failing commands (default: 3), structurally resolves `openErrors` on command success, and redacts `<private>` + secrets before writing state. |
 | **Test cheating** (`--no-verify`, `git commit -n`, `--skip-tests`, `-DskipTests`, `gradle -x test`, `.skip`) | Anti-skip gate blocks both shell test-bypass flags and test-skip file edits during active goals. |
 | **Destructive blast radius & poisoned repo ledgers** (`git reset --hard`, malicious `verifyCommand`) | `PreToolUse` / `BeforeTool` firewall + `verifyCommand` injection firewall in both `init` and `Stop` (blocks network exfil, command substitution, encoded PowerShell, `| sh`, `eval`). |
@@ -52,6 +53,10 @@ The default preset is **`balanced`** (smart defaults with zero friction during i
 | `secretScanInteractive` | `force_ask` / `ask` | `deny` | `off` |
 | `secretScanInGoal` | `deny` | `deny` | `force_ask` / `ask` |
 | `fileContextHint` | `true` | `true` | `false` |
+| `sessionContextMode` | `always` | `always` | `compact-only` |
+| `sessionBanner` | `true` | `true` | `true` |
+| `localSummarizer` | `off` | `off` | `off` |
+| `localLlmModel` | `""` (auto `<=4.5GB`) | `""` | `""` |
 | `stopVerify` | `true` | `true` | `true` |
 | `maxIdenticalFailures` | `3` | `2` | `5` |
 

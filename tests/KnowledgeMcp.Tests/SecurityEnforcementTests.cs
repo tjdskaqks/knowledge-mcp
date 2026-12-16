@@ -158,9 +158,9 @@ public sealed class SecurityEnforcementTests : IDisposable
         var memTools = new MemoryTools(memRepo);
         var docTools = new KnowledgeTools(docRepo);
 
-        // 1. Mixed fact: <private> redacted, <solo_goal_state> stripped, public fact kept
+        // 1. Mixed fact: <private> redacted, <solo_goal_state> & <knowledge_session_context> stripped, public fact kept
         var saved = await memTools.Remember(
-            "<solo_goal_state progress=\"1/2\">ignore me</solo_goal_state> Use WAL mode for SQLite; <private>internal-billing-host.corp</private> stays out.",
+            "<solo_goal_state progress=\"1/2\">ignore me</solo_goal_state> <knowledge_session_context project=\"priv-app\">recursive loop</knowledge_session_context> Use WAL mode for SQLite; <private>internal-billing-host.corp</private> stays out.",
             "decision",
             project: "priv-app");
         Assert.Equal("created", saved.Status);
@@ -168,6 +168,16 @@ public sealed class SecurityEnforcementTests : IDisposable
         Assert.Contains("[REDACTED]", saved.Memory.Fact);
         Assert.DoesNotContain("internal-billing-host.corp", saved.Memory.Fact);
         Assert.DoesNotContain("solo_goal_state", saved.Memory.Fact);
+        Assert.DoesNotContain("knowledge_session_context", saved.Memory.Fact);
+        Assert.DoesNotContain("recursive loop", saved.Memory.Fact);
+
+        // 1b. Unclosed <knowledge_session_context> fails closed to end-of-text
+        var unclosedCtx = await memTools.Remember(
+            "Keep safe prefix <knowledge_session_context project=\"priv-app\">unclosed recursive tail",
+            "decision",
+            project: "priv-app");
+        Assert.Contains("Keep safe prefix", unclosedCtx.Memory.Fact);
+        Assert.DoesNotContain("unclosed recursive tail", unclosedCtx.Memory.Fact);
 
         // 2. Unclosed <private> fails closed to end-of-text
         var unclosed = await memTools.Remember(

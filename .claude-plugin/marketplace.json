@@ -6,14 +6,14 @@
   },
   "metadata": {
     "description": "Official Claude Code marketplace for KnowledgeMcp and Solo Goal Harness — deterministic blast-radius firewall, static secret scan gate, circuit breaker, stop-hook verifier, TDD slice, and compound memory skills.",
-    "version": "2.4.0"
+    "version": "2.5.0"
   },
   "plugins": [
     {
       "name": "solo-goal-harness",
       "source": "./plugins/solo-goal-harness",
-      "description": "Universal autonomous goal harness (Antigravity + Claude Code + Gemini CLI + Codex CLI): ledger tracking, priority <=2KB compaction recovery, blast-radius & verifyCommand firewalls, 12-class secret scan + <private> redaction, shell test-bypass gate, loop circuit breaker, stop verification with incomplete status, TDD slice, and compound memory.",
-      "version": "2.4.0",
+      "description": "Universal autonomous goal harness (Antigravity + Claude Code + Gemini CLI + Codex CLI): visible SessionStart/PreCompact memory recovery, opt-in local Ollama auto-summarizer, ledger tracking, blast-radius & verifyCommand firewalls, 12-class secret scan + <private> redaction, shell test-bypass gate, loop circuit breaker, stop verification, TDD slice, and compound memory.",
+      "version": "2.5.0",
       "author": {
         "name": "tjdskaqks"
       },

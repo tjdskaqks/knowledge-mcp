@@ -73,6 +73,18 @@
           }
         ]
       }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "name": "goal-session-end-summarize",
+            "type": "command",
+            "command": "python \"${extensionPath}/scripts/goal_guard.py\" || python3 \"${extensionPath}/scripts/goal_guard.py\" || py -3 \"${extensionPath}/scripts/goal_guard.py\"",
+            "timeout": 5000
+          }
+        ]
+      }
     ]
   }
 }

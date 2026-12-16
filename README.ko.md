@@ -195,7 +195,8 @@ flowchart LR
 
 저장소와 모든 OS 릴리즈 아카이브에 함께 포함된 [`plugins/solo-goal-harness`](plugins/solo-goal-harness/README.ko.md)는 순수 Python 표준 라이브러리 훅으로 **Antigravity · Claude Code · Gemini CLI · Codex CLI**를 지원합니다:
 
-- **우선순위 가중 압축 복구 (`<= 2,048 B`, 시각 없음):** `SessionStart` 및 Gemini `PreCompress`→`BeforeAgent`가 `open_errors` > `pending_slices` + `dirty_since_last_verify` > `last_passed` (`--evidence`) > `recent_edits` 순으로 `<solo_goal_state>` 블록을 주입해 KV 캐시를 보존합니다(목표 비활성 시 완전 무음).
+- **세션 시작 & 압축 직후 가시적 기억 자동 복원 (`<= 2,048 B`, 시각 없음, 0-LLM):** **일반 세션과 `/goal` 세션 모두**에서 `SessionStart` + `PreCompact` + Gemini `PreCompress`→`BeforeAgent`가 `knowledge.sqlite`를 읽기 전용 조회해 `<knowledge_session_context>`(+ 활성 시 `<solo_goal_state>`)를 주입하고, Claude Code·Gemini CLI 화면에 3~5줄 `systemMessage` 요약 배너를 표시합니다(기억·상태 없을 시 완전 무음, `resume` 중복 방지).
+- **선택형 온디바이스 LLM 자동 요약 (`localSummarizer`, 기본 `off`, `₩0`):** `KnowledgeMcp doctor`가 로컬 `ollama` CLI를 자동 감지하며, 활성화 시 `PreCompact`/`SessionEnd`에 비동기 백그라운드 워커(네트워크 import 0개, 비루프백 `OLLAMA_HOST` 차단, `<private>`·12종 시크릿 사전 마스킹)가 핵심 기억(최대 3건)을 `KnowledgeMcp remember --batch-json --stdin`으로 안전 저장합니다.
 - **12종 시크릿 스캔 & `<private>` 상태 마스킹:** 파일 쓰기·셸 명령의 12종 시크릿을 원문 노출 없이 차단하고, 세션 상태 파일 저장 전 `<private>` 블록과 시크릿을 자동 마스킹합니다.
 - **비신뢰 레포 `verifyCommand` 방화벽 + 셸 테스트 우회 차단:** `init`과 `Stop` 양쪽에서 파괴적 명령·네트워크 유출(`curl`/`wget`/`iwr`/`ssh`/`nc`)·명령 치환(`$(...)`/백틱)·인코딩 PowerShell·`| sh`/`eval`을 차단하며, 활성 `/goal` 중 `--no-verify`, `git commit -n`, `--skip-tests`, `-DskipTests`, `gradle -x test`를 막습니다.
 - **정직한 완료 구분 (`completed` vs `incomplete`):** `ownerSessionId`로 서브에이전트 트랩을 막고, `Stop` 재시도 한도 소진 시 `status: "incomplete"`와 `unverifiedReason`을 명시 기록합니다.
@@ -213,6 +214,9 @@ flowchart LR
 | `outsideWriteInteractive` | `allow` | `force_ask` / `ask` | `allow` |
 | `outsideWriteInGoal` | `force_ask` / `ask` | `deny` | `allow` |
 | `antiTestSkip` | `deny` | `deny` | `off` |
+| `sessionContextMode` | `always` | `always` | `compact-only` |
+| `sessionBanner` | `true` | `true` | `true` |
+| `localSummarizer` | `off` | `off` | `off` |
 | `stopVerify` | `true` | `true` | `true` |
 | `maxIdenticalFailures` | `3` | `2` | `5` |
 
@@ -315,8 +319,9 @@ KnowledgeMcp collect [--db <path>]
 KnowledgeMcp import-notes <dir> [--db <path>]
 KnowledgeMcp export-notes <out-dir> [--notes-only] [--db <path>]
 KnowledgeMcp embed [--db <path>] [--reindex]
+KnowledgeMcp remember [--category <cat>] [--project <slug>] [--slot <slot>] [--ttl-days <N>] [--fact <text> | --stdin] [--batch-json] [--no-embed] [--db <path>]
 
-# 전체 테스트 실행 (.NET 75개 + Python 플러그인 24개 = 99개)
+# 전체 테스트 실행 (.NET + Python 플러그인)
 dotnet test KnowledgeMcp.sln
 python -m unittest discover -s plugins/solo-goal-harness/scripts -p "test_*.py" -v
 

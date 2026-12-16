@@ -195,7 +195,8 @@ flowchart LR
 
 Included in the repo and every release archive, [`plugins/solo-goal-harness`](plugins/solo-goal-harness/README.md) runs deterministic Python stdlib hooks across **Antigravity**, **Claude Code**, **Gemini CLI**, and **Codex CLI**:
 
-- **Priority-Weighted Compaction Recovery (`<= 2,048 B`, clock-free):** `SessionStart` + Gemini `PreCompress` -> `BeforeAgent` inject `<solo_goal_state>` prioritizing `open_errors` > `pending_slices` + `dirty_since_last_verify` > `last_passed` (`--evidence`) > `recent_edits`, preserving KV prompt caches (silent when idle).
+- **SessionStart & Post-Compaction Visible Memory Restore (`<= 2,048 B`, clock-free, 0-LLM):** Works in **both regular and `/goal` sessions**. `SessionStart` + `PreCompact` + Gemini `PreCompress` -> `BeforeAgent` read active project memories from `knowledge.sqlite` (`?mode=ro`), inject `<knowledge_session_context>` (+ `<solo_goal_state>` when `/goal` is active), and surface a compact 3–5 line user-visible `systemMessage` banner in Claude Code & Gemini CLI (0 tokens when idle, skips `resume`).
+- **Opt-In On-Device LLM Auto-Summarizer (`localSummarizer`, default `off`, `₩0`):** When enabled with local `ollama` CLI (detected automatically by `KnowledgeMcp doctor`), `PreCompact`/`SessionEnd` spawn a detached background worker (0 network imports, loopback-only `OLLAMA_HOST` fail-closed, pre-redacted transcript tail) that persists up to 3 atomic memories via `KnowledgeMcp remember --batch-json --stdin` (full `ContentSecurityGuard` validation).
 - **12-Class Secret Scan & `<private>` State Redaction:** Blocks 12 secret classes in file writes and shell commands without echoing matched values, and redacts `<private>` blocks + secrets before writing session state.
 - **Untrusted-Repo `verifyCommand` Firewall + Shell Anti-Skip Gate:** Rejects destructive, network (`curl`/`wget`/`iwr`/`ssh`/`nc`), command-substitution (`$(...)`/backticks), or `| sh`/`eval` `verifyCommand` strings in both `init` and `Stop`, and blocks `--no-verify`, `git commit -n`, `--skip-tests`, `-DskipTests`, and `gradle -x test` during active `/goal`.
 - **Honest Completion (`completed` vs `incomplete`):** `Stop` / `AfterAgent` isolates subagents via `ownerSessionId`, runs `verifyCommand`, and explicitly marks `status: "incomplete"` with `unverifiedReason` if continuations exhaust.
@@ -213,6 +214,9 @@ Included in the repo and every release archive, [`plugins/solo-goal-harness`](pl
 | `outsideWriteInteractive` | `allow` | `force_ask` / `ask` | `allow` |
 | `outsideWriteInGoal` | `force_ask` / `ask` | `deny` | `allow` |
 | `antiTestSkip` | `deny` | `deny` | `off` |
+| `sessionContextMode` | `always` | `always` | `compact-only` |
+| `sessionBanner` | `true` | `true` | `true` |
+| `localSummarizer` | `off` | `off` | `off` |
 | `stopVerify` | `true` | `true` | `true` |
 | `maxIdenticalFailures` | `3` | `2` | `5` |
 
@@ -315,8 +319,9 @@ KnowledgeMcp collect [--db <path>]
 KnowledgeMcp import-notes <dir> [--db <path>]
 KnowledgeMcp export-notes <out-dir> [--notes-only] [--db <path>]
 KnowledgeMcp embed [--db <path>] [--reindex]
+KnowledgeMcp remember [--category <cat>] [--project <slug>] [--slot <slot>] [--ttl-days <N>] [--fact <text> | --stdin] [--batch-json] [--no-embed] [--db <path>]
 
-# Run all 75 .NET tests + 24 Python plugin tests = 99 tests
+# Run full test suite (.NET + Python plugin)
 dotnet test KnowledgeMcp.sln
 python -m unittest discover -s plugins/solo-goal-harness/scripts -p "test_*.py" -v
 

@@ -47,7 +47,8 @@ public sealed record DoctorReport(
     int OrphanDocVectors = 0,
     int OrphanMemoryVectors = 0,
     int SchemaVersion = 0,
-    DoctorFixResult? FixApplied = null);
+    DoctorFixResult? FixApplied = null,
+    LocalLlmProbeReport? LocalLlm = null);
 
 public static partial class SetupService
 {
@@ -355,6 +356,7 @@ public static partial class SetupService
         var recommendedProfile = EmbeddingFitEvaluator.RecommendProfile(fitMatrix);
         var skillHygiene = SkillHygieneScanner.ScanSkillsDirectory(skillsRootOverride);
         var detected = DetectRegisteredClients();
+        var localLlm = HardwareProbe.DetectLocalLlm(hardware.AvailableRamMb);
 
         return new DoctorReport(
             DbOk: true,
@@ -380,7 +382,8 @@ public static partial class SetupService
             OrphanDocVectors: orphanDocVectors,
             OrphanMemoryVectors: orphanMemoryVectors,
             SchemaVersion: schemaVersion,
-            FixApplied: fixApplied);
+            FixApplied: fixApplied,
+            LocalLlm: localLlm);
     }
 
     private static async Task<(int OrphanDocs, int OrphanMemories)> CountOrphanVectorsAsync(KnowledgeDb db, CancellationToken ct)
@@ -784,6 +787,10 @@ public static partial class SetupService
 
         var clients = report.DetectedClients.Count > 0 ? string.Join(", ", report.DetectedClients) : "(none detected)";
         Console.WriteLine($" MCP Clients    : {clients}");
+        if (report.LocalLlm is { } localLlm)
+        {
+            Console.WriteLine($" Local LLM      : {localLlm.StatusMessage}");
+        }
 
         if (report.EmbeddingFit is { Count: > 0 } matrix)
         {

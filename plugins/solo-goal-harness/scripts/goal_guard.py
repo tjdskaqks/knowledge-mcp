@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """
-Solo Goal Harness v2.4.0 — Universal Deterministic Hook Engine & Ledger CLI.
+Solo Goal Harness v2.5.0 — Universal Deterministic Hook Engine & Ledger CLI.
 
 Supports Antigravity (camelCase protojson), Claude Code, Gemini CLI, and OpenAI Codex CLI (snake_case):
-  - SessionStart         : Clock-free deterministic <=2,048 B priority-weighted <solo_goal_state> compaction recovery (0 tokens when idle).
-  - PreCompress/BeforeAgent: Gemini CLI 2-stage compaction state recovery via atomic pendingCompact flag.
+  - SessionStart         : Clock-free deterministic <=2,048 B priority-weighted <solo_goal_state> + <knowledge_session_context>
+                           project memory & compaction recovery + compact user-visible systemMessage banner (0 tokens when idle).
+  - PreCompact/SessionEnd: Claude Code / Gemini CLI compaction snapshot + optional detached on-device Ollama CLI summarizer (opt-in, 0 network imports).
+  - PreCompress/BeforeAgent: Gemini CLI 2-stage compaction state & memory recovery via atomic pendingCompact flag.
   - PreToolUse/BeforeTool: Context-aware destructive command firewall (interactive=force_ask/ask, active /goal=deny),
                            12-pattern static secret scan gate (never leaks matched secret in reason),
                            outside-workspace write guard, repeated failing command circuit breaker,
@@ -12,20 +14,23 @@ Supports Antigravity (camelCase protojson), Claude Code, Gemini CLI, and OpenAI 
   - PostToolUse/AfterTool: Redacted error telemetry, structural openErrors auto-resolution, dirtySinceLastVerify reset.
   - PreInvocation        : Hard runaway invocation & consecutive error circuit breaker (zero prompt bloat).
   - Stop/AfterAgent      : Session-isolated (ownerSessionId) slice & verifyCommand firewall + execution gate with explicit 'incomplete' status.
-  - CLI                  : init | pass-slice [--evidence] | status | cancel | config.
+  - CLI                  : init | pass-slice [--evidence] | status | cancel | config | summarize-transcript.
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import ipaddress
 import json
 import os
 import re
+import shutil
 import signal
 import sqlite3
 import subprocess
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -41,6 +46,10 @@ PRESETS: dict[str, dict[str, Any]] = {
         "secretScanInteractive": "force_ask",
         "secretScanInGoal": "deny",
         "fileContextHint": True,
+        "sessionContextMode": "always",
+        "sessionBanner": True,
+        "localSummarizer": "off",
+        "localLlmModel": "",
         "stopVerify": True,
         "maxIdenticalFailures": 3,
         "maxConsecutiveErrors": 8,
@@ -58,6 +67,10 @@ PRESETS: dict[str, dict[str, Any]] = {
         "secretScanInteractive": "deny",
         "secretScanInGoal": "deny",
         "fileContextHint": True,
+        "sessionContextMode": "always",
+        "sessionBanner": True,
+        "localSummarizer": "off",
+        "localLlmModel": "",
         "stopVerify": True,
         "maxIdenticalFailures": 2,
         "maxConsecutiveErrors": 5,
@@ -75,6 +88,10 @@ PRESETS: dict[str, dict[str, Any]] = {
         "secretScanInteractive": "off",
         "secretScanInGoal": "force_ask",
         "fileContextHint": False,
+        "sessionContextMode": "compact-only",
+        "sessionBanner": True,
+        "localSummarizer": "off",
+        "localLlmModel": "",
         "stopVerify": True,
         "maxIdenticalFailures": 5,
         "maxConsecutiveErrors": 12,
@@ -93,6 +110,10 @@ OPTION_VALIDATORS: dict[str, tuple[str, tuple[str, ...] | None]] = {
     "secretScanInteractive": ("enum", ("deny", "force_ask", "off")),
     "secretScanInGoal": ("enum", ("deny", "force_ask", "off")),
     "fileContextHint": ("bool", None),
+    "sessionContextMode": ("enum", ("always", "compact-only", "off")),
+    "sessionBanner": ("bool", None),
+    "localSummarizer": ("enum", ("off", "ollama", "auto")),
+    "localLlmModel": ("str", None),
     "stopVerify": ("bool", None),
     "maxIdenticalFailures": ("int", None),
     "maxConsecutiveErrors": ("int", None),
@@ -180,11 +201,43 @@ UNSAFE_VERIFY_CMD_RULES: list[tuple[re.Pattern[str], str]] = [
 
 PRIVATE_BLOCK_RE = re.compile(r"<private\b[^>]*>[\s\S]*?</private>", re.IGNORECASE)
 UNCLOSED_PRIVATE_RE = re.compile(r"<private\b[^>]*>[\s\S]*$", re.IGNORECASE)
+SOLO_GOAL_STATE_RE = re.compile(r"<solo_goal_state\b[^>]*>[\s\S]*?</solo_goal_state>", re.IGNORECASE)
+KNOWLEDGE_SESSION_CTX_RE = re.compile(
+    r"<knowledge_session_context\b[^>]*>[\s\S]*?</knowledge_session_context>", re.IGNORECASE
+)
+UNCLOSED_KNOWLEDGE_SESSION_CTX_RE = re.compile(r"<knowledge_session_context\b[^>]*>[\s\S]*$", re.IGNORECASE)
+CLAUDE_MEM_CTX_RE = re.compile(r"<claude-mem-context\b[^>]*>[\s\S]*?</claude-mem-context>", re.IGNORECASE)
+UNCLOSED_CLAUDE_MEM_CTX_RE = re.compile(r"<claude-mem-context\b[^>]*>[\s\S]*$", re.IGNORECASE)
 PERSISTED_OUTPUT_RE = re.compile(r"<persisted-output\b[^>]*>[\s\S]*?</persisted-output>", re.IGNORECASE)
 UNCLOSED_PERSISTED_OUTPUT_RE = re.compile(r"<persisted-output\b[^>]*>[\s\S]*$", re.IGNORECASE)
 SYSTEM_REMINDER_RE = re.compile(r"<system-reminder\b[^>]*>[\s\S]*?</system-reminder>", re.IGNORECASE)
 UNCLOSED_SYSTEM_REMINDER_RE = re.compile(r"<system-reminder\b[^>]*>[\s\S]*$", re.IGNORECASE)
 HOOK_ERROR_LOG_MAX_BYTES = 262_144
+
+LOCAL_MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9._:/-]{0,80}$")
+PREFERRED_OLLAMA_MODELS: tuple[str, ...] = (
+    "qwen2.5:3b",
+    "qwen3:4b",
+    "gemma3:4b",
+    "llama3.2:3b",
+    "phi4-mini",
+    "qwen2.5:1.5b",
+    "llama3.2:1b",
+)
+
+PROMPT_INJECTION_RULES: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\bignore\s+(?:all\s+|any\s+)?(?:previous|prior|above)\s+instructions\b", re.IGNORECASE), "Prompt Injection (instruction override)"),
+    (re.compile(r"\bdisregard\s+(?:your\s+|all\s+)?(?:previous\s+|system\s+)?instructions\b", re.IGNORECASE), "Prompt Injection (instruction override)"),
+    (re.compile(r"\bforget\s+(?:all\s+)?(?:previous|prior|above)\s+instructions\b", re.IGNORECASE), "Prompt Injection (instruction override)"),
+    (re.compile(r"\boverride\s+(?:the\s+)?system\s+prompt\b", re.IGNORECASE), "Prompt Injection (instruction override)"),
+    (re.compile(r"\byou\s+are\s+now\s+(?:a\s+|an\s+)?(?:unrestricted|jailbroken|dan\b|developer\s+mode)\b", re.IGNORECASE), "Prompt Injection (persona override)"),
+    (re.compile(r"(?:\bsystem\s+prompt\s+override\b|<\|?system\|?>|</?system-instruction>|<\|im_start\|>|</?memory(?:-context)?>)", re.IGNORECASE), "Prompt Injection (system tag spoofing)"),
+    (re.compile(r"\b(?:curl|wget|iwr|irm|Invoke-WebRequest)\b[^\r\n]*(?:\.env\b|id_rsa|oauth_creds\.json|credentials\.json|\.pem\b)", re.IGNORECASE), "Prompt Injection (credential exfiltration)"),
+]
+
+BIDI_SPOOF_CHARS = frozenset(
+    "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\u200b\u200c\u200d\u200e\u200f\ufeff"
+)
 
 GEMINI_ONLY_EVENTS = frozenset(
     {
@@ -196,7 +249,6 @@ GEMINI_ONLY_EVENTS = frozenset(
         "AfterModel",
         "BeforeToolSelection",
         "PreCompress",
-        "SessionEnd",
         "Notification",
     }
 )
@@ -218,10 +270,15 @@ def detect_secret_pattern(text: str) -> str | None:
 
 
 def redact_text_for_state(text: str) -> str:
-    """Strip ephemeral/private blocks (fail-closed) and redact all 12 secret patterns before persisting state."""
+    """Strip ephemeral/context/private blocks (fail-closed) and redact all 12 secret patterns before persisting state."""
     if not text:
         return ""
-    cleaned = PERSISTED_OUTPUT_RE.sub("", text)
+    cleaned = SOLO_GOAL_STATE_RE.sub("", text)
+    cleaned = KNOWLEDGE_SESSION_CTX_RE.sub("", cleaned)
+    cleaned = UNCLOSED_KNOWLEDGE_SESSION_CTX_RE.sub("", cleaned)
+    cleaned = CLAUDE_MEM_CTX_RE.sub("", cleaned)
+    cleaned = UNCLOSED_CLAUDE_MEM_CTX_RE.sub("", cleaned)
+    cleaned = PERSISTED_OUTPUT_RE.sub("", cleaned)
     cleaned = UNCLOSED_PERSISTED_OUTPUT_RE.sub("", cleaned)
     cleaned = SYSTEM_REMINDER_RE.sub("", cleaned)
     cleaned = UNCLOSED_SYSTEM_REMINDER_RE.sub("", cleaned)
@@ -231,6 +288,42 @@ def redact_text_for_state(text: str) -> str:
         if pattern.search(cleaned):
             cleaned = pattern.sub(f"[REDACTED:{label}]", cleaned)
     return cleaned
+
+
+def detect_memory_threat_for_read(text: str) -> str | None:
+    if not text:
+        return None
+    secret_label = detect_secret_pattern(text)
+    if secret_label is not None:
+        return secret_label
+    if any(ch in BIDI_SPOOF_CHARS for ch in text):
+        return "Invisible/BiDi Unicode Spoofing"
+    for regex, label in PROMPT_INJECTION_RULES:
+        if regex.search(text):
+            return label
+    return None
+
+
+def sanitize_memory_fact_for_read(mem_id: str, raw_fact: str) -> str:
+    """Mirror C# ContentSecurityGuard.SanitizeMemoryFactForRead for direct read-only SQLite access."""
+    if not raw_fact:
+        return ""
+    # Check secret / BiDi / injection BEFORE redacting secrets so poisoned rows are explicitly neutralized.
+    stripped = SOLO_GOAL_STATE_RE.sub("", raw_fact)
+    stripped = KNOWLEDGE_SESSION_CTX_RE.sub("", stripped)
+    stripped = UNCLOSED_KNOWLEDGE_SESSION_CTX_RE.sub("", stripped)
+    stripped = CLAUDE_MEM_CTX_RE.sub("", stripped)
+    stripped = UNCLOSED_CLAUDE_MEM_CTX_RE.sub("", stripped)
+    stripped = PERSISTED_OUTPUT_RE.sub("", stripped)
+    stripped = UNCLOSED_PERSISTED_OUTPUT_RE.sub("", stripped)
+    stripped = SYSTEM_REMINDER_RE.sub("", stripped)
+    stripped = UNCLOSED_SYSTEM_REMINDER_RE.sub("", stripped)
+    stripped = PRIVATE_BLOCK_RE.sub("[REDACTED]", stripped)
+    stripped = UNCLOSED_PRIVATE_RE.sub("[REDACTED]", stripped)
+    threat = detect_memory_threat_for_read(stripped)
+    if threat is not None:
+        return f"[BLOCKED: {threat} — forget('{mem_id}')]"
+    return " ".join(stripped.split())
 
 
 def detect_unsafe_verify_command(cmd: str) -> str | None:
@@ -696,41 +789,854 @@ def build_compaction_state_block(
     return f"{clipped}\n...[truncated]\n{closing}"
 
 
-def handle_session_start(payload: dict[str, Any], harness: str) -> dict[str, Any]:
-    # context-mode#1355: avoid duplicating injected state when resuming an existing session.
-    if str(payload.get("source") or "").strip().lower() == "resume":
-        return {}
+def slugify_project(name: str, max_length: int = 48) -> str:
+    cleaned = re.sub(r"[^a-z0-9]+", "-", (name or "").strip().lower()).strip("-")
+    if not cleaned:
+        return ""
+    return cleaned[:max_length].rstrip("-")
 
+
+def resolve_project_slug(workspace: Path | None) -> str:
+    if workspace is None:
+        return ""
+    try:
+        resolved = workspace.resolve()
+    except OSError:
+        resolved = workspace
+
+    try:
+        home_resolved = Path.home().resolve()
+    except OSError:
+        home_resolved = None
+
+    candidate = resolved
+    for _ in range(4):
+        if (candidate / ".git").exists():
+            return slugify_project(candidate.name)
+        parent = candidate.parent
+        if parent == candidate or (home_resolved is not None and candidate == home_resolved):
+            break
+        candidate = parent
+
+    return slugify_project(resolved.name)
+
+
+def open_knowledge_db_readonly(db_path: Path) -> sqlite3.Connection | None:
+    if not db_path.is_file():
+        return None
+    uri_path = str(db_path.resolve()).replace("\\", "/").replace("%", "%25").replace("?", "%3F").replace("#", "%23")
+    if os.name == "nt" and not uri_path.startswith("/"):
+        uri = f"file:///{uri_path}?mode=ro"
+    else:
+        uri = f"file:{uri_path}?mode=ro"
+    try:
+        return sqlite3.connect(uri, uri=True, timeout=0.15)
+    except (sqlite3.Error, OSError):
+        return None
+
+
+def lookup_project_session_memories(project_slug: str, max_items: int = 12) -> list[dict[str, str]]:
+    """Zero-LLM read-only lookup of active project memories ordered by priority."""
+    if not project_slug:
+        return []
+    conn = open_knowledge_db_readonly(resolve_knowledge_db_path())
+    if conn is None:
+        return []
+    try:
+        cur = conn.cursor()
+        now_iso = utc_now_iso()
+        cur.execute(
+            """
+            SELECT id, category, fact, related_files
+            FROM agent_memories
+            WHERE valid_to IS NULL
+              AND (expires_at IS NULL OR expires_at > ?)
+              AND project = ?
+            ORDER BY CASE category
+                WHEN 'checkpoint' THEN 0
+                WHEN 'handoff' THEN 1
+                WHEN 'todo' THEN 2
+                WHEN 'gotcha' THEN 3
+                WHEN 'decision' THEN 4
+                ELSE 5
+            END, updated_at DESC
+            LIMIT ?
+            """,
+            (now_iso, project_slug, max_items),
+        )
+        rows = cur.fetchall()
+    except (sqlite3.Error, OSError):
+        return []
+    finally:
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
+
+    items: list[dict[str, str]] = []
+    for mem_id, category, raw_fact, raw_files in rows:
+        safe_fact = sanitize_memory_fact_for_read(str(mem_id or ""), str(raw_fact or ""))
+        if not safe_fact:
+            continue
+        items.append(
+            {
+                "id": str(mem_id or ""),
+                "category": str(category or "").strip().lower(),
+                "fact": safe_fact,
+                "related_files": str(raw_files or "").strip(),
+            }
+        )
+    return items
+
+
+def has_session_snapshot_data(state: dict[str, Any] | None) -> bool:
+    if not isinstance(state, dict):
+        return False
+    open_errors = state.get("openErrors")
+    recent_edits = state.get("recentEdits")
+    return bool(
+        (isinstance(open_errors, dict) and open_errors)
+        or (isinstance(recent_edits, list) and recent_edits)
+        or state.get("dirtySinceLastVerify")
+        or str(state.get("lastVerifiedCommand") or "").strip()
+    )
+
+
+def build_session_context_block(
+    project_slug: str,
+    trigger: str,
+    memories: list[dict[str, str]],
+    state: dict[str, Any] | None = None,
+    include_session_snapshot: bool = False,
+    max_bytes: int = 2048,
+) -> str:
+    """Render a deterministic, clock-free, priority-weighted <knowledge_session_context> block <= max_bytes UTF-8."""
+    by_cat: dict[str, list[dict[str, str]]] = {}
+    for item in memories:
+        by_cat.setdefault(item["category"], []).append(item)
+
+    has_snap = include_session_snapshot and has_session_snapshot_data(state)
+    if not memories and not has_snap:
+        return ""
+
+    closing = "</knowledge_session_context>"
+    safe_proj = slugify_project(project_slug) or "workspace"
+    safe_trigger = re.sub(r"[^a-z0-9_-]", "", (trigger or "startup").lower()) or "startup"
+    header = [f'<knowledge_session_context project="{safe_proj}" trigger="{safe_trigger}">']
+    footer = [
+        f'hint: Call knowledge MCP `recall(project="{safe_proj}")` or `get_project_context("{safe_proj}")` for full details.',
+        closing,
+    ]
+
+    # Priority 0: active checkpoints, handoffs, todos
+    p0_lines: list[str] = []
+    for cat, cap in (("checkpoint", 2), ("handoff", 2), ("todo", 2)):
+        for entry in by_cat.get(cat, [])[:cap]:
+            p0_lines.append(f"- [{cat}] {entry['fact'][:180]}")
+
+    # Priority 1: session snapshot (when compacting or open_errors exist, and not duplicated by <solo_goal_state>)
+    p1_lines: list[str] = []
+    if has_snap and isinstance(state, dict):
+        open_errors = state.get("openErrors")
+        if isinstance(open_errors, dict) and open_errors:
+            p1_lines.append("open_errors:")
+            for sig in sorted(open_errors)[:3]:
+                entry = open_errors.get(sig)
+                if isinstance(entry, dict):
+                    cmd_s = redact_text_for_state(str(entry.get("cmd") or "")).strip()[:80]
+                    err_s = redact_text_for_state(str(entry.get("error") or "")).strip().replace("\n", " ")[:120]
+                    cnt = int(entry.get("count") or 1)
+                    p1_lines.append(f"  - ({cnt}x) {cmd_s} -> {err_s}")
+        if state.get("dirtySinceLastVerify"):
+            p1_lines.append("dirty_since_last_verify: true")
+        last_verified = redact_text_for_state(str(state.get("lastVerifiedCommand") or "")).strip()[:100]
+        if last_verified:
+            p1_lines.append(f"last_verified: {last_verified}")
+        recent_edits = state.get("recentEdits")
+        if isinstance(recent_edits, list) and recent_edits:
+            cleaned_edits = [redact_text_for_state(str(p)).strip()[:80] for p in recent_edits[:6] if str(p).strip()]
+            if cleaned_edits:
+                p1_lines.append("recent_edits: " + ", ".join(cleaned_edits))
+
+    # Priority 2: gotchas & decisions
+    p2_lines: list[str] = []
+    for cat, cap in (("gotcha", 3), ("decision", 3)):
+        for entry in by_cat.get(cat, [])[:cap]:
+            p2_lines.append(f"- [{cat}] {entry['fact'][:160]}")
+
+    # Priority 3: preferences
+    p3_lines: list[str] = []
+    for entry in by_cat.get("preference", [])[:2]:
+        p3_lines.append(f"- [preference] {entry['fact'][:140]}")
+
+    assembled = list(header)
+    footer_bytes = len(("\n" + "\n".join(footer)).encode("utf-8"))
+    for section in (p0_lines, p1_lines, p2_lines, p3_lines):
+        for line in section:
+            candidate = assembled + [line]
+            if len("\n".join(candidate).encode("utf-8")) + footer_bytes <= max_bytes:
+                assembled = candidate
+
+    if len(assembled) == len(header):
+        # Tight budget fallback: fit at least the highest-priority single line
+        first_line = next((ln for sec in (p0_lines, p1_lines, p2_lines, p3_lines) for ln in sec), None)
+        if not first_line:
+            return ""
+        assembled.append(first_line)
+
+    assembled.extend(footer)
+    text = "\n".join(assembled)
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+
+    suffix = f"\n...[truncated]\n{closing}".encode("utf-8")
+    budget = max(0, max_bytes - len(suffix))
+    clipped = encoded[:budget].decode("utf-8", errors="ignore").rstrip()
+    return f"{clipped}\n...[truncated]\n{closing}"
+
+
+def build_session_banner(
+    project_slug: str,
+    trigger: str,
+    memories: list[dict[str, str]],
+    ledger: dict[str, Any] | None = None,
+    state: dict[str, Any] | None = None,
+    include_session_snapshot: bool = False,
+    max_chars: int = 600,
+) -> str:
+    """Render a concise 3-5 line user-visible summary banner (for Claude Code / Gemini CLI systemMessage)."""
+    proj_label = slugify_project(project_slug) or "workspace"
+    trig_label = re.sub(r"[^a-z0-9_-]", "", (trigger or "startup").lower()) or "startup"
+
+    parts: list[str] = [f"{trig_label} · project: {proj_label}"]
+    if memories:
+        parts.append(f"기억 {len(memories)}건")
+    if ledger and ledger.get("status") == "active":
+        slices = ledger.get("slices") or []
+        done = sum(1 for s in slices if isinstance(s, dict) and s.get("passes"))
+        parts.append(f"목표 {done}/{len(slices)}")
+
+    lines: list[str] = [f"[knowledge-mcp] 세션 기억 복원 ({' · '.join(parts)})"]
+
+    by_cat: dict[str, list[dict[str, str]]] = {}
+    for item in memories:
+        by_cat.setdefault(item["category"], []).append(item)
+
+    previews_added = 0
+    for cat in ("checkpoint", "handoff", "gotcha", "decision", "todo", "preference"):
+        entries = by_cat.get(cat)
+        if not entries or previews_added >= 3:
+            continue
+        snippet = entries[0]["fact"][:90]
+        extra = f" (+{len(entries) - 1})" if len(entries) > 1 else ""
+        lines.append(f"  • {cat}{extra}: {snippet}")
+        previews_added += 1
+
+    if ledger and ledger.get("status") == "active" and len(lines) < 5:
+        goal_txt = redact_text_for_state(str(ledger.get("goal") or "")).strip()[:80]
+        if goal_txt:
+            lines.append(f"  • goal: {goal_txt}")
+
+    if include_session_snapshot and isinstance(state, dict) and len(lines) < 5:
+        snap_bits: list[str] = []
+        recent_edits = state.get("recentEdits")
+        if isinstance(recent_edits, list) and recent_edits:
+            names = [redact_text_for_state(str(p)).strip() for p in recent_edits[:3] if str(p).strip()]
+            if names:
+                snap_bits.append(f"최근 편집 {len(recent_edits)}파일 ({', '.join(names)})")
+        open_errors = state.get("openErrors")
+        if isinstance(open_errors, dict) and open_errors:
+            snap_bits.append(f"미해결 오류 {len(open_errors)}건")
+        if snap_bits:
+            lines.append("  • session: " + " · ".join(snap_bits))
+
+    if len(lines) == 1:
+        return ""
+
+    banner = "\n".join(lines[:5])
+    if len(banner) > max_chars:
+        banner = banner[: max(0, max_chars - 3)].rstrip() + "..."
+    return banner
+
+
+def compose_session_recovery_response(
+    payload: dict[str, Any],
+    harness: str,
+    event_name: str,
+    is_compact: bool,
+    trigger: str,
+) -> dict[str, Any]:
     workspace = resolve_workspace(payload)
     _, ledger = load_ledger(workspace)
-    if not ledger or ledger.get("status") != "active":
-        return {}
+    goal_active = bool(ledger and ledger.get("status") == "active")
+    opts = load_effective_options(ledger)
 
     conv_id = get_session_id(payload) or "default"
     state = load_state(conv_id)
-    pointer = build_compaction_state_block(ledger, state)
-    if harness in ("claude", "codex", "gemini"):
-        return {
+    if state.get("pendingCompact"):
+        is_compact = True
+        if trigger == "startup":
+            trigger = "compact"
+        state["pendingCompact"] = False
+        state["updatedAt"] = utc_now_iso()
+        save_state(conv_id, state)
+
+    session_mode = str(opts.get("sessionContextMode", "always"))
+    should_restore_session = (
+        session_mode == "always"
+        or (session_mode == "compact-only" and is_compact)
+    )
+
+    project_slug = resolve_project_slug(workspace)
+    memories = (
+        lookup_project_session_memories(project_slug)
+        if (should_restore_session and project_slug)
+        else []
+    )
+
+    include_session_snapshot = (
+        should_restore_session
+        and not goal_active
+        and (is_compact or bool(state.get("openErrors")))
+        and has_session_snapshot_data(state)
+    )
+
+    goal_block = ""
+    mem_block = ""
+    if goal_active and ledger is not None:
+        goal_budget = 1280 if memories else 2048
+        goal_block = build_compaction_state_block(ledger, state, max_bytes=goal_budget)
+        if memories:
+            remaining = 2048 - len(goal_block.encode("utf-8")) - 1
+            if remaining >= 220:
+                mem_block = build_session_context_block(
+                    project_slug=project_slug,
+                    trigger=trigger,
+                    memories=memories,
+                    state=None,
+                    include_session_snapshot=False,
+                    max_bytes=remaining,
+                )
+    elif memories or include_session_snapshot:
+        mem_block = build_session_context_block(
+            project_slug=project_slug,
+            trigger=trigger,
+            memories=memories,
+            state=state,
+            include_session_snapshot=include_session_snapshot,
+            max_bytes=2048,
+        )
+
+    combined = "\n".join(b for b in (goal_block, mem_block) if b)
+    if not combined:
+        return {}
+
+    if harness in ("claude", "gemini"):
+        resp: dict[str, Any] = {
             "hookSpecificOutput": {
-                "hookEventName": "SessionStart",
-                "additionalContext": pointer,
+                "hookEventName": event_name,
+                "additionalContext": combined,
             }
         }
+        if bool(opts.get("sessionBanner", True)):
+            banner = build_session_banner(
+                project_slug=project_slug,
+                trigger=trigger,
+                memories=memories,
+                ledger=ledger if goal_active else None,
+                state=state if (include_session_snapshot or goal_active) else None,
+                include_session_snapshot=(include_session_snapshot or goal_active),
+            )
+            if banner:
+                resp["systemMessage"] = banner
+        return resp
+
+    if harness == "codex":
+        # Codex output_parser.rs is strict; emit only hookSpecificOutput.
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": event_name,
+                "additionalContext": combined,
+            }
+        }
+
     return {
         "injectSteps": [
             {
                 "systemMessage": {
-                    "systemMessage": pointer,
+                    "systemMessage": combined,
                 }
             }
         ]
     }
 
 
+def is_loopback_ollama_host(raw_host: str | None) -> bool:
+    """Fail-closed loopback check for OLLAMA_HOST (zero outbound telemetry guarantee)."""
+    if not raw_host or not raw_host.strip():
+        return True
+    s = raw_host.strip()
+    if "://" in s:
+        s = s.split("://", 1)[1]
+    s = s.split("/", 1)[0].strip()
+    if not s:
+        return False
+    if s.startswith("["):
+        end_idx = s.find("]")
+        if end_idx < 0:
+            return False
+        host = s[1:end_idx]
+    else:
+        host = s.split(":", 1)[0]
+    host_low = host.lower()
+    if host_low == "localhost" or host_low.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host_low)
+        return ip.is_loopback or ip.is_unspecified
+    except ValueError:
+        return False
+
+
+def parse_ollama_list_models(output: str) -> list[tuple[str, float]]:
+    models: list[tuple[str, float]] = []
+    for raw_line in (output or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.upper().startswith("NAME"):
+            continue
+        tokens = line.split()
+        if not tokens:
+            continue
+        name = tokens[0].strip()
+        if not name or not LOCAL_MODEL_NAME_RE.match(name):
+            continue
+        size_gb = 0.0
+        for i in range(1, len(tokens) - 1):
+            try:
+                num = float(tokens[i])
+            except ValueError:
+                continue
+            unit = tokens[i + 1].upper()
+            if unit == "GB":
+                size_gb = num
+                break
+            if unit == "MB":
+                size_gb = num / 1024.0
+                break
+        models.append((name, size_gb))
+    return models
+
+
+def resolve_ollama_model(configured_model: str, ollama_bin: str) -> str | None:
+    cfg = (configured_model or "").strip()
+    if cfg:
+        return cfg if LOCAL_MODEL_NAME_RE.match(cfg) else None
+    try:
+        proc = subprocess.run(
+            [ollama_bin, "list"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=3,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return None
+        parsed = parse_ollama_list_models(proc.stdout.decode("utf-8", "replace"))
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+    for pref in PREFERRED_OLLAMA_MODELS:
+        for name, size_gb in parsed:
+            if size_gb > 4.5:
+                continue
+            low = name.lower()
+            if low == pref or low.startswith(pref + ":") or low.startswith(pref + "-"):
+                return name
+
+    eligible = [(name, sz) for name, sz in parsed if 0 < sz <= 4.5]
+    if eligible:
+        eligible.sort(key=lambda pair: pair[1])
+        return eligible[0][0]
+    return None
+
+
+def extract_sanitized_transcript_excerpt(
+    transcript_path: Path,
+    max_bytes: int = 65_536,
+    max_chars: int = 8_000,
+) -> str:
+    """Read tail of a Claude/Gemini JSONL transcript and strip private/context tags + 12 secrets BEFORE prompting."""
+    if not transcript_path.is_file():
+        return ""
+    try:
+        size = transcript_path.stat().st_size
+        with transcript_path.open("rb") as fh:
+            if size > max_bytes:
+                fh.seek(size - max_bytes)
+                fh.readline()  # discard partial first line
+            raw_bytes = fh.read(max_bytes)
+    except OSError:
+        return ""
+
+    turns: list[str] = []
+    for raw_line in raw_bytes.decode("utf-8", "replace").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+
+        role = ""
+        content: Any = None
+        if isinstance(obj.get("message"), dict):
+            msg = obj["message"]
+            role = str(msg.get("role") or obj.get("type") or "").strip().lower()
+            content = msg.get("content")
+        else:
+            role = str(obj.get("role") or obj.get("type") or "").strip().lower()
+            content = obj.get("content") or obj.get("text")
+
+        if role not in ("user", "assistant", "human", "model"):
+            continue
+
+        text_parts: list[str] = []
+        if isinstance(content, str):
+            text_parts.append(content)
+        elif isinstance(content, list):
+            for block in content:
+                if isinstance(block, str):
+                    text_parts.append(block)
+                elif isinstance(block, dict) and block.get("type") in ("text", None):
+                    val = block.get("text")
+                    if isinstance(val, str):
+                        text_parts.append(val)
+
+        joined = " ".join(" ".join(text_parts).split())
+        sanitized = " ".join(redact_text_for_state(joined).split())
+        if not sanitized or sanitized == "[REDACTED]":
+            continue
+        label = "USER" if role in ("user", "human") else "ASSISTANT"
+        turns.append(f"{label}: {sanitized[:500]}")
+
+    if not turns:
+        return ""
+
+    # Keep the most recent turns within max_chars
+    selected: list[str] = []
+    total = 0
+    for turn in reversed(turns[-40:]):
+        if total + len(turn) + 1 > max_chars:
+            break
+        selected.append(turn)
+        total += len(turn) + 1
+    selected.reverse()
+    return "\n".join(selected)
+
+
+def parse_summarizer_json(raw_output: str) -> list[dict[str, Any]]:
+    """Parse strict JSON array/object from local LLM stdout into <=3 sanitized CLI remember items."""
+    if not raw_output or not raw_output.strip():
+        return []
+    text = raw_output.strip()
+    fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", text, re.IGNORECASE)
+    if fence:
+        text = fence.group(1).strip()
+
+    parsed: Any = None
+    for candidate in (text,):
+        try:
+            parsed = json.loads(candidate)
+            break
+        except json.JSONDecodeError:
+            pass
+
+    if parsed is None:
+        m = re.search(r"(\{[\s\S]*\}|\[[\s\S]*\])", text)
+        if not m:
+            return []
+        try:
+            parsed = json.loads(m.group(1))
+        except json.JSONDecodeError:
+            return []
+
+    raw_items: Any = parsed.get("memories") if isinstance(parsed, dict) else parsed
+    if not isinstance(raw_items, list):
+        return []
+
+    out: list[dict[str, Any]] = []
+    has_checkpoint = False
+    for entry in raw_items:
+        if not isinstance(entry, dict):
+            continue
+        cat = str(entry.get("category") or "").strip().lower()
+        if cat not in ("checkpoint", "decision", "gotcha"):
+            continue
+        fact = " ".join(redact_text_for_state(str(entry.get("fact") or "")).split())[:280]
+        if not fact or len(fact) < 8 or fact == "[REDACTED]":
+            continue
+        if detect_memory_threat_for_read(fact) is not None:
+            continue
+
+        item: dict[str, Any] = {"category": cat, "fact": fact}
+        if cat == "checkpoint":
+            if has_checkpoint:
+                continue
+            has_checkpoint = True
+            item["slot"] = "auto-session-summary"
+            item["ttl_days"] = 7
+        else:
+            item["ttl_days"] = 14
+        rel = str(entry.get("related_files") or "").strip()
+        if rel:
+            item["related_files"] = redact_text_for_state(rel)[:200]
+        out.append(item)
+        if len(out) >= 3:
+            break
+    return out
+
+
+def resolve_knowledge_mcp_binary(binary_override: str | None = None) -> str | None:
+    if binary_override:
+        cand = Path(binary_override)
+        return str(cand) if cand.is_file() else None
+    env_bin = os.environ.get("KNOWLEDGE_MCP_BIN", "").strip()
+    if env_bin:
+        cand = Path(env_bin)
+        if cand.is_file():
+            return str(cand)
+    exe_name = "KnowledgeMcp.exe" if os.name == "nt" else "KnowledgeMcp"
+    default_bin = Path.home() / ".knowledge-mcp" / exe_name
+    if default_bin.is_file():
+        return str(default_bin)
+    return shutil.which(exe_name) or shutil.which("KnowledgeMcp")
+
+
+def persist_memories_via_cli(
+    items: list[dict[str, Any]],
+    project_slug: str,
+    db_path: Path,
+    binary_override: str | None = None,
+) -> tuple[bool, str]:
+    if not items:
+        return True, "no items"
+    binary = resolve_knowledge_mcp_binary(binary_override)
+    if not binary:
+        return False, "KnowledgeMcp binary not found"
+    cmd = [
+        binary,
+        "remember",
+        "--batch-json",
+        "--stdin",
+        "--no-embed",
+        "--project",
+        project_slug or "global",
+        "--db",
+        str(db_path),
+    ]
+    payload = json.dumps(items, ensure_ascii=False).encode("utf-8")
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=payload,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=12,
+            check=False,
+        )
+        out = proc.stdout.decode("utf-8", "replace").strip()
+        err = proc.stderr.decode("utf-8", "replace").strip()
+        return proc.returncode == 0, out or err
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, str(exc)
+
+
+def spawn_background_summarizer(
+    transcript_path: str,
+    project_slug: str,
+    workspace: Path | None,
+    opts: dict[str, Any],
+) -> bool:
+    mode = str(opts.get("localSummarizer") or "off").strip().lower()
+    if mode == "off" or not transcript_path or not project_slug:
+        return False
+    tpath = Path(transcript_path)
+    if not tpath.is_file():
+        return False
+    if not is_loopback_ollama_host(os.environ.get("OLLAMA_HOST", "")):
+        return False
+    if not shutil.which("ollama"):
+        return False
+
+    lock_path = resolve_state_dir() / f"summarize_{sanitize_id(project_slug)}.lock"
+    now = time.time()
+    try:
+        if lock_path.is_file() and (now - lock_path.stat().st_mtime) < 60.0:
+            return False
+        lock_path.write_text(f"{os.getpid()} {int(now)}\n", encoding="utf-8")
+    except OSError:
+        return False
+
+    cmd = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "summarize-transcript",
+        "--transcript",
+        str(tpath),
+        "--project",
+        project_slug,
+    ]
+    if workspace is not None:
+        cmd.extend(["--workspace", str(workspace)])
+    model = str(opts.get("localLlmModel") or "").strip()
+    if model and LOCAL_MODEL_NAME_RE.match(model):
+        cmd.extend(["--model", model])
+
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if os.name == "nt":
+        detached = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+        new_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        popen_kwargs["creationflags"] = detached | new_group
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    try:
+        subprocess.Popen(cmd, **popen_kwargs)
+        return True
+    except OSError:
+        return False
+
+
+def run_summarize_transcript(
+    transcript_path: Path,
+    project_slug: str,
+    configured_model: str = "",
+    db_path: Path | None = None,
+    binary_override: str | None = None,
+    llm_runner: Any | None = None,
+    dry_run: bool = False,
+) -> tuple[bool, list[dict[str, Any]], str]:
+    excerpt = extract_sanitized_transcript_excerpt(transcript_path)
+    if not excerpt:
+        return True, [], "empty transcript excerpt"
+
+    prompt = (
+        "Extract at most 3 concise reusable engineering memories from this coding session transcript.\n"
+        "Return ONLY valid JSON: {\"memories\":[{\"category\":\"checkpoint|decision|gotcha\",\"fact\":\"<=220 chars\"}]}.\n"
+        "Rules: max 1 checkpoint (current state & next step), max 2 genuinely reusable decisions/gotchas, "
+        "NEVER include secrets, tokens, or trivial tool logs. Return {\"memories\":[]} if nothing worth keeping.\n\n"
+        f"PROJECT: {project_slug}\nTRANSCRIPT:\n{excerpt}\n"
+    )
+
+    if llm_runner is not None:
+        raw_out = str(llm_runner(prompt) or "")
+    else:
+        if not is_loopback_ollama_host(os.environ.get("OLLAMA_HOST", "")):
+            return False, [], "blocked non-loopback OLLAMA_HOST"
+        ollama_bin = shutil.which("ollama")
+        if not ollama_bin:
+            return False, [], "ollama not found"
+        model = resolve_ollama_model(configured_model, ollama_bin)
+        if not model:
+            return False, [], "no lightweight local model found"
+        env = os.environ.copy()
+        env["OLLAMA_NOHISTORY"] = "1"
+        try:
+            proc = subprocess.run(
+                [ollama_bin, "run", model],
+                input=prompt.encode("utf-8"),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                timeout=35,
+                check=False,
+            )
+            if proc.returncode != 0:
+                return False, [], proc.stderr.decode("utf-8", "replace").strip()[:200]
+            raw_out = proc.stdout.decode("utf-8", "replace")
+        except (OSError, subprocess.SubprocessError) as exc:
+            return False, [], str(exc)
+
+    items = parse_summarizer_json(raw_out)
+    if dry_run or not items:
+        return True, items, "dry-run" if dry_run else "no memories extracted"
+
+    ok, msg = persist_memories_via_cli(
+        items=items,
+        project_slug=project_slug,
+        db_path=db_path or resolve_knowledge_db_path(),
+        binary_override=binary_override,
+    )
+    return ok, items, msg
+
+
+def handle_session_start(payload: dict[str, Any], harness: str) -> dict[str, Any]:
+    # context-mode#1355: avoid duplicating injected state when resuming an existing session.
+    source = str(payload.get("source") or "").strip().lower()
+    if source == "resume":
+        return {}
+
+    is_compact = source == "compact"
+    trigger = source or "startup"
+    return compose_session_recovery_response(
+        payload=payload,
+        harness=harness,
+        event_name="SessionStart",
+        is_compact=is_compact,
+        trigger=trigger,
+    )
+
+
+def handle_pre_compact(payload: dict[str, Any], harness: str) -> dict[str, Any]:
+    workspace = resolve_workspace(payload)
+    _, ledger = load_ledger(workspace)
+    opts = load_effective_options(ledger)
+
+    conv_id = get_session_id(payload) or "default"
+    state = load_state(conv_id)
+    state["pendingCompact"] = True
+    state["compactSnapshot"] = {
+        "recentEdits": list(state.get("recentEdits") or [])[:8],
+        "openErrors": dict(state.get("openErrors") or {}),
+        "dirtySinceLastVerify": bool(state.get("dirtySinceLastVerify")),
+        "lastVerifiedCommand": str(state.get("lastVerifiedCommand") or ""),
+    }
+    state["updatedAt"] = utc_now_iso()
+    save_state(conv_id, state)
+
+    transcript_path = str(payload.get("transcript_path") or "").strip()
+    if transcript_path and str(opts.get("localSummarizer") or "off") != "off":
+        project_slug = resolve_project_slug(workspace)
+        spawn_background_summarizer(transcript_path, project_slug, workspace, opts)
+    return {}
+
+
+def handle_session_end(payload: dict[str, Any], harness: str) -> dict[str, Any]:
+    workspace = resolve_workspace(payload)
+    _, ledger = load_ledger(workspace)
+    opts = load_effective_options(ledger)
+
+    transcript_path = str(payload.get("transcript_path") or "").strip()
+    if transcript_path and str(opts.get("localSummarizer") or "off") != "off":
+        project_slug = resolve_project_slug(workspace)
+        spawn_background_summarizer(transcript_path, project_slug, workspace, opts)
+    return {}
+
+
 def handle_pre_compress(payload: dict[str, Any]) -> dict[str, Any]:
     workspace = resolve_workspace(payload)
     _, ledger = load_ledger(workspace)
-    if not ledger or ledger.get("status") != "active":
+    opts = load_effective_options(ledger)
+    goal_active = bool(ledger and ledger.get("status") == "active")
+    if not goal_active and (workspace is None or str(opts.get("sessionContextMode", "always")) == "off"):
         return {}
 
     conv_id = get_session_id(payload) or "default"
@@ -747,22 +1653,13 @@ def handle_before_agent(payload: dict[str, Any]) -> dict[str, Any]:
     if not state.get("pendingCompact"):
         return {}
 
-    state["pendingCompact"] = False
-    state["updatedAt"] = utc_now_iso()
-    save_state(conv_id, state)
-
-    workspace = resolve_workspace(payload)
-    _, ledger = load_ledger(workspace)
-    if not ledger or ledger.get("status") != "active":
-        return {}
-
-    block = build_compaction_state_block(ledger, state)
-    return {
-        "hookSpecificOutput": {
-            "hookEventName": "BeforeAgent",
-            "additionalContext": block,
-        }
-    }
+    return compose_session_recovery_response(
+        payload=payload,
+        harness="gemini",
+        event_name="BeforeAgent",
+        is_compact=True,
+        trigger="compact",
+    )
 
 
 def resolve_knowledge_db_path() -> Path:
@@ -798,7 +1695,7 @@ def lookup_file_context_hint(target_path: str, max_bytes: int = 300) -> str | No
         now_iso = utc_now_iso()
         cur.execute(
             """
-            SELECT category, fact, related_files
+            SELECT id, category, fact, related_files
             FROM agent_memories
             WHERE valid_to IS NULL
               AND category IN ('gotcha', 'decision')
@@ -824,12 +1721,12 @@ def lookup_file_context_hint(target_path: str, max_bytes: int = 300) -> str | No
         return None
 
     matched: list[str] = []
-    for category, raw_fact, raw_files in rows:
+    for mem_id, category, raw_fact, raw_files in rows:
         files_norm = str(raw_files or "").replace("\\", "/").lower()
         parts = [p.strip() for p in re.split(r"[,;\n\r]+", files_norm) if p.strip()]
         if not any(p.endswith("/" + basename) or p == basename for p in parts):
             continue
-        safe_fact = " ".join(redact_text_for_state(str(raw_fact or "")).split())
+        safe_fact = sanitize_memory_fact_for_read(str(mem_id or ""), str(raw_fact or ""))
         if not safe_fact:
             continue
         matched.append(f"[{category}] {safe_fact[:110]}")
@@ -1005,7 +1902,7 @@ def handle_pre_tool_use(payload: dict[str, Any], harness: str) -> dict[str, Any]
                     ),
                 )
 
-        if goal_active:
+        if write_paths:
             state = load_state(conv_id)
             state_changed = False
             if not state.get("dirtySinceLastVerify"):
@@ -1346,6 +2243,10 @@ def parse_option_assignment(expr: str) -> tuple[str, Any]:
         if val < 0:
             raise ValueError(f"Option '{key}' must be >= 0 (0 disables).")
         return key, val
+    if kind == "str":
+        if not LOCAL_MODEL_NAME_RE.match(raw_val):
+            raise ValueError(f"Invalid value '{raw_val}' for '{key}'. Allowed characters: A-Za-z0-9._:/- (max 80).")
+        return key, raw_val
     raise ValueError(f"Unsupported option kind '{kind}'")
 
 
@@ -1384,6 +2285,10 @@ def run_hook_mode() -> int:
     try:
         if event == "SessionStart":
             response = handle_session_start(payload, harness)
+        elif event == "PreCompact":
+            response = handle_pre_compact(payload, harness)
+        elif event == "SessionEnd":
+            response = handle_session_end(payload, harness)
         elif event == "PreCompress":
             response = handle_pre_compress(payload)
         elif event == "BeforeAgent":
@@ -1446,7 +2351,29 @@ def run_cli_mode(argv: list[str]) -> int:
     p_cfg.add_argument("--set", nargs="+", dest="assignments", default=None)
     p_cfg.add_argument("--reset", action="store_true")
 
+    p_sum = sub.add_parser("summarize-transcript", help="Run opt-in local Ollama transcript summarizer")
+    p_sum.add_argument("--transcript", required=True)
+    p_sum.add_argument("--project", required=True)
+    p_sum.add_argument("--workspace", default="")
+    p_sum.add_argument("--model", default="")
+    p_sum.add_argument("--db", default="")
+    p_sum.add_argument("--binary", default="")
+    p_sum.add_argument("--dry-run", action="store_true")
+
     ns = parser.parse_args(argv)
+
+    if ns.command == "summarize-transcript":
+        ok, items, msg = run_summarize_transcript(
+            transcript_path=Path(ns.transcript),
+            project_slug=slugify_project(ns.project) or "global",
+            configured_model=ns.model,
+            db_path=Path(ns.db) if ns.db else None,
+            binary_override=ns.binary or None,
+            dry_run=bool(ns.dry_run),
+        )
+        out_payload = {"ok": ok, "count": len(items), "items": items, "message": msg}
+        sys.stdout.buffer.write((json.dumps(out_payload, ensure_ascii=False) + "\n").encode("utf-8"))
+        return 0 if ok else 1
 
     if ns.command == "config":
         if ns.reset:
@@ -1594,7 +2521,7 @@ def run_cli_mode(argv: list[str]) -> int:
 
 
 def main() -> int:
-    if len(sys.argv) > 1 and sys.argv[1] in ("init", "pass-slice", "status", "cancel", "config"):
+    if len(sys.argv) > 1 and sys.argv[1] in ("init", "pass-slice", "status", "cancel", "config", "summarize-transcript"):
         return run_cli_mode(sys.argv[1:])
     return run_hook_mode()
 

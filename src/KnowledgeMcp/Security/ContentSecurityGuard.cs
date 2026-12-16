@@ -48,6 +48,8 @@ public static partial class ContentSecurityGuard
 
         // Remove recursive injected harness/context and ephemeral agent blocks completely.
         var cleaned = SoloGoalStateTagRegex().Replace(text, string.Empty);
+        cleaned = KnowledgeSessionContextTagRegex().Replace(cleaned, string.Empty);
+        cleaned = UnclosedKnowledgeSessionContextTagRegex().Replace(cleaned, string.Empty);
         cleaned = ClaudeMemContextTagRegex().Replace(cleaned, string.Empty);
         cleaned = PersistedOutputTagRegex().Replace(cleaned, string.Empty);
         cleaned = UnclosedPersistedOutputTagRegex().Replace(cleaned, string.Empty);
@@ -271,6 +273,12 @@ public static partial class ContentSecurityGuard
 
     [GeneratedRegex(@"<solo_goal_state\b[^>]*>[\s\S]*?</solo_goal_state>", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex SoloGoalStateTagRegex();
+
+    [GeneratedRegex(@"<knowledge_session_context\b[^>]*>[\s\S]*?</knowledge_session_context>", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex KnowledgeSessionContextTagRegex();
+
+    [GeneratedRegex(@"<knowledge_session_context\b[^>]*>[\s\S]*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex UnclosedKnowledgeSessionContextTagRegex();
 
     [GeneratedRegex(@"<claude-mem-context\b[^>]*>[\s\S]*?</claude-mem-context>", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex ClaudeMemContextTagRegex();
