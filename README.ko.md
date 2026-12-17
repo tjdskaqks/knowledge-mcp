@@ -53,8 +53,11 @@ irm https://raw.githubusercontent.com/tjdskaqks/knowledge-mcp/master/scripts/ins
 ~/.knowledge-mcp/KnowledgeMcp doctor --json
 ~/.knowledge-mcp/KnowledgeMcp doctor --fix --vacuum
 
-# SHA-256 증분 마크다운 볼트 임포트 (미변경 파일 임베딩 생략, --prune / --force 지원)
-~/.knowledge-mcp/KnowledgeMcp import-notes ./docs --prune
+# 멀티모달 문서 증분 임포트 (온디바이스 LLM 없이도 PDF·Excel·CSV·Word·PPT·SVG·스캔 PDF·이미지 OS OCR 완동작)
+~/.knowledge-mcp/KnowledgeMcp import ./docs --prune
+~/.knowledge-mcp/KnowledgeMcp import ./docs --ocr      # 온디바이스 LLM 없이 내장 OS OCR (WinRT/Apple Vision/Tesseract, ~0.5초)
+~/.knowledge-mcp/KnowledgeMcp import ./docs --vision   # 로컬 Ollama (qwen3.5:4b) 비전 요약+OCR (미설치 시 자동 OS OCR 폴백)
+~/.knowledge-mcp/KnowledgeMcp import ./pricing.xlsx    # 단일 파일 즉시 인덱싱
 ```
 </details>
 
@@ -80,6 +83,24 @@ irm https://raw.githubusercontent.com/tjdskaqks/knowledge-mcp/master/scripts/ins
   - **12종 시크릿 + BiDi·프롬프트 인젝션 방어:** `fact`·`title`·`body_md`·`tags` 전 경로에서 12종 시크릿(실제 값 비노출), BiDi 스푸핑(`\u200E`/`\u200F`/`\u2060` 포함), 프롬프트 인젝션을 쓰기 시 차단하고, 기존·이웃 벡터(`SimilarExisting`) 변조 행은 읽기 시 `[BLOCKED: ...]`로 무력화하며 Unix DB 권한을 `0600`으로 잠급니다.
 - **4. 증거 기반 4-에이전트 자율 `/goal` 하네스 + 옵트인 온디바이스 LLM 자동 요약 (`₩0`)**
   - 번들 `plugins/solo-goal-harness`가 **Antigravity · Claude Code · Gemini CLI · Codex CLI**에서 파괴적 명령, 12종 시크릿 유출(`apply_patch` 삭제 라인 오탐 방지), 셸 테스트 우회(`--no-verify`, `-DskipTests` 등), 악성 `verifyCommand`를 차단하며, 프로젝트 스코프 `PreToolUse(Read)` 파일 힌트(`<= 300 B`)를 제공합니다.
+- **5. 로컬 멀티모달 문서 인덱싱 (`v2.7.0` · 온디바이스 LLM 없이도 PDF · Excel · Office · CSV · SVG · 스캔 PDF · 이미지 OS OCR 지원)**
+  - `KnowledgeMcp import <파일-또는-폴더>` 한 줄로 `.md`·`.txt`·`.pdf`(스캔 PDF 자동 OCR 포함)·`.xlsx`·`.csv`/`.tsv`·`.docx`·`.pptx`·`.svg`와 이미지(`.png`/`.jpg`/`.webp`/`.gif`/`.bmp`)를 구조화된 마크다운(`## Page N`, `## Sheet: <이름>`, `## Slide N`, `## Extracted Text`)으로 정규화해 저장합니다.
+  - **온디바이스 LLM(Ollama) 없어도 완벽 동작:** 텍스트 문서·엑셀·PDF는 LLM 없이 순수 코드로 파싱되며, 이미지·스캔 PDF는 **`--ocr`**(또는 `--vision` 미설치 시 자동 폴백)으로 **Windows 내장 `Windows.Media.Ocr`(~0.5초) · macOS 내장 Apple Vision · Linux `tesseract` CLI**를 통해 `₩0` 오프라인 OCR을 수행합니다. Ollama(`qwen3.5:4b`)가 설치된 PC에서는 `--vision`으로 다이어그램·UI 의미 요약까지 확장할 수 있습니다.
+  - **MCP 툴 9개 고정 · 스키마 v2 유지 · SQLite 바이너리 BLOB 0개**: 저장 직후 `search_tech_radar`·`get_item(section="Sheet: Pricing" | "Page 2", query="...")`로 대용량 PDF/엑셀의 필요한 시트·페이지·문단만 토큰을 80%+ 절감하며 조회할 수 있고, XXE·ZIP-폭탄·경로 탈출·시크릿·이미지 프롬프트 인젝션 방어가 자동 적용됩니다.
+
+---
+
+## 로컬 멀티모달 문서 지원 매트릭스 (`v2.7.0`)
+
+| 포맷 | 추출 방식 (온디바이스 LLM 필요 여부) | 추가 의존성 | 생성 구조 (`get_item(section)` 지원) | 보안·성능 가드 |
+| :--- | :--- | :---: | :--- | :--- |
+| **Markdown / Text** (`.md`, `.txt`) | 네이티브 UTF-8 (**LLM 불필요**) | 0 (BCL) | 원문 헤딩·프론트매터·`[[wikilinks]]` | `<private>` + 12종 시크릿 + BiDi 제거 |
+| **Excel** (`.xlsx`) | 순수 BCL OOXML ZIP+XML (**LLM 불필요**) | 0 (BCL) | `## Sheet: <이름>` + 마크다운 표 (날짜·희소 열 지원) | XXE 차단 · ZIP-폭탄 바이트 제한 · 시트/행 상한 |
+| **CSV / TSV** (`.csv`, `.tsv`) | RFC 4180 파서 (**LLM 불필요**) | 0 (BCL) | `## Table Data` + 마크다운 표 | 따옴표/줄바꿈/파이프 이스케이프 · 500행 상한 |
+| **Word / PPT** (`.docx`, `.pptx`) | 순수 BCL OOXML ZIP+XML (**LLM 불필요**) | 0 (BCL) | 헤딩/표/목록 · `## Slide N` + `### Speaker Notes` | XXE 차단 · ZIP-폭탄/경로 탈출 차단 |
+| **PDF / 스캔 PDF** (`.pdf`) | `PdfPig` + 스캔 페이지 자동 OS OCR (**LLM 불필요**) | 순수 관리형 1개 | `## Page N` (읽기 순서 유지, 스캔 PDF 최대 20p 자동 OCR) | AcroForm 미호출 · 200p/50 MB/480 KB 상한 · 암호화 안전 스킵 |
+| **SVG** (`.svg`) | 순수 BCL `XmlReader` (**LLM 불필요**) | 0 (BCL) | `## SVG Metadata` · `## SVG Text Content` | `DtdProcessing.Prohibit` XXE 차단 |
+| **래스터 이미지** (`.png`/`.jpg`/`.webp`/`.gif`/`.bmp`) | `--ocr` OS 내장 OCR(WinRT/Apple Vision/Tesseract, **LLM 불필요**, ~0.5초) · 선택 `--vision` (로컬 Ollama, 미설치 시 OS OCR 자동 폴백) | 0 (OS 내장/CLI) | `## Image Metadata` + `## Extracted Text` / `## Visual Analysis` | 환경변수/`ArgumentList` 명령 인젝션 차단 · 비루프백 `OLLAMA_HOST` 차단 · OCR 시크릿/프롬프트 인젝션 무력화 · 변경 없으면 재실행 0회 |
 
 ---
 
@@ -349,7 +370,8 @@ KnowledgeMcp setup [--profile auto|fts5|e5-small] [--skip-model] [--force-model]
 KnowledgeMcp doctor [--db <path>] [--json] [--fix] [--vacuum] [--ram-mb <MB>]
 KnowledgeMcp serve [--db <path>]
 KnowledgeMcp collect [--db <path>]
-KnowledgeMcp import-notes <dir> [--prune] [--force] [--db <path>]
+KnowledgeMcp import <file-or-dir> [--ocr] [--vision] [--vision-model <name>] [--include-images] [--md-only] [--prune] [--force] [--no-embed] [--db <path>]
+KnowledgeMcp import-notes <file-or-dir> [--ocr] [--vision] [--vision-model <name>] [--include-images] [--md-only] [--prune] [--force] [--no-embed] [--db <path>]
 KnowledgeMcp export-notes <out-dir> [--notes-only] [--db <path>]
 KnowledgeMcp embed [--db <path>] [--reindex]
 KnowledgeMcp remember [--category <cat>] [--project <slug>] [--slot <slot>] [--ttl-days <N>] [--related-files <csv>] [--fact <text> | --stdin] [--batch-json] [--no-embed] [--db <path>]
@@ -366,10 +388,15 @@ dotnet run -c Release --project bench/KnowledgeMcp.Bench -- --docs 1000 --memori
 </details>
 
 <details>
-<summary>변경 이력 (<code>v2.6.0</code> → <code>v1.0.0</code>) 및 포지셔닝 문서</summary>
+<summary>변경 이력 (<code>v2.7.0</code> → <code>v1.0.0</code>) 및 포지셔닝 문서</summary>
 
 - 제품 포지셔닝 SSOT: [`.agents/product-marketing.md`](.agents/product-marketing.md)
 - 보안 정책 및 위협 모델: [`SECURITY.md`](SECURITY.md)
+
+### [`v2.7.0`](https://github.com/tjdskaqks/knowledge-mcp/releases/tag/v2.7.0) — 로컬 멀티모달 문서 인덱싱 & 제로-LLM OS OCR (PDF · 스캔 PDF · Excel `.xlsx` · CSV/TSV · Word · PPT · SVG · 이미지, `146/146` 테스트)
+- **마크다운 정규화 멀티모달 인제션 (`src/KnowledgeMcp/Ingestion/`, 툴 9개·스키마 v2 유지)**: `KnowledgeMcp import <파일-또는-폴더>`(기존 `import-notes` 완전 호환)로 `.md`·`.txt`·`.pdf`(`PdfPig` Apache-2.0, `CVE-2026-135173` 패치 포함 + 스캔 PDF 내장 이미지 자동 OS OCR)·`.xlsx`(순수 BCL OOXML, 날짜 직렬값·희소 열·다중 시트)·`.csv`/`.tsv`(RFC 4180)·`.docx`·`.pptx`(숫자 정렬 슬라이드+발표자 노트)·`.svg`·래스터 이미지를 구조화 마크다운으로 인덱싱합니다.
+- **온디바이스 LLM 없어도 동작하는 3-OS 제로-LLM OCR (`LocalOcrEngine.cs`)**: `--ocr`(또는 Ollama 미설치 시 `--vision`/단일 이미지 자동 폴백)으로 Windows 내장 `Windows.Media.Ocr`(~0.5초)·macOS 내장 Apple Vision(`osascript` JXA)·Linux `tesseract` CLI를 `₩0` 오프라인 실행하고 `doctor`에 `Local OCR : READY` 상태를 표시합니다.
+- **보안·성능 가드**: XXE(`DtdProcessing.Prohibit`, `XmlResolver=null`), 실제 읽기 바이트 기반 ZIP-폭탄 차단, OOXML 관계 경로 탈출 차단, MCP LFI 방지를 위한 CLI 전용 파일 읽기, 환경변수(`KMCP_OCR_IMAGE`)/`ArgumentList` 명령 인젝션 방지, 비루프백 `OLLAMA_HOST` Fail-Closed, Vision/OCR 출력 12종 시크릿 마스킹 + 프롬프트 인젝션 라인 무력화, `source_url`+`published_at` 기반 O(1) 사전 스킵, ID 충돌 방지(`note:spec`, `note:spec-pdf`, `note:spec-xlsx`) (**146/146 자동화 테스트**: `.NET` 107 + `Python` 39).
 
 ### [`v2.6.0`](https://github.com/tjdskaqks/knowledge-mcp/releases/tag/v2.6.0) — 9개 MCP 툴 전수 감사·중복 제거, 테이블 분리 캐시/SIMD, Qwen 3.5 온디바이스 요약 (`132/132` 테스트)
 - **온디바이스 LLM 요약 업그레이드 (`HardwareProbe.cs`, `goal_guard.py`)**: 2026 경량 모델 우선순위(`qwen3.5:4b` → `qwen3.5:2b` → `qwen2.5:3b` 등) 적용, 임베딩 전용 모델(`nomic-embed-text`, `bge-m3`, `qwen3-embedding`) 자동 제외, `ollama run --think=false` 자동 전달 + `<think>...</think>` 사전 스트립, Windows `%LOCALAPPDATA%\Programs\Ollama\ollama.exe` 폴백 및 Windows `cp949` UTF-8 `stdin` 깨짐 수정(`Program.cs` `StreamReader(UTF-8)` + `ensure_ascii=True`), `config --set` 다중 지정(`action="extend"`) 수정. `i7-1360P` 노트북 CPU 실측 **웜 `9.8초` / 콜드 `21.2초`**.

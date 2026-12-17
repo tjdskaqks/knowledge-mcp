@@ -6,6 +6,7 @@ using KnowledgeMcp;
 using KnowledgeMcp.Cli;
 using KnowledgeMcp.Collectors;
 using KnowledgeMcp.Embeddings;
+using KnowledgeMcp.Ingestion;
 using KnowledgeMcp.Mcp;
 using KnowledgeMcp.Memory;
 using KnowledgeMcp.Serialization;
@@ -28,7 +29,7 @@ return parsed.Command switch
 {
     "serve" => await RunServeAsync(parsed.DbPath),
     "collect" => await RunCollectAsync(parsed.DbPath),
-    "import-notes" => await RunImportNotesAsync(parsed.DbPath, parsed.TargetDirectory, parsed.Prune, parsed.Force),
+    "import" or "import-notes" => await RunImportAsync(parsed),
     "export-notes" => await RunExportNotesAsync(parsed.DbPath, parsed.TargetDirectory, !parsed.NotesOnly),
     "embed" => await RunEmbedAsync(parsed.DbPath, parsed.Reindex),
     "remember" => await RunRememberCliAsync(parsed),
@@ -165,72 +166,113 @@ static async Task<int> RunCollectAsync(string dbPath)
     return succeededSources > 0 ? 0 : 1;
 }
 
-static async Task<int> RunImportNotesAsync(string dbPath, string? targetDirectory, bool prune, bool force)
+static async Task<int> RunImportAsync(ParsedCli parsed)
 {
     Console.OutputEncoding = Encoding.UTF8;
-    if (string.IsNullOrWhiteSpace(targetDirectory))
+    var targetPath = parsed.TargetDirectory;
+    if (string.IsNullOrWhiteSpace(targetPath))
     {
-        Console.Error.WriteLine("Missing directory path. Usage: KnowledgeMcp import-notes <dir> [--prune] [--force] [--db <path>]");
+        Console.Error.WriteLine("Missing file or directory path. Usage: KnowledgeMcp import <file-or-dir> [--ocr] [--vision] [--vision-model <name>] [--include-images] [--md-only] [--prune] [--force] [--no-embed] [--db <path>]");
         return 1;
     }
 
-    using var db = KnowledgeDb.Initialize(dbPath);
+    var fullTarget = Path.GetFullPath(targetPath);
+    var isDirectory = Directory.Exists(fullTarget);
+    if (!isDirectory && !File.Exists(fullTarget))
+    {
+        Console.Error.WriteLine($"Path not found: {targetPath}");
+        return 1;
+    }
+
+    using var db = KnowledgeDb.Initialize(parsed.DbPath);
     var repository = new KnowledgeRepository(db);
 
-    var notes = await MarkdownNoteImporter.ImportDirectoryAsync(targetDirectory);
-    var existingHashes = force ? [] : await repository.GetContentHashesAsync();
+    var existingNotes = parsed.Force ? null : await repository.GetNoteSourceMetadataAsync();
+    var existingHashes = parsed.Force ? [] : await repository.GetContentHashesAsync();
 
-    var changedNotes = new List<KnowledgeDocument>(notes.Count);
-    var skippedUnchanged = 0;
-    var diskIds = new HashSet<string>(StringComparer.Ordinal);
+    var imageMode = parsed.Vision
+        ? ImageImportMode.Vision
+        : parsed.Ocr
+            ? ImageImportMode.Ocr
+            : parsed.IncludeImages
+                ? ImageImportMode.MetadataOnly
+                : ImageImportMode.Skip;
 
-    foreach (var note in notes)
+    var importResult = await DocumentImporter.ImportPathAsync(
+        fullTarget,
+        new DocumentImportOptions(
+            MarkdownOnly: parsed.MarkdownOnly,
+            ImageMode: imageMode,
+            VisionModel: parsed.VisionModel,
+            Force: parsed.Force,
+            ExistingNotes: existingNotes));
+
+    var changedDocs = new List<KnowledgeDocument>(importResult.Documents.Count);
+    var skippedUnchanged = importResult.SkippedUnchangedPreCheck;
+
+    foreach (var doc in importResult.Documents)
     {
-        diskIds.Add(note.Id);
-        var hash = TextFormatting.ComputeContentHash(note.Title, note.Tags, note.BodyMd);
-        if (!force && existingHashes.TryGetValue(note.Id, out var prevHash) && string.Equals(prevHash, hash, StringComparison.Ordinal))
+        var hash = TextFormatting.ComputeContentHash(doc.Title, doc.Tags, doc.BodyMd);
+        if (!parsed.Force && existingHashes.TryGetValue(doc.Id, out var prevHash) && string.Equals(prevHash, hash, StringComparison.Ordinal))
         {
             skippedUnchanged++;
             continue;
         }
 
-        changedNotes.Add(note);
+        changedDocs.Add(doc);
     }
 
-    if (changedNotes.Count > 0)
+    if (changedDocs.Count > 0)
     {
-        await repository.UpsertBatchAsync(changedNotes);
-        await EmbedBatchAsync(
-            db,
-            changedNotes,
-            static d => d.Id,
-            LocalOnnxEmbeddingProvider.BuildDocumentEmbeddingText,
-            (batch, ct) => repository.UpsertVectorBatchAsync(batch, ct));
+        await repository.UpsertBatchAsync(changedDocs);
+        if (!parsed.NoEmbed)
+        {
+            await EmbedBatchAsync(
+                db,
+                changedDocs,
+                static d => d.Id,
+                LocalOnnxEmbeddingProvider.BuildDocumentEmbeddingText,
+                (batch, ct) => repository.UpsertVectorBatchAsync(batch, ct));
+        }
     }
 
     var pruned = 0;
-    if (prune)
+    if (parsed.Prune)
     {
-        var fullRoot = Path.GetFullPath(targetDirectory);
-        var rootUriPrefix = new Uri(fullRoot.EndsWith(Path.DirectorySeparatorChar) ? fullRoot : fullRoot + Path.DirectorySeparatorChar).AbsoluteUri;
-        var allNotes = await repository.GetAllNotesAsync();
-        var toDelete = allNotes
-            .Where(n => !string.IsNullOrEmpty(n.SourceUrl)
-                && n.SourceUrl.StartsWith(rootUriPrefix, StringComparison.OrdinalIgnoreCase)
-                && !diskIds.Contains(n.Id))
-            .Select(static n => n.Id)
-            .ToArray();
-
-        if (toDelete.Length > 0)
+        if (!isDirectory)
         {
-            pruned = await repository.DeleteDocumentsByIdsAsync(toDelete);
+            Console.Error.WriteLine("[Import] Ignoring --prune because target is a single file.");
+        }
+        else
+        {
+            var rootUriPrefix = new Uri(fullTarget.EndsWith(Path.DirectorySeparatorChar) ? fullTarget : fullTarget + Path.DirectorySeparatorChar).AbsoluteUri;
+            var allNotes = await repository.GetAllNotesAsync();
+            var toDelete = allNotes
+                .Where(n => !string.IsNullOrEmpty(n.SourceUrl)
+                    && n.SourceUrl.StartsWith(rootUriPrefix, StringComparison.OrdinalIgnoreCase)
+                    && !importResult.ActiveDiskIds.Contains(n.Id))
+                .Select(static n => n.Id)
+                .ToArray();
+
+            if (toDelete.Length > 0)
+            {
+                pruned = await repository.DeleteDocumentsByIdsAsync(toDelete);
+            }
         }
     }
 
     var totalCount = await repository.CountAsync();
     var vecCount = await repository.VectorCountAsync();
-    Console.WriteLine($"[Import Notes] imported={changedNotes.Count}, skipped_unchanged={skippedUnchanged}, pruned={pruned}, db_total={totalCount}, vectors={vecCount}, dir={Path.GetFullPath(targetDirectory)}, db={db.DbPath}");
-    return 0;
+    var imgHint = importResult.SkippedImages > 0
+        ? $", skipped_images={importResult.SkippedImages} (pass --ocr for built-in OS OCR, --vision for local Ollama vision, or --include-images for metadata)"
+        : string.Empty;
+    var visionInfo = importResult.VisionIndexed > 0 ? $", vision={importResult.VisionIndexed}" : string.Empty;
+    var ocrInfo = importResult.OcrIndexed > 0 ? $", ocr={importResult.OcrIndexed}" : string.Empty;
+    var unsupportedInfo = importResult.SkippedUnsupported > 0 ? $", skipped_unsupported={importResult.SkippedUnsupported}" : string.Empty;
+    var failedInfo = importResult.FailedFiles > 0 ? $", failed={importResult.FailedFiles}" : string.Empty;
+
+    Console.WriteLine($"[Import] imported={changedDocs.Count}, skipped_unchanged={skippedUnchanged}{visionInfo}{ocrInfo}{imgHint}{unsupportedInfo}{failedInfo}, pruned={pruned}, db_total={totalCount}, vectors={vecCount}, target={fullTarget}, db={db.DbPath}");
+    return !isDirectory && importResult.FailedFiles > 0 && changedDocs.Count == 0 ? 1 : 0;
 }
 
 static async Task<int> RunExportNotesAsync(string dbPath, string? targetDirectory, bool includeMemories)
@@ -506,7 +548,8 @@ static void PrintUsage()
           KnowledgeMcp setup [--db <path>] [--profile auto|fts5|e5-small] [--skip-model] [--force-model] [--no-plugin] [--clients detected|all|none|antigravity,claude,codex,gemini] [--dry-run] [--ram-mb <MB>]
           KnowledgeMcp doctor [--db <path>] [--json] [--fix] [--vacuum] [--ram-mb <MB>]
           KnowledgeMcp collect [--db <path>]
-          KnowledgeMcp import-notes <dir> [--prune] [--force] [--db <path>]
+          KnowledgeMcp import <file-or-dir> [--ocr] [--vision] [--vision-model <name>] [--include-images] [--md-only] [--prune] [--force] [--no-embed] [--db <path>]
+          KnowledgeMcp import-notes <file-or-dir> [--ocr] [--vision] [--vision-model <name>] [--include-images] [--md-only] [--prune] [--force] [--no-embed] [--db <path>]
           KnowledgeMcp export-notes <out-dir> [--notes-only] [--db <path>]
           KnowledgeMcp embed [--db <path>] [--reindex]
           KnowledgeMcp remember [--category <cat>] [--project <slug>] [--slot <slot>] [--ttl-days <N>] [--related-files <csv>] [--fact <text> | --stdin] [--batch-json] [--no-embed] [--db <path>]
@@ -545,6 +588,11 @@ static ParsedCli ParseArguments(string[] cliArgs)
     var readStdin = false;
     var batchJson = false;
     var noEmbed = false;
+    var vision = false;
+    string? visionModel = null;
+    var ocr = false;
+    var includeImages = false;
+    var markdownOnly = false;
 
     for (var i = 0; i < cliArgs.Length; i++)
     {
@@ -595,6 +643,22 @@ static ParsedCli ParseArguments(string[] cliArgs)
                 break;
             case "--no-embed":
                 noEmbed = true;
+                break;
+            case "--vision":
+                vision = true;
+                break;
+            case "--ocr":
+                ocr = true;
+                break;
+            case "--include-images":
+                includeImages = true;
+                break;
+            case "--md-only":
+                markdownOnly = true;
+                break;
+            case "--vision-model" when i + 1 < cliArgs.Length:
+                visionModel = cliArgs[++i];
+                vision = true;
                 break;
             case "--category" when i + 1 < cliArgs.Length:
                 category = cliArgs[++i];
@@ -677,6 +741,11 @@ static ParsedCli ParseArguments(string[] cliArgs)
                 {
                     ttlDays = eqTtl;
                 }
+                else if (arg.StartsWith("--vision-model=", StringComparison.Ordinal))
+                {
+                    visionModel = arg["--vision-model=".Length..];
+                    vision = true;
+                }
                 else if (command is null)
                 {
                     command = arg.ToLowerInvariant();
@@ -711,7 +780,7 @@ static ParsedCli ParseArguments(string[] cliArgs)
             "knowledge.sqlite");
     }
 
-    return new ParsedCli(command, dbPath, targetDir, showHelp, reindex, skipModel, forceModel, noPlugin, dryRun, notesOnly, clients, jsonOutput, profile, ramMbOverride, fix, vacuum, prune, force, category, project, slot, relatedFiles, fact, ttlDays, readStdin, batchJson, noEmbed);
+    return new ParsedCli(command, dbPath, targetDir, showHelp, reindex, skipModel, forceModel, noPlugin, dryRun, notesOnly, clients, jsonOutput, profile, ramMbOverride, fix, vacuum, prune, force, category, project, slot, relatedFiles, fact, ttlDays, readStdin, batchJson, noEmbed, vision, visionModel, includeImages, markdownOnly, ocr);
 }
 
 internal sealed record ParsedCli(
@@ -741,4 +810,9 @@ internal sealed record ParsedCli(
     int? TtlDays = null,
     bool ReadStdin = false,
     bool BatchJson = false,
-    bool NoEmbed = false);
+    bool NoEmbed = false,
+    bool Vision = false,
+    string? VisionModel = null,
+    bool IncludeImages = false,
+    bool MarkdownOnly = false,
+    bool Ocr = false);

@@ -29,3 +29,7 @@ Always pass `related_files` as a comma-separated string of source paths (e.g., `
 - Never dump raw command output, stack traces, unverified speculation, or step-by-step chat transcripts into `remember`.
 - Never store secrets, API keys, tokens, invisible BiDi Unicode characters, or prompt-injection payloads — `KnowledgeMcp` v2.2+ enforces `ContentSecurityGuard` on writes (rejecting without echoing secrets) and neutralizes tampered legacy rows at read time (`[BLOCKED: ... — forget('<id>')]`).
 - Use `add_note(...)` (not `remember`) for long-form specs, ADRs, runbooks, or Markdown guides with `[[wikilinks]]`.
+
+## 4. Local Multimodal Docs (PDF, Excel, Office, CSV, SVG & Images)
+- To index local `.pdf` (including automatic scanned-PDF OCR), `.xlsx`, `.csv`/`.tsv`, `.docx`, `.pptx`, `.svg`, or `.txt` files into `knowledge_docs`, run `KnowledgeMcp import <file-or-dir>` (pass `--ocr` for zero-LLM built-in OS OCR ~0.5s on images, or `--vision` for local loopback Ollama summaries with automatic OS OCR fallback).
+- Retrieve targeted slices without dumping full files using `search_tech_radar` + `get_item(id, section="Sheet: ..." | "Page N" | "Slide N", query="...")`.

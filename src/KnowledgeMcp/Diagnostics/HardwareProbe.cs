@@ -56,6 +56,12 @@ public sealed record LocalLlmProbeReport(
     IReadOnlyList<string> InstalledModels,
     string? RecommendedModel,
     bool HostBlocked,
+    string StatusMessage,
+    bool VisionCapable = false);
+
+public sealed record LocalOcrProbeReport(
+    bool Available,
+    string? Engine,
     string StatusMessage);
 
 public static class HardwareProbe
@@ -338,6 +344,42 @@ public static class HardwareProbe
         "qwen3:0.6b"
     ];
 
+    private static readonly string[] PreferredVisionModels =
+    [
+        "qwen3.5:4b",
+        "qwen3.5:2b",
+        "gemma4:e2b",
+        "gemma3:4b",
+        "qwen2.5vl:3b",
+        "qwen2.5-vl:3b",
+        "llama3.2-vision",
+        "minicpm-v",
+        "llava",
+        "moondream",
+        "qwen3.5:9b",
+        "gemma4:e4b",
+        "qwen2.5vl:7b"
+    ];
+
+    private static readonly string[] KnownVisionModelPrefixes =
+    [
+        "qwen3.5",
+        "gemma4",
+        "gemma3:4b",
+        "gemma3:12b",
+        "gemma3:27b",
+        "gemma3n",
+        "qwen2.5vl",
+        "qwen2.5-vl",
+        "qwen3-vl",
+        "llama3.2-vision",
+        "minicpm-v",
+        "llava",
+        "moondream",
+        "granite3.2-vision",
+        "pixtral"
+    ];
+
     private static readonly string[] EmbeddingModelKeywords =
     [
         "embed",
@@ -364,6 +406,84 @@ public static class HardwareProbe
         }
 
         return false;
+    }
+
+    internal static bool IsKnownVisionModelName(string modelName)
+    {
+        if (IsEmbeddingOnlyModelName(modelName))
+        {
+            return false;
+        }
+
+        var trimmed = modelName.Trim();
+        foreach (var prefix in KnownVisionModelPrefixes)
+        {
+            if (string.Equals(trimmed, prefix, StringComparison.OrdinalIgnoreCase)
+                || trimmed.StartsWith(prefix + ":", StringComparison.OrdinalIgnoreCase)
+                || trimmed.StartsWith(prefix + "-", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    internal static string? SelectRecommendedVisionModel(
+        IReadOnlyList<(string Name, double SizeGb)> models,
+        long availableRamMb)
+    {
+        if (models.Count == 0)
+        {
+            return null;
+        }
+
+        var maxSizeGb = availableRamMb > 0 && availableRamMb < 4096 ? 3.5 : 8.5;
+
+        foreach (var preferred in PreferredVisionModels)
+        {
+            foreach (var (name, sizeGb) in models)
+            {
+                if (!IsKnownVisionModelName(name))
+                {
+                    continue;
+                }
+
+                if (sizeGb > 0 && sizeGb > maxSizeGb)
+                {
+                    continue;
+                }
+
+                if (string.Equals(name, preferred, StringComparison.OrdinalIgnoreCase)
+                    || name.StartsWith(preferred + ":", StringComparison.OrdinalIgnoreCase)
+                    || name.StartsWith(preferred + "-", StringComparison.OrdinalIgnoreCase))
+                {
+                    return name;
+                }
+            }
+        }
+
+        string? smallestName = null;
+        var smallestSize = double.MaxValue;
+        foreach (var (name, sizeGb) in models)
+        {
+            if (!IsKnownVisionModelName(name))
+            {
+                continue;
+            }
+
+            if (sizeGb > 0 && sizeGb <= maxSizeGb && sizeGb < smallestSize)
+            {
+                smallestSize = sizeGb;
+                smallestName = name;
+            }
+            else if (sizeGb <= 0 && smallestName is null)
+            {
+                smallestName = name;
+            }
+        }
+
+        return smallestName;
     }
 
     public static bool IsLoopbackOllamaHost(string? rawHost)
@@ -447,9 +567,12 @@ public static class HardwareProbe
             var parsed = ParseOllamaListOutput(listOutput);
             var names = parsed.Select(static m => m.Name).ToArray();
             var recommended = SelectRecommendedLocalModel(parsed, availableRamMb);
+            var visionModel = SelectRecommendedVisionModel(parsed, availableRamMb);
+            var visionCapable = (recommended is not null && IsKnownVisionModelName(recommended)) || visionModel is not null;
 
             if (recommended is not null)
             {
+                var visionTag = visionCapable ? " [vision]" : string.Empty;
                 return new LocalLlmProbeReport(
                     Detected: true,
                     Runtime: "ollama",
@@ -457,7 +580,8 @@ public static class HardwareProbe
                     InstalledModels: names,
                     RecommendedModel: recommended,
                     HostBlocked: false,
-                    StatusMessage: $"READY (ollama: {recommended} — enable via 'goal_guard.py config --set localSummarizer=ollama --set localLlmModel={recommended}')");
+                    StatusMessage: $"READY (ollama: {recommended}{visionTag} — enable via 'goal_guard.py config --set localSummarizer=ollama --set localLlmModel={recommended}')",
+                    VisionCapable: visionCapable);
             }
 
             return new LocalLlmProbeReport(
@@ -469,7 +593,8 @@ public static class HardwareProbe
                 HostBlocked: false,
                 StatusMessage: names.Length == 0
                     ? "INSTALLED (ollama found, no lightweight model pulled yet — run 'ollama pull qwen3.5:4b')"
-                    : $"INSTALLED (ollama found with {names.Length} model(s), none <= 4.5 GB chat-capable — run 'ollama pull qwen3.5:4b')");
+                    : $"INSTALLED (ollama found with {names.Length} model(s), none <= 4.5 GB chat-capable — run 'ollama pull qwen3.5:4b')",
+                VisionCapable: visionCapable);
         }
 
         return new LocalLlmProbeReport(
@@ -481,6 +606,9 @@ public static class HardwareProbe
             HostBlocked: false,
             StatusMessage: $"DETECTED ({runtime} at {exePath}; automatic hook summarization currently targets Ollama CLI)");
     }
+
+    internal static List<(string Name, double SizeGb)> ListOllamaModels(string ollamaExePath)
+        => ParseOllamaListOutput(RunLocalCliCommand(ollamaExePath, "list", timeoutMs: 2500));
 
     internal static List<(string Name, double SizeGb)> ParseOllamaListOutput(string? output)
     {
@@ -589,7 +717,89 @@ public static class HardwareProbe
         return smallestName;
     }
 
-    private static (string? Runtime, string? ExecutablePath) FindLocalLlmRuntime(string? pathEnvOverride)
+    internal static string? FindOllamaExecutablePath(string? pathEnvOverride = null)
+    {
+        var (runtime, exePath) = FindLocalLlmRuntime(pathEnvOverride);
+        return string.Equals(runtime, "ollama", StringComparison.OrdinalIgnoreCase) ? exePath : null;
+    }
+
+    internal static string? FindTesseractExecutablePath(string? pathEnvOverride = null)
+    {
+        var pathEnv = pathEnvOverride ?? Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+        var dirs = pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        string[] exts = OperatingSystem.IsWindows() ? [".exe", ".cmd", ".bat", ""] : [""];
+
+        foreach (var dir in dirs)
+        {
+            foreach (var ext in exts)
+            {
+                var full = Path.Combine(dir, "tesseract" + ext);
+                if (File.Exists(full))
+                {
+                    return full;
+                }
+            }
+        }
+
+        if (OperatingSystem.IsWindows() && pathEnvOverride is null)
+        {
+            var pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            if (!string.IsNullOrWhiteSpace(pf))
+            {
+                var cand = Path.Combine(pf, "Tesseract-OCR", "tesseract.exe");
+                if (File.Exists(cand))
+                {
+                    return cand;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    public static LocalOcrProbeReport DetectLocalOcr(string? pathEnvOverride = null)
+    {
+        if (pathEnvOverride is null)
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                var psPath = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
+                if (File.Exists(psPath))
+                {
+                    return new LocalOcrProbeReport(
+                        Available: true,
+                        Engine: "windows-ocr",
+                        StatusMessage: "READY (Windows.Media.Ocr built-in — zero LLM required)");
+                }
+            }
+            else if (OperatingSystem.IsMacOS())
+            {
+                if (File.Exists("/usr/bin/osascript"))
+                {
+                    return new LocalOcrProbeReport(
+                        Available: true,
+                        Engine: "macos-vision",
+                        StatusMessage: "READY (Apple Vision built-in via osascript — zero LLM required)");
+                }
+            }
+        }
+
+        var tesseractPath = FindTesseractExecutablePath(pathEnvOverride);
+        if (!string.IsNullOrWhiteSpace(tesseractPath))
+        {
+            return new LocalOcrProbeReport(
+                Available: true,
+                Engine: "tesseract",
+                StatusMessage: $"READY (tesseract at {tesseractPath} — zero LLM required)");
+        }
+
+        return new LocalOcrProbeReport(
+            Available: false,
+            Engine: null,
+            StatusMessage: "NOT FOUND (optional: install tesseract-ocr for offline image/scanned-PDF OCR)");
+    }
+
+    internal static (string? Runtime, string? ExecutablePath) FindLocalLlmRuntime(string? pathEnvOverride = null)
     {
         var pathEnv = pathEnvOverride ?? Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
         var dirs = pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);

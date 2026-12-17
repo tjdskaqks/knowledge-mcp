@@ -669,6 +669,30 @@ public sealed class KnowledgeRepository(KnowledgeDb db)
         return docs;
     }
 
+    public async Task<Dictionary<string, NoteSourceMetadata>> GetNoteSourceMetadataAsync(CancellationToken ct = default)
+    {
+        await using var connection = db.OpenConnection(loadVec: false);
+        await using var cmd = connection.CreateCommand();
+        cmd.CommandText = """
+            SELECT id, source_url, published_at, tags
+            FROM knowledge_docs
+            WHERE kind = 'note';
+            """;
+
+        var map = new Dictionary<string, NoteSourceMetadata>(StringComparer.Ordinal);
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            var id = reader.GetString(0);
+            var sourceUrl = reader.IsDBNull(1) ? null : reader.GetString(1);
+            var publishedAt = reader.GetString(2);
+            var tags = reader.GetString(3);
+            map[id] = new NoteSourceMetadata(sourceUrl, publishedAt, tags);
+        }
+
+        return map;
+    }
+
     public async Task<IReadOnlyList<KnowledgeSummary>> GetRecentAsync(
         string? kind = null,
         int sinceDays = 7,

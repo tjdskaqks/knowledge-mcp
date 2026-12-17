@@ -32,6 +32,7 @@ namespace KnowledgeMcp.Serialization;
 [JsonSerializable(typeof(DoctorReport))]
 [JsonSerializable(typeof(DoctorFixResult))]
 [JsonSerializable(typeof(LocalLlmProbeReport))]
+[JsonSerializable(typeof(LocalOcrProbeReport))]
 [JsonSerializable(typeof(CliRememberItem))]
 [JsonSerializable(typeof(List<CliRememberItem>))]
 [JsonSerializable(typeof(CliRememberBatchResult))]

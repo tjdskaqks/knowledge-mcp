@@ -26,6 +26,11 @@ public sealed record KnowledgeSummary(
     int EstTokens = 0,
     IReadOnlyList<string>? Headings = null);
 
+public sealed record NoteSourceMetadata(
+    string? SourceUrl,
+    string PublishedAt,
+    string Tags);
+
 public static class TextFormatting
 {
     public const int MaxSummaryLength = 240;

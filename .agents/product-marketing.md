@@ -66,7 +66,8 @@ Every claim below is falsifiable and verified in code/CI/benchmarks:
    - **12 secret patterns** (AWS, GitHub Classic/PAT, Anthropic, OpenAI, Google, Slack, PEM, Stripe, HuggingFace, npm, DB URI with password — never echoed), **`<private>` pre-embedding redaction** (fail-closed if unclosed), BiDi/prompt-injection write rejection + read-time `[BLOCKED]` neutralization, `0600` Unix DB permissions, and untrusted-repo `verifyCommand` injection firewall.
 4. **Zero-Friction Setup & Automated Verification:**
    - 1-line installer (`install.sh` / `install.ps1`), SHA-256 verified ONNX download, automatic `.bak` config backups, hardware-aware `doctor --json` + `setup --profile=auto`, and automatic local Ollama detection (`Local LLM : READY`).
-   - **132 automated tests** (`93 .NET` + `39 Python`) running on 3-OS GitHub Actions CI + 4-OS prebuilt single-file releases (`win-x64`, `osx-arm64`, `linux-x64`, `linux-arm64`).
+   - **146 automated tests** (`107 .NET` + `39 Python`) running on 3-OS GitHub Actions CI + 4-OS prebuilt single-file releases (`win-x64`, `osx-arm64`, `linux-x64`, `linux-arm64`).
+   - **Local Multimodal Ingestion (`v2.7.0`, Zero Tool Bloat & Zero-LLM Ready):** `KnowledgeMcp import <file-or-dir> [--ocr | --vision]` converts `.md`, `.txt`, `.pdf` (including automatic scanned-PDF OCR), `.xlsx`, `.csv`/`.tsv`, `.docx`, `.pptx`, `.svg`, and images (3-OS zero-LLM OS OCR: Windows WinRT ~0.5s / macOS Apple Vision / Linux `tesseract`, plus optional loopback Ollama Vision) into structured Markdown (`## Page N`, `## Sheet:`, `## Slide N`, `## Extracted Text`) without adding a 10th MCP tool, binary BLOBs, or cloud dependencies — hardened against XXE, ZIP bombs, path traversal, command injection, secrets, and prompt-injected screenshots.
 
 ---
 

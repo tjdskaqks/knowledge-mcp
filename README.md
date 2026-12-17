@@ -53,8 +53,11 @@ irm https://raw.githubusercontent.com/tjdskaqks/knowledge-mcp/master/scripts/ins
 ~/.knowledge-mcp/KnowledgeMcp doctor --json
 ~/.knowledge-mcp/KnowledgeMcp doctor --fix --vacuum
 
-# Incremental SHA-256 Markdown vault sync (skips unchanged notes, optional --prune / --force)
-~/.knowledge-mcp/KnowledgeMcp import-notes ./docs --prune
+# Incremental multimodal docs import (works WITHOUT an on-device LLM: PDF, scanned PDF, Excel .xlsx, CSV/TSV, Word, PPT, SVG & OS OCR images)
+~/.knowledge-mcp/KnowledgeMcp import ./docs --prune
+~/.knowledge-mcp/KnowledgeMcp import ./docs --ocr      # Zero-LLM built-in OS OCR (Windows.Media.Ocr / Apple Vision / Tesseract, ~0.5s)
+~/.knowledge-mcp/KnowledgeMcp import ./docs --vision   # Local Ollama (qwen3.5:4b) vision summary+OCR (auto-falls back to OS OCR if Ollama absent)
+~/.knowledge-mcp/KnowledgeMcp import ./pricing.xlsx    # Index a single file directly
 ```
 </details>
 
@@ -80,6 +83,24 @@ irm https://raw.githubusercontent.com/tjdskaqks/knowledge-mcp/master/scripts/ins
   - **12-Class Secret & Prompt-Injection Guard:** Validates `fact`, `title`, `body_md`, and `tags` against 12 secret classes (never echoing values), BiDi spoofing (including `\u200E`/`\u200F`/`\u2060`), and prompt injections; neutralizes tampered rows and `SimilarExisting` neighbors at read time; enforces `0600` DB permissions on Linux/macOS.
 - **4. Proof-Driven 4-Agent Autonomous `/goal` Harness + Opt-In On-Device LLM Auto-Summarizer (`$0`)**
   - Bundled `plugins/solo-goal-harness` runs across **Antigravity**, **Claude Code**, **Gemini CLI**, and **Codex CLI**: blocks destructive commands, 12 secret leaks (scanning only added `+` lines in `apply_patch`), shell test-bypass flags (`--no-verify`, `-DskipTests`), and untrusted-repo `verifyCommand` payloads, plus project-scoped `PreToolUse(Read)` gotcha hints (`<= 300 B`).
+- **5. Local Multimodal Document Ingestion (`v2.7.0` — Works With OR Without an On-Device LLM)**
+  - Run `KnowledgeMcp import <file-or-dir>` to index `.md`, `.txt`, `.pdf` (including automatic scanned-PDF OCR), `.xlsx`, `.csv`/`.tsv`, `.docx`, `.pptx`, `.svg`, and images (`.png`/`.jpg`/`.webp`/`.gif`/`.bmp`) into structured Markdown (`## Page N`, `## Sheet: <name>`, `## Slide N`, `## Extracted Text`).
+  - **Zero On-Device LLM Required:** All text/office/PDF parsing is pure code, and images/scanned PDFs use **`--ocr`** (or automatic fallback when `--vision` finds no Ollama) powered by **built-in OS OCR** — **Windows `Windows.Media.Ocr` (~0.5s)**, **macOS Apple Vision (`osascript`)**, or **Linux `tesseract` CLI** at `$0`. When Ollama (`qwen3.5:4b`) is installed, `--vision` adds semantic diagram/UI summaries.
+  - **Still 9 MCP tools, still Schema v2, zero binary BLOBs in SQLite:** immediately searchable via `search_tech_radar` and sliceable via `get_item(section="Sheet: Pricing" | "Page 2", query="...")` (>80% token reduction), hardened against XXE, ZIP bombs, path traversal, secrets, and prompt-injected screenshots.
+
+---
+
+## Local Multimodal Document Support Matrix (`v2.7.0`)
+
+| Format | Extractor (Needs On-Device LLM?) | Extra Dependency | Structured Output (`get_item(section)` Ready) | Security & Performance Guards |
+| :--- | :--- | :---: | :--- | :--- |
+| **Markdown / Text** (`.md`, `.txt`) | Native UTF-8 (**No LLM**) | 0 (BCL) | Native headings, frontmatter & `[[wikilinks]]` | `<private>` + 12 secrets + BiDi strip |
+| **Excel** (`.xlsx`) | Pure BCL OOXML ZIP+XML (**No LLM**) | 0 (BCL) | `## Sheet: <name>` + Markdown tables (dates & sparse cols) | XXE prohibited · ZIP-bomb byte caps · sheet/row limits |
+| **CSV / TSV** (`.csv`, `.tsv`) | RFC 4180 parser (**No LLM**) | 0 (BCL) | `## Table Data` + Markdown table | Quoted commas/newlines/pipe escaping · 500-row cap |
+| **Word / PPT** (`.docx`, `.pptx`) | Pure BCL OOXML ZIP+XML (**No LLM**) | 0 (BCL) | Headings/tables/lists · `## Slide N` + `### Speaker Notes` | XXE prohibited · ZIP-bomb & path-traversal guards |
+| **PDF / Scanned PDF** (`.pdf`) | `PdfPig` + automatic scanned-page OS OCR (**No LLM**) | 1 pure-managed pkg | `## Page N` (reading-order text, up to 20 scanned pages auto-OCR) | No AcroForm calls · 200p/50 MB/480 KB caps · safe encrypted skip |
+| **SVG** (`.svg`) | Pure BCL `XmlReader` (**No LLM**) | 0 (BCL) | `## SVG Metadata` · `## SVG Text Content` | `DtdProcessing.Prohibit` XXE guard |
+| **Raster Images** (`.png`/`.jpg`/`.webp`/`.gif`/`.bmp`) | `--ocr` built-in OS OCR (WinRT/Apple Vision/Tesseract, **No LLM**, ~0.5s) · optional `--vision` (local Ollama, auto-falls back to OS OCR) | 0 (OS built-in/CLI) | `## Image Metadata` + `## Extracted Text` / `## Visual Analysis` | Env-var/`ArgumentList` zero-injection · non-loopback `OLLAMA_HOST` fail-closed · OCR secret & injection neutralization · O(1) pre-skip |
 
 ---
 
@@ -349,7 +370,8 @@ KnowledgeMcp setup [--profile auto|fts5|e5-small] [--skip-model] [--force-model]
 KnowledgeMcp doctor [--db <path>] [--json] [--fix] [--vacuum] [--ram-mb <MB>]
 KnowledgeMcp serve [--db <path>]
 KnowledgeMcp collect [--db <path>]
-KnowledgeMcp import-notes <dir> [--prune] [--force] [--db <path>]
+KnowledgeMcp import <file-or-dir> [--ocr] [--vision] [--vision-model <name>] [--include-images] [--md-only] [--prune] [--force] [--no-embed] [--db <path>]
+KnowledgeMcp import-notes <file-or-dir> [--ocr] [--vision] [--vision-model <name>] [--include-images] [--md-only] [--prune] [--force] [--no-embed] [--db <path>]
 KnowledgeMcp export-notes <out-dir> [--notes-only] [--db <path>]
 KnowledgeMcp embed [--db <path>] [--reindex]
 KnowledgeMcp remember [--category <cat>] [--project <slug>] [--slot <slot>] [--ttl-days <N>] [--related-files <csv>] [--fact <text> | --stdin] [--batch-json] [--no-embed] [--db <path>]
@@ -366,10 +388,15 @@ dotnet run -c Release --project bench/KnowledgeMcp.Bench -- --docs 1000 --memori
 </details>
 
 <details>
-<summary>Changelog (<code>v2.6.0</code> -> <code>v1.0.0</code>) & Product Positioning Docs</summary>
+<summary>Changelog (<code>v2.7.0</code> -> <code>v1.0.0</code>) & Product Positioning Docs</summary>
 
 - Product positioning SSOT: [`.agents/product-marketing.md`](.agents/product-marketing.md)
 - Security policy & threat model: [`SECURITY.md`](SECURITY.md)
+
+### [`v2.7.0`](https://github.com/tjdskaqks/knowledge-mcp/releases/tag/v2.7.0) — Local Multimodal Document Ingestion & Zero-LLM OS OCR (PDF, Scanned PDF, Excel `.xlsx`, CSV/TSV, Word, PPT, SVG & Images, `146/146` Tests)
+- **Markdown-Normalized Multimodal Ingestion (`src/KnowledgeMcp/Ingestion/`, Fixed 9 Tools & Schema v2)**: `KnowledgeMcp import <file-or-dir>` (backwards-compatible with `import-notes`) indexes `.md`, `.txt`, `.pdf` (`PdfPig` Apache-2.0 with `CVE-2026-135173` fix + automatic zero-LLM OCR on scanned PDF embedded images), `.xlsx` (pure-BCL OOXML with date serials, sparse columns & multi-sheet tables), `.csv`/`.tsv` (RFC 4180), `.docx`, `.pptx` (numerically ordered slides + speaker notes), `.svg`, and raster images with `## Page N` / `## Sheet:` / `## Slide N` headings ready for `get_item(section|query)`.
+- **3-OS Zero-LLM Offline OCR (`LocalOcrEngine.cs`)**: `--ocr` (and automatic fallback when `--vision` / single-file image import runs without Ollama) executes Windows built-in `Windows.Media.Ocr` (~0.5s), macOS built-in Apple Vision (`osascript` JXA), or Linux `tesseract` CLI completely offline at `$0`, reported via `Local OCR` in `doctor`.
+- **Security & Performance Hardening**: XXE-prohibited XML parsing (`DtdProcessing.Prohibit`, `XmlResolver=null`), byte-counted ZIP-bomb protection, OOXML relationship path-traversal blocking, CLI-only file ingestion (zero MCP LFI surface), env-var (`KMCP_OCR_IMAGE`) & `ArgumentList` command-injection prevention, loopback-only `OLLAMA_HOST` fail-closed guard, 12-class secret redaction + BiDi stripping + prompt-injection neutralization on Vision/OCR output, O(1) `source_url`+`published_at` incremental pre-skip, and collision-free IDs (`note:spec`, `note:spec-pdf`, `note:spec-xlsx`) (**146/146 automated tests**: `107 .NET` + `39 Python`).
 
 ### [`v2.6.0`](https://github.com/tjdskaqks/knowledge-mcp/releases/tag/v2.6.0) — 9-Tool Audit & Deduplication, Table-Isolated Cache/SIMD & Qwen 3.5 On-Device Summarizer (`132/132` Tests)
 - **On-Device LLM Summarizer Upgrade (`HardwareProbe.cs`, `goal_guard.py`)**: Prioritized 2026 local models (`qwen3.5:4b` -> `qwen3.5:2b` -> `qwen2.5:3b`), excluded embedding-only models (`nomic-embed-text`, `bge-m3`, `qwen3-embedding`), added automatic `ollama run --think=false` + pre-parse `<think>...</think>` stripping, Windows `%LOCALAPPDATA%\Programs\Ollama\ollama.exe` discovery, Windows `cp949` UTF-8 `stdin` fix (`Program.cs` UTF-8 `StreamReader` + `ensure_ascii=True`), and multi-flag `config --set` (`action="extend"`). Verified live on `i7-1360P` laptop CPU: **`9.8s` warm / `21.2s` cold**.

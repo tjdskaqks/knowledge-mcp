@@ -232,6 +232,31 @@ public static partial class ContentSecurityGuard
         return false;
     }
 
+    public static string StripInvisibleSpoofingChars(string? text)
+    {
+        if (string.IsNullOrEmpty(text) || !HasInvisibleSpoofingChars(text))
+        {
+            return text ?? string.Empty;
+        }
+
+        var sb = new System.Text.StringBuilder(text.Length);
+        for (var i = 0; i < text.Length; i++)
+        {
+            var ch = text[i];
+            var isInvisible = ch is (>= '\u200B' and <= '\u200F')
+                or '\u2060'
+                or (>= '\u202A' and <= '\u202E')
+                or (>= '\u2066' and <= '\u2069')
+                || (ch == '\uFEFF' && i > 0);
+            if (!isInvisible)
+            {
+                sb.Append(ch);
+            }
+        }
+
+        return sb.ToString();
+    }
+
     public static string? DetectPromptInjection(string? text)
     {
         if (string.IsNullOrWhiteSpace(text))

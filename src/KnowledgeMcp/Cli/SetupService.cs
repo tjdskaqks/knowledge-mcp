@@ -48,7 +48,8 @@ public sealed record DoctorReport(
     int OrphanMemoryVectors = 0,
     int SchemaVersion = 0,
     DoctorFixResult? FixApplied = null,
-    LocalLlmProbeReport? LocalLlm = null);
+    LocalLlmProbeReport? LocalLlm = null,
+    LocalOcrProbeReport? LocalOcr = null);
 
 public static partial class SetupService
 {
@@ -363,6 +364,7 @@ public static partial class SetupService
         var skillHygiene = SkillHygieneScanner.ScanSkillsDirectory(skillsRootOverride);
         var detected = DetectRegisteredClients();
         var localLlm = HardwareProbe.DetectLocalLlm(hardware.AvailableRamMb);
+        var localOcr = HardwareProbe.DetectLocalOcr();
 
         return new DoctorReport(
             DbOk: true,
@@ -389,7 +391,8 @@ public static partial class SetupService
             OrphanMemoryVectors: orphanMemoryVectors,
             SchemaVersion: schemaVersion,
             FixApplied: fixApplied,
-            LocalLlm: localLlm);
+            LocalLlm: localLlm,
+            LocalOcr: localOcr);
     }
 
     private static async Task<(int OrphanDocs, int OrphanMemories)> CountOrphanVectorsAsync(KnowledgeDb db, CancellationToken ct)
@@ -797,6 +800,13 @@ public static partial class SetupService
         {
             Console.WriteLine($" Local LLM      : {localLlm.StatusMessage}");
         }
+
+        if (report.LocalOcr is { } localOcr)
+        {
+            Console.WriteLine($" Local OCR      : {localOcr.StatusMessage}");
+        }
+
+        Console.WriteLine(" Import Formats : .md, .txt, .pdf (+scanned OCR), .xlsx, .csv/.tsv, .docx, .pptx, .svg, images (--ocr | --vision)");
 
         if (report.EmbeddingFit is { Count: > 0 } matrix)
         {
