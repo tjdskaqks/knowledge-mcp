@@ -10,9 +10,9 @@
 
 ### Claude Code · Codex CLI · Gemini CLI · Antigravity가 하나의 로컬 기억을 `₩0`에 공유합니다 — CI로 검증된 제로 텔레메트리.
 
-세션이 압축되거나 코딩 에이전트를 바꿀 때마다 아키텍처와 과거 버그 원인을 다시 설명하지 마세요. `KnowledgeMcp v2.6`은 하이브리드 검색(**SQLite WAL + Dual-FTS5(`unicode61`+`trigram`) + 테이블 분리 인메모리 SIMD `TensorPrimitives.Dot` + `sqlite-vec` + Zero-Copy 로컬 CPU ONNX**), **세션 시작/압축 직후 가시적 기억 복원 배너**, **옵트인 온디바이스 LLM(`qwen3.5:4b --think=false`) 자동 요약**, 그리고 **4-에이전트 자율 `/goal` 안전 하네스**를 단일 `.NET 11` 바이너리에 담았습니다 — Docker·클라우드 API 과금 없이 캐시 조회 **`0.004 ms` (`4 µs`)**, 비캐시 세션 브리핑 **`0.328 ms`**로 동작합니다.
+세션이 압축되거나 코딩 에이전트를 바꿀 때마다 아키텍처와 과거 버그 원인을 다시 설명하지 마세요. `KnowledgeMcp v2.8.0`은 하이브리드 검색(**SQLite WAL + Dual-FTS5(`unicode61`+`trigram`) + 테이블 분리 인메모리 SIMD `TensorPrimitives.Dot` + `sqlite-vec` + Zero-Copy 로컬 CPU ONNX**), **기기 간 append-only Op-Log 동기화(`sync --dir`)**, **세션 시작/압축 직후 가시적 기억 복원 배너**, **옵트인 온디바이스 LLM(`qwen3.5:4b --think=false`) 자동 요약**, 그리고 **4-에이전트 자율 `/goal` 안전 하네스**를 단일 `.NET 11` 바이너리에 담았습니다 — Docker·클라우드 API 과금 없이 캐시 조회 **`0.004 ms` (`4 µs`)**, 비캐시 세션 브리핑 **`0.328 ms`**(`v2.6.0` 실측)로 동작합니다.
 
-**[30초 1줄 설치](#30초-1줄-설치)** · **[최신 릴리즈 다운로드](https://github.com/tjdskaqks/knowledge-mcp/releases/latest)** · **[온디바이스 자동 요약](#온디바이스-llm-자동-요약-모델-선택-가이드-0)** · **[왜 KnowledgeMcp인가](#왜-knowledge-mcp인가)** · **[실측 벤치마크](#실측-성능-벤치마크)** · **[보안 아키텍처](SECURITY.md)**
+**[30초 1줄 설치](#30초-1줄-설치)** · **[최신 릴리즈 다운로드](https://github.com/tjdskaqks/knowledge-mcp/releases/latest)** · **[온디바이스 자동 요약](#온디바이스-llm-자동-요약-모델-선택-가이드-0)** · **[왜 KnowledgeMcp인가](#왜-knowledgemcp인가)** · **[실측 벤치마크](#실측-성능-벤치마크-v260-기준)** · **[보안 아키텍처](SECURITY.md)**
 
 ---
 
@@ -58,12 +58,20 @@ irm https://raw.githubusercontent.com/tjdskaqks/knowledge-mcp/master/scripts/ins
 ~/.knowledge-mcp/KnowledgeMcp import ./docs --ocr      # 온디바이스 LLM 없이 내장 OS OCR (WinRT/Apple Vision/Tesseract, ~0.5초)
 ~/.knowledge-mcp/KnowledgeMcp import ./docs --vision   # 로컬 Ollama (qwen3.5:4b) 비전 요약+OCR (미설치 시 자동 OS OCR 폴백)
 ~/.knowledge-mcp/KnowledgeMcp import ./pricing.xlsx    # 단일 파일 즉시 인덱싱
+
+# 기기 간 append-only Op-Log 동기화 (전송 수단 자유: git · Syncthing · 공유 폴더)
+~/.knowledge-mcp/KnowledgeMcp sync --dir ./sync-dir --dry-run
+~/.knowledge-mcp/KnowledgeMcp sync --dir ./sync-dir --json
+
+# 오프라인 검색·가드레일 평가 하네스 (골든셋: 문서 4건 · 메모리 4건 · 한/영 쿼리 8건)
+~/.knowledge-mcp/KnowledgeMcp eval
+~/.knowledge-mcp/KnowledgeMcp eval --json
 ```
 </details>
 
 ---
 
-## 실전에서 체감하는 4가지 핵심 이점
+## 실전에서 체감하는 핵심 기능
 
 - **1. 세션 시작·압축 직후 가시적 기억 복원 + 3단계 점진적 조회 (`Index` → `Timeline` → `Batch/Query 발췌`)**
   - **세션 시작/압축 즉시 복원 (`0-LLM`, `<= 2,048 B`):** 일반 세션과 `/goal` 세션 모두에서 `SessionStart`·`PreCompact`·Gemini `PreCompress`→`BeforeAgent`가 `knowledge.sqlite`를 읽기 전용으로 조회해 화면에 3~5줄 배너를 띄우고 에이전트 컨텍스트에 복원합니다:
@@ -74,23 +82,28 @@ irm https://raw.githubusercontent.com/tjdskaqks/knowledge-mcp/master/scripts/ins
       • [gotcha] Windows cp949 stdin 방지를 위해 UTF-8 StreamReader 명시 필수
     ```
   - **1~3단계 점진적 조회 (툴 9개 고정):** `search_tech_radar`·`recall`의 `queries[]`(병렬 RRF 융합, 최대 5개) → `recall(around_id="mem:..." | "auto")` 1-hop 시간순 타임라인 → `get_item(ids, section | from_line | query)` 배치/핀포인트 발췌(10 KB+ 문서 80% 이상 토큰 절감)와 배치 `backlinks`, 정적 리소스 `knowledge://stats`를 제공합니다.
-- **2. 테이블 분리 마이크로초(`4 µs`) 크로스 프로세스 캐시 + 단일 `UNION ALL` 브리핑 + 인메모리 SIMD**
+- **2. 기기 간 Op-Log 동기화, 스키마 v3 무결성 코어 & 오프라인 평가 하네스 (`v2.8.0`)**
+  - **기기별 Append-Only Op-Log 동기화 (`sync --dir [--dry-run] [--json]`):** 각 기기가 자기 파일(`oplog-<device>.jsonl`)에만 append하므로 파일 쓰기 충돌이 발생하지 않습니다. 전송 수단은 git·Syncthing·공유 폴더 중 자유롭게 선택할 수 있습니다. 동기화 전 온라인 SQLite 스냅샷을 자동 생성하고, 동시 분기 충돌은 `sync_conflicts`에 격리하며, 수신 op마다 `ContentSecurityGuard`를 재적용하고, FTS5/임베딩은 동기화에서 제외해 기기별로 재계산합니다. `export-notes`는 마크다운 백업·이식 용도로 사용합니다.
+  - **스키마 v3 무결성 코어:** 단조 ULID + HLC(Hybrid Logical Clock) + `slot_version` CAS + tombstone(`deleted_at`)을 적용해 오래된 쓰기는 덮어쓰지 않고 `supersededBy` 이력으로만 남깁니다.
+  - **조용한 손실 금지 & 가드레일:** `remember` 요약은 `<= 500자`를 유지하고 초과 입력은 LLM 없이 결정론적으로 상세 문서로 무손실 분리(`wasSplit`/`detailDocId`)합니다. 유사 메모리는 차단 대신 설정 가능 임계값(`KNOWLEDGE_MCP_SIMILAR_THRESHOLD`) 기반 `similarIds` 경고를 반환하며, 배너 예산 패커가 `pinned` → 활성 슬롯 → 최근성 → `reuse_count` 순으로 `<= 2,048 B` 안에 채웁니다.
+  - **오프라인 평가 하네스 (`eval [--json]`):** 내장 골든셋(**문서 4건 + 시드 메모리 4건, 한/영 쿼리 8건**, 인메모리 SQLite Dual-FTS5 경로)에서 **`Recall@5 100.0%`**, **`MRR 1.000`**, 중복·모순 가드, 배너 **`440 B` (~147 tok)**를 측정해 임계값·모델 변경 전 검증 기준으로 삼습니다.
+- **3. 테이블 분리 마이크로초(`4 µs`) 크로스 프로세스 캐시 + 단일 `UNION ALL` 브리핑 + 인메모리 SIMD**
   - `doc_write_gen`과 `mem_write_gen`을 물리적으로 분리해 `remember()` 호출 시에도 `knowledge_docs` `ReadCache`와 문서 SIMD 벡터 스냅샷이 무효화되지 않습니다. `get_project_context`는 4개 순차 쿼리를 단일 `UNION ALL` SQL로 통합해 비캐시 **`0.328 ms`**, 캐시 **`0.006 ms`**에 응답합니다.
   - 순수 `.NET 11` `HardwareProbe`가 CPU 코어·SIMD(`AVX-VNNI`/`AVX2`/`NEON`)·OS RAM·로컬 `ollama` 런타임을 감지해 Zero-Copy `OrtValue` ONNX 스레드를 자동 튜닝(`✓ 3.4 ms` 웜 중앙값)하고 `doctor`에 임베딩·로컬 LLM 준비 상태를 출력합니다.
-- **3. 보안 최우선 설계 & CI 강제 제로 텔레메트리 ([`SECURITY.md`](SECURITY.md))**
+- **4. 보안 최우선 설계 & CI 강제 제로 텔레메트리 ([`SECURITY.md`](SECURITY.md))**
   - **CI 정적 제로 텔레메트리 감사:** `SecurityEnforcementTests.cs`가 Linux·macOS·Windows CI에서 매 커밋마다 `src/KnowledgeMcp/`와 `goal_guard.py` 소스를 전수 검사해 `serve` 중 외부 네트워크 호출과 훅 스크립트 네트워크 import가 **0건**임을 증명합니다.
   - **`<private>` 임베딩 전 SIMD 마스킹 & Fail-Closed 태그 제거:** `SearchValues<string>` 고속 경로로 `<private>`·`<solo_goal_state>`·`<knowledge_session_context>`·`<claude-mem-context>`·`<persisted-output>`·`<system-reminder>`(모두 미닫힘 시 Fail-Closed)을 임베딩·저장 전에 제거합니다.
   - **12종 시크릿 + BiDi·프롬프트 인젝션 방어:** `fact`·`title`·`body_md`·`tags` 전 경로에서 12종 시크릿(실제 값 비노출), BiDi 스푸핑(`\u200E`/`\u200F`/`\u2060` 포함), 프롬프트 인젝션을 쓰기 시 차단하고, 기존·이웃 벡터(`SimilarExisting`) 변조 행은 읽기 시 `[BLOCKED: ...]`로 무력화하며 Unix DB 권한을 `0600`으로 잠급니다.
-- **4. 증거 기반 4-에이전트 자율 `/goal` 하네스 + 옵트인 온디바이스 LLM 자동 요약 (`₩0`)**
+- **5. 증거 기반 4-에이전트 자율 `/goal` 하네스 + 옵트인 온디바이스 LLM 자동 요약 (`₩0`)**
   - 번들 `plugins/solo-goal-harness`가 **Antigravity · Claude Code · Gemini CLI · Codex CLI**에서 파괴적 명령, 12종 시크릿 유출(`apply_patch` 삭제 라인 오탐 방지), 셸 테스트 우회(`--no-verify`, `-DskipTests` 등), 악성 `verifyCommand`를 차단하며, 프로젝트 스코프 `PreToolUse(Read)` 파일 힌트(`<= 300 B`)를 제공합니다.
-- **5. 로컬 멀티모달 문서 인덱싱 (`v2.7.0` · 온디바이스 LLM 없이도 PDF · Excel · Office · CSV · SVG · 스캔 PDF · 이미지 OS OCR 지원)**
+- **6. 로컬 멀티모달 문서 인덱싱 (`v2.7.0` 도입 · 온디바이스 LLM 없이도 PDF · Excel · Office · CSV · SVG · 스캔 PDF · 이미지 OS OCR 지원)**
   - `KnowledgeMcp import <파일-또는-폴더>` 한 줄로 `.md`·`.txt`·`.pdf`(스캔 PDF 자동 OCR 포함)·`.xlsx`·`.csv`/`.tsv`·`.docx`·`.pptx`·`.svg`와 이미지(`.png`/`.jpg`/`.webp`/`.gif`/`.bmp`)를 구조화된 마크다운(`## Page N`, `## Sheet: <이름>`, `## Slide N`, `## Extracted Text`)으로 정규화해 저장합니다.
   - **온디바이스 LLM(Ollama) 없어도 완벽 동작:** 텍스트 문서·엑셀·PDF는 LLM 없이 순수 코드로 파싱되며, 이미지·스캔 PDF는 **`--ocr`**(또는 `--vision` 미설치 시 자동 폴백)으로 **Windows 내장 `Windows.Media.Ocr`(~0.5초) · macOS 내장 Apple Vision · Linux `tesseract` CLI**를 통해 `₩0` 오프라인 OCR을 수행합니다. Ollama(`qwen3.5:4b`)가 설치된 PC에서는 `--vision`으로 다이어그램·UI 의미 요약까지 확장할 수 있습니다.
-  - **MCP 툴 9개 고정 · 스키마 v2 유지 · SQLite 바이너리 BLOB 0개**: 저장 직후 `search_tech_radar`·`get_item(section="Sheet: Pricing" | "Page 2", query="...")`로 대용량 PDF/엑셀의 필요한 시트·페이지·문단만 토큰을 80%+ 절감하며 조회할 수 있고, XXE·ZIP-폭탄·경로 탈출·시크릿·이미지 프롬프트 인젝션 방어가 자동 적용됩니다.
+  - **MCP 툴 9개 고정 · 스키마 v3 · SQLite 바이너리 BLOB 0개**: 저장 직후 `search_tech_radar`·`get_item(section="Sheet: Pricing" | "Page 2", query="...")`로 대용량 PDF/엑셀의 필요한 시트·페이지·문단만 토큰을 80%+ 절감하며 조회할 수 있고, XXE·ZIP-폭탄·경로 탈출·시크릿·이미지 프롬프트 인젝션 방어가 자동 적용됩니다.
 
 ---
 
-## 로컬 멀티모달 문서 지원 매트릭스 (`v2.7.0`)
+## 로컬 멀티모달 문서 지원 매트릭스 (`v2.7.0` 도입)
 
 | 포맷 | 추출 방식 (온디바이스 LLM 필요 여부) | 추가 의존성 | 생성 구조 (`get_item(section)` 지원) | 보안·성능 가드 |
 | :--- | :--- | :---: | :--- | :--- |
@@ -143,14 +156,15 @@ python ~/.gemini/config/plugins/solo-goal-harness/scripts/goal_guard.py config -
 | **3단계 조회 (`목록` → `타임라인` → `쿼리 발췌`)** | **지원 (`queries[]`, `around_id="auto"`, 배치 `get_item(ids, query)`, `backlinks`, `knowledge://stats`)** | 지원 (`search`/`timeline`/`get`) | 스마트 스니펫 (`ctx_search`) | 전체 팩트 반환 | 마크다운 파일 |
 | **보안 & 프라이버시 보장** | **CI 제로 텔레메트리 · `<private>` · 12종 시크릿 · BiDi/인젝션 · `0600` DB** | `<private>` 태그 | CI 제로 텔레메트리 · 프록시 공격면 | 클라우드/API 의존 | 로컬 파일 |
 | **코드 신선도 & 이중시간 이력** | **`related_files` → `isStale` · `validTo`/`supersededBy`** | 세션 타임라인 | 세션 이벤트 | 버전 관리 | 수동 노트 |
+| **기기 간 동기화** | **Op-Log 파일 동기화 (`sync --dir`, 서버 0)** | — | — | — | — |
 | **결정론적 4-에이전트 `/goal` 훅** | **`solo-goal-harness` 기본 번들 (의존성 0)** | 캡처 훅 | 프록시/압축 훅 | — | — |
 | **라이선스** | **MIT** | AGPL-3.0 | ELv2 (소스 공개) | Apache-2.0 | AGPL-3.0 |
 
 ---
 
-## 실측 성능 벤치마크
+## 실측 성능 벤치마크 (`v2.6.0` 기준)
 
-`bench/KnowledgeMcp.Bench` 동일 조건(`--docs 1000 --memories 500 --iterations 200 --repeat 3`, 실 `multilingual-e5-small` ONNX + `sqlite-vec`, Windows x64 `i7-1360P` CPU) 3회 반복 중앙값:
+`v2.6.0` 기준 `bench/KnowledgeMcp.Bench` 동일 조건(`--docs 1000 --memories 500 --iterations 200 --repeat 3`, 실 `multilingual-e5-small` ONNX + `sqlite-vec`, Windows x64 `i7-1360P` CPU) 3회 반복 중앙값:
 
 | 워크로드 (p50 지연시간) | `v2.0.0` 기준선 | `v2.6.0` (비캐시) | `v2.6.0` (`ReadCache`) | 기준선 대비 배수 |
 | :--- | :---: | :---: | :---: | :---: |
@@ -168,27 +182,29 @@ python ~/.gemini/config/plugins/solo-goal-harness/scripts/goal_guard.py config -
 > 585배~3,010배 가속은 프로세스 간 `PRAGMA data_version` + 테이블별 `doc_write_gen`/`mem_write_gen`으로 정합성이 보장되는 `ReadCache` 반복 조회(`0.004~0.006 ms`) 수치입니다. `v2.6.0`부터는 `remember()` 호출이 문서 캐시와 문서 SIMD 벡터 스냅샷을 무효화하지 않으며, 비캐시 경로에서도 Dual-FTS5, 인메모리 SIMD, 단일 `UNION ALL` 컨텍스트 조회, Zero-Copy `OrtValue` ONNX(`✓ 3.4 ms`)로 일관된 서브-3ms 응답을 제공합니다.
 
 <details>
-<summary>실제 <code>KnowledgeMcp doctor</code> 출력 예시 (<code>v2.6.0</code> · 하드웨어 프로브 · <code>Local LLM: READY</code> · 임베딩 적합도 표 · 스킬 위생)</summary>
+<summary>실제 <code>KnowledgeMcp doctor</code> 출력 예시 (<code>v2.8.0</code> · 스키마 v3 · 하드웨어 프로브 · <code>Local LLM</code> / <code>Local OCR</code> · 임베딩 적합도 표 · 스킬 위생)</summary>
 
 ```text
 ======================================================================
- KnowledgeMcp Doctor — v2.6.0 (win-x64)
+ KnowledgeMcp Doctor — v2.8.0 (win-x64)
 ======================================================================
  Hardware       : 16 logical cores | X64 (AVX-VNNI, AVX2)
- Memory / Disk  : 16.0 GB avail / 31.6 GB total | 649.5 GB free
+ Memory / Disk  : 17.2 GB avail / 31.6 GB total | 635.6 GB free
  ONNX Tuning    : intra_op=6, inter_op=1, batch_parallel=4
  DB Path        : ~/.knowledge-mcp/knowledge.sqlite
- SQLite WAL     : OK (schema v2, WAL 100.6 KB)
- Knowledge Docs : 451 docs (451 vectorized, 0 orphan vec)
- Agent Memories : 33 active (33 vectorized, 0 orphan vec)
+ SQLite WAL     : OK (schema v3, WAL 120.7 KB)
+ Knowledge Docs : 1338 docs (1338 vectorized, 0 orphan vec)
+ Agent Memories : 47 active (47 vectorized, 0 orphan vec)
  sqlite-vec     : LOADED
  Local ONNX     : READY (multilingual-e5-small)
- ONNX Latency   : cold=1338.8 ms | warm median=✓ 3.4 ms (384-dim cosine)
+ ONNX Latency   : cold=1133.6 ms | warm median=✓ 3.4 ms (384-dim cosine)
  Skill Hygiene  : PASS (3 skills scanned, 0 issues)
  MCP Clients    : Antigravity, Gemini CLI
- Local LLM      : READY (ollama: qwen3.5:4b — enable via 'goal_guard.py config --set localSummarizer=ollama --set localLlmModel=qwen3.5:4b')
+ Local LLM      : READY (ollama: qwen3.5:4b [vision] — enable via 'goal_guard.py config --set localSummarizer=ollama --set localLlmModel=qwen3.5:4b')
+ Local OCR      : READY (Windows.Media.Ocr built-in — zero LLM required)
+ Import Formats : .md, .txt, .pdf (+scanned OCR), .xlsx, .csv/.tsv, .docx, .pptx, .svg, images (--ocr | --vision)
 ----------------------------------------------------------------------
- Embedding Fit Matrix (Sidecar RAM budget: 6.39 GB)
+ Embedding Fit Matrix (Sidecar RAM budget: 6.90 GB)
  Profile                   Dim    Disk  Est RSS     Latency  Fit       Status
  FTS5-only                   -    0 MB    25 MB    ~ 0.5 ms  Perfect   (supported)
  multilingual-e5-small     384  123 MB   350 MB    ✓ 3.4 ms  Perfect   [ACTIVE]
@@ -213,19 +229,20 @@ flowchart LR
         GC[Gemini CLI]
     end
 
-    subgraph Engine["KnowledgeMcp v2.6 (단일 .NET 11 바이너리 · 제로 텔레메트리)"]
+    subgraph Engine["KnowledgeMcp v2.8.0 (단일 .NET 11 바이너리 · 제로 텔레메트리)"]
         MCP["MCP 툴 9종 + 프롬프트 3종\n+ 템플릿 2종 + knowledge://stats"]
         SEC["ContentSecurityGuard (SIMD)\n<private> · Fail-Closed 태그 · 12종 시크릿 · BiDi"]
         CACHE["4µs 테이블 분리 ReadCache\n(PRAGMA data_version + doc/mem_write_gen)"]
         RRF["Dual-FTS5 + SIMD 벡터 RRF\n+ 단일 UNION ALL get_project_context"]
         ONNX["Zero-Copy OrtValue ONNX (3.4ms)\n+ 사이드카 qcache + 옵트인 Ollama qwen3.5:4b"]
-        CLI["CLI: setup --profile · doctor --fix/--json\ncollect · remember --batch-json · import/export"]
+        CLI["CLI: setup · doctor · sync --dir · eval\ncollect · remember --batch-json · import/export"]
     end
 
-    subgraph Storage["~/.knowledge-mcp/knowledge.sqlite (WAL · Unix 0600)"]
+    subgraph Storage["~/.knowledge-mcp/knowledge.sqlite (스키마 v3 · WAL · Unix 0600)"]
         DOCS["knowledge_docs\n(고정 rid, 후행 body_md)\nADR, 노트, 기술 레이더"]
-        MEM["agent_memories\n(Bitemporal valid_to + 감쇠)\n결정, 함정, 체크포인트"]
-        MD["마크다운 볼트\nnotes/*.md <-> [[wikilinks]]"]
+        MEM["agent_memories\n(ULID + HLC + slot CAS + tombstone)\n결정, 함정, 체크포인트"]
+        OPLOG["기기별 Op-Log 동기화\noplog-<device>.jsonl (git/Syncthing/폴더)"]
+        MD["마크다운 백업\nnotes/*.md <-> [[wikilinks]]"]
     end
 
     Clients <--> MCP
@@ -238,6 +255,7 @@ flowchart LR
     CLI <--> SEC
     CLI <--> DOCS
     CLI <--> MEM
+    CLI <--> OPLOG
     CLI <--> MD
 ```
 

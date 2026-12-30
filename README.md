@@ -10,9 +10,9 @@
 
 ### Share local memory across Claude Code, Codex CLI, Gemini CLI & Antigravity — at `$0/mo`, with CI-enforced zero telemetry.
 
-Stop re-explaining your architecture every time you compact a session or switch coding agents. `KnowledgeMcp v2.6` puts hybrid semantic + keyword search (**SQLite WAL + Dual-FTS5 (`unicode61` + `trigram`) + table-isolated in-memory SIMD `TensorPrimitives.Dot` + `sqlite-vec` + zero-copy local CPU ONNX**), **visible session-start/compaction memory restore**, an **opt-in on-device LLM (`qwen3.5:4b --think=false`) auto-summarizer**, and a **4-agent autonomous `/goal` safety harness** into a single `.NET 11` binary — with zero Docker containers, zero cloud API fees, **`0.004 ms` (`4 µs`)** cached lookups, and **`0.328 ms`** uncached session briefings.
+Stop re-explaining your architecture every time you compact a session or switch coding agents. `KnowledgeMcp v2.8.0` puts hybrid semantic + keyword search (**SQLite WAL + Dual-FTS5 (`unicode61` + `trigram`) + table-isolated in-memory SIMD `TensorPrimitives.Dot` + `sqlite-vec` + zero-copy local CPU ONNX**), **cross-device append-only Op-Log sync (`sync --dir`)**, **visible session-start/compaction memory restore**, an **opt-in on-device LLM (`qwen3.5:4b --think=false`) auto-summarizer**, and a **4-agent autonomous `/goal` safety harness** into a single `.NET 11` binary — with zero Docker containers, zero cloud API fees, **`0.004 ms` (`4 µs`)** cached lookups, and **`0.328 ms`** uncached session briefings (`v2.6.0` benchmark).
 
-**[Install in 30s](#30-second-install)** · **[Download Latest Release](https://github.com/tjdskaqks/knowledge-mcp/releases/latest)** · **[On-Device Auto-Summarizer](#on-device-llm-auto-summarizer-model-guide-0)** · **[Why KnowledgeMcp](#why-knowledge-mcp)** · **[Benchmarks](#measured-performance)** · **[Security Model](SECURITY.md)**
+**[Install in 30s](#30-second-install)** · **[Download Latest Release](https://github.com/tjdskaqks/knowledge-mcp/releases/latest)** · **[On-Device Auto-Summarizer](#on-device-llm-auto-summarizer-model-guide-0)** · **[Why KnowledgeMcp](#why-knowledgemcp)** · **[Benchmarks](#measured-performance-v260-baseline)** · **[Security Model](SECURITY.md)**
 
 ---
 
@@ -58,6 +58,14 @@ irm https://raw.githubusercontent.com/tjdskaqks/knowledge-mcp/master/scripts/ins
 ~/.knowledge-mcp/KnowledgeMcp import ./docs --ocr      # Zero-LLM built-in OS OCR (Windows.Media.Ocr / Apple Vision / Tesseract, ~0.5s)
 ~/.knowledge-mcp/KnowledgeMcp import ./docs --vision   # Local Ollama (qwen3.5:4b) vision summary+OCR (auto-falls back to OS OCR if Ollama absent)
 ~/.knowledge-mcp/KnowledgeMcp import ./pricing.xlsx    # Index a single file directly
+
+# Cross-device append-only Op-Log sync (transport-agnostic: git, Syncthing, or shared folder)
+~/.knowledge-mcp/KnowledgeMcp sync --dir ./sync-dir --dry-run
+~/.knowledge-mcp/KnowledgeMcp sync --dir ./sync-dir --json
+
+# Offline retrieval & guardrail evaluation harness (golden set: 4 docs, 4 memories, 8 EN/KO queries)
+~/.knowledge-mcp/KnowledgeMcp eval
+~/.knowledge-mcp/KnowledgeMcp eval --json
 ```
 </details>
 
@@ -74,23 +82,28 @@ irm https://raw.githubusercontent.com/tjdskaqks/knowledge-mcp/master/scripts/ins
       • [gotcha] Force UTF-8 StreamReader on stdin to prevent Windows cp949 JSON corruption
     ```
   - **3-Layer Retrieval (Fixed 9 Tools):** Parallel `queries[]` RRF fusion (up to 5 queries) -> `recall(around_id="mem:..." | "auto")` 1-hop chronological timeline -> batch `get_item(ids, section | from_line | query)` smart excerpts (>80% token reduction on 10 KB+ docs) + batched `backlinks` + static `knowledge://stats` resource.
-- **2. Table-Isolated Microsecond (`4 µs`) Cache + Single `UNION ALL` Context + In-Memory SIMD**
+- **2. Cross-Device Op-Log Sync, Schema v3 Integrity Core & Offline Eval Harness (`v2.8.0`)**
+  - **Per-Device Append-Only Op-Log Sync (`sync --dir [--dry-run] [--json]`):** Each device appends only to its own `oplog-<device>.jsonl` file so concurrent writes never collide on the same file. Transport is up to you (git, Syncthing, or any shared folder). Every sync creates an automatic pre-sync online SQLite snapshot, isolates concurrent branch conflicts in `sync_conflicts`, re-applies `ContentSecurityGuard` to every incoming op, and excludes FTS5/embeddings (rebuilt locally per device). Use `export-notes` for Markdown backup/portability.
+  - **Schema v3 Integrity Core:** Monotonic ULIDs + Hybrid Logical Clock (`HLC`) + `slot_version` CAS + tombstones (`deleted_at`); stale writes are rejected and recorded only as `supersededBy` history.
+  - **Zero Silent Loss & Guardrails:** `remember` keeps summaries `<= 500 chars` and deterministically splits longer inputs (zero LLM) into an auto-linked detail note (`wasSplit`, `detailDocId`); returns configurable `similarIds` warnings (`KNOWLEDGE_MCP_SIMILAR_THRESHOLD`) without blocking writes; packs session banners by priority (`pinned` -> active slot -> recency -> `reuse_count`) within `<= 2,048 B`.
+  - **Offline Evaluation Harness (`eval [--json]`):** Built-in golden set (**4 golden docs + 4 seeded memories, 8 bilingual EN/KO queries**, in-memory SQLite Dual-FTS5 path) measures **`Recall@5 100.0%`**, **`MRR 1.000`**, duplicate/contradiction guards, and **`440 B` (~147 tok)** banner size before any threshold or model change.
+- **3. Table-Isolated Microsecond (`4 µs`) Cache + Single `UNION ALL` Context + In-Memory SIMD**
   - Dedicated `doc_write_gen` and `mem_write_gen` counters keep `knowledge_docs` `ReadCache` entries and document SIMD vector snapshots warm even while calling `remember()`. `get_project_context` fuses 4 sequential queries into a single `UNION ALL` SQL query (**`0.328 ms`** uncached / **`0.006 ms`** cached).
   - Pure `.NET 11` `HardwareProbe` detects CPU cores, SIMD (`AVX-VNNI`/`AVX2`/`NEON`), OS RAM, and local `ollama` CLI to auto-tune zero-copy `OrtValue` ONNX threads (`✓ 3.4 ms` warm CPU median) and report both Embedding Fit and Local LLM readiness in `doctor`.
-- **3. Security-First Privacy & Defense-in-Depth ([`SECURITY.md`](SECURITY.md))**
+- **4. Security-First Privacy & Defense-in-Depth ([`SECURITY.md`](SECURITY.md))**
   - **CI-Enforced Zero Telemetry:** `SecurityEnforcementTests.cs` statically scans `src/KnowledgeMcp/` and `goal_guard.py` on every push across Linux, macOS, and Windows to guarantee **0** outbound calls during `serve` and **0** network imports in `goal_guard.py`.
   - **SIMD `<private>` Redaction & Fail-Closed Tag Stripping:** `SearchValues<string>` fast-path strips `<private>`, `<solo_goal_state>`, `<knowledge_session_context>`, `<claude-mem-context>`, `<persisted-output>`, and `<system-reminder>` (all fail-closed if unclosed) before embedding or indexing.
   - **12-Class Secret & Prompt-Injection Guard:** Validates `fact`, `title`, `body_md`, and `tags` against 12 secret classes (never echoing values), BiDi spoofing (including `\u200E`/`\u200F`/`\u2060`), and prompt injections; neutralizes tampered rows and `SimilarExisting` neighbors at read time; enforces `0600` DB permissions on Linux/macOS.
-- **4. Proof-Driven 4-Agent Autonomous `/goal` Harness + Opt-In On-Device LLM Auto-Summarizer (`$0`)**
+- **5. Proof-Driven 4-Agent Autonomous `/goal` Harness + Opt-In On-Device LLM Auto-Summarizer (`$0`)**
   - Bundled `plugins/solo-goal-harness` runs across **Antigravity**, **Claude Code**, **Gemini CLI**, and **Codex CLI**: blocks destructive commands, 12 secret leaks (scanning only added `+` lines in `apply_patch`), shell test-bypass flags (`--no-verify`, `-DskipTests`), and untrusted-repo `verifyCommand` payloads, plus project-scoped `PreToolUse(Read)` gotcha hints (`<= 300 B`).
-- **5. Local Multimodal Document Ingestion (`v2.7.0` — Works With OR Without an On-Device LLM)**
+- **6. Local Multimodal Document Ingestion (introduced in `v2.7.0` — Works With OR Without an On-Device LLM)**
   - Run `KnowledgeMcp import <file-or-dir>` to index `.md`, `.txt`, `.pdf` (including automatic scanned-PDF OCR), `.xlsx`, `.csv`/`.tsv`, `.docx`, `.pptx`, `.svg`, and images (`.png`/`.jpg`/`.webp`/`.gif`/`.bmp`) into structured Markdown (`## Page N`, `## Sheet: <name>`, `## Slide N`, `## Extracted Text`).
   - **Zero On-Device LLM Required:** All text/office/PDF parsing is pure code, and images/scanned PDFs use **`--ocr`** (or automatic fallback when `--vision` finds no Ollama) powered by **built-in OS OCR** — **Windows `Windows.Media.Ocr` (~0.5s)**, **macOS Apple Vision (`osascript`)**, or **Linux `tesseract` CLI** at `$0`. When Ollama (`qwen3.5:4b`) is installed, `--vision` adds semantic diagram/UI summaries.
-  - **Still 9 MCP tools, still Schema v2, zero binary BLOBs in SQLite:** immediately searchable via `search_tech_radar` and sliceable via `get_item(section="Sheet: Pricing" | "Page 2", query="...")` (>80% token reduction), hardened against XXE, ZIP bombs, path traversal, secrets, and prompt-injected screenshots.
+  - **Still 9 MCP tools, Schema v3, zero binary BLOBs in SQLite:** immediately searchable via `search_tech_radar` and sliceable via `get_item(section="Sheet: Pricing" | "Page 2", query="...")` (>80% token reduction), hardened against XXE, ZIP bombs, path traversal, secrets, and prompt-injected screenshots.
 
 ---
 
-## Local Multimodal Document Support Matrix (`v2.7.0`)
+## Local Multimodal Document Support Matrix (introduced in `v2.7.0`)
 
 | Format | Extractor (Needs On-Device LLM?) | Extra Dependency | Structured Output (`get_item(section)` Ready) | Security & Performance Guards |
 | :--- | :--- | :---: | :--- | :--- |
@@ -143,14 +156,15 @@ python ~/.gemini/config/plugins/solo-goal-harness/scripts/goal_guard.py config -
 | **3-Layer disclosure (`index` -> `timeline` -> `query` excerpt)** | **Yes (`queries[]`, `around_id="auto"`, batch `get_item(ids, query)`, `backlinks`, `knowledge://stats`)** | Yes (`search`/`timeline`/`get`) | Smart snippets (`ctx_search`) | Full facts | Markdown files |
 | **Privacy & security guarantees** | **CI zero-telemetry · `<private>` · 12 secrets · BiDi/injection · `0600` DB** | `<private>` tags | CI zero-telemetry · proxy surface | Cloud/API dependent | Local files |
 | **Code staleness & bitemporal history** | **`related_files` -> `isStale` · `validTo`/`supersededBy`** | Session timeline | Session events | Versioning | Manual notes |
+| **Cross-device sync** | **Op-Log file sync (`sync --dir`, 0 servers)** | — | — | — | — |
 | **Deterministic 4-agent `/goal` hooks** | **Bundled `solo-goal-harness` (0 deps)** | Capture hooks | Proxy/compaction hooks | — | — |
 | **License** | **MIT** | AGPL-3.0 | ELv2 (source-available) | Apache-2.0 | AGPL-3.0 |
 
 ---
 
-## Measured Performance
+## Measured Performance (`v2.6.0` Baseline)
 
-Measured with `bench/KnowledgeMcp.Bench` (`--docs 1000 --memories 500 --iterations 200 --repeat 3`, real `multilingual-e5-small` ONNX + `sqlite-vec`, Windows x64 `i7-1360P` CPU):
+Measured on `v2.6.0` with `bench/KnowledgeMcp.Bench` (`--docs 1000 --memories 500 --iterations 200 --repeat 3`, real `multilingual-e5-small` ONNX + `sqlite-vec`, Windows x64 `i7-1360P` CPU):
 
 | Workload (p50 latency) | `v2.0.0` Baseline | `v2.6.0` (Uncached) | `v2.6.0` (`ReadCache`) | Speedup vs `v2.0.0` |
 | :--- | :---: | :---: | :---: | :---: |
@@ -168,27 +182,29 @@ Measured with `bench/KnowledgeMcp.Bench` (`--docs 1000 --memories 500 --iteratio
 > 585x–3,010x speedups apply to repeated reads served from cross-process `PRAGMA data_version` + table-scoped `doc_write_gen`/`mem_write_gen` `ReadCache` (`0.004–0.006 ms`). Since `v2.6.0`, calling `remember()` no longer invalidates `knowledge_docs` cache entries or document SIMD vector snapshots; uncached paths deliver consistent sub-3ms retrieval via Dual-FTS5, in-memory SIMD, single `UNION ALL` context queries, and zero-copy `OrtValue` ONNX (`✓ 3.4 ms`).
 
 <details>
-<summary>Live <code>KnowledgeMcp doctor</code> output (<code>v2.6.0</code> · hardware probe · <code>Local LLM: READY</code> · Embedding Fit Matrix & Skill Hygiene)</summary>
+<summary>Live <code>KnowledgeMcp doctor</code> output (<code>v2.8.0</code> · Schema v3 · hardware probe · <code>Local LLM</code> / <code>Local OCR</code> · Embedding Fit Matrix & Skill Hygiene)</summary>
 
 ```text
 ======================================================================
- KnowledgeMcp Doctor — v2.6.0 (win-x64)
+ KnowledgeMcp Doctor — v2.8.0 (win-x64)
 ======================================================================
  Hardware       : 16 logical cores | X64 (AVX-VNNI, AVX2)
- Memory / Disk  : 16.0 GB avail / 31.6 GB total | 649.5 GB free
+ Memory / Disk  : 17.2 GB avail / 31.6 GB total | 635.6 GB free
  ONNX Tuning    : intra_op=6, inter_op=1, batch_parallel=4
  DB Path        : ~/.knowledge-mcp/knowledge.sqlite
- SQLite WAL     : OK (schema v2, WAL 100.6 KB)
- Knowledge Docs : 451 docs (451 vectorized, 0 orphan vec)
- Agent Memories : 33 active (33 vectorized, 0 orphan vec)
+ SQLite WAL     : OK (schema v3, WAL 120.7 KB)
+ Knowledge Docs : 1338 docs (1338 vectorized, 0 orphan vec)
+ Agent Memories : 47 active (47 vectorized, 0 orphan vec)
  sqlite-vec     : LOADED
  Local ONNX     : READY (multilingual-e5-small)
- ONNX Latency   : cold=1338.8 ms | warm median=✓ 3.4 ms (384-dim cosine)
+ ONNX Latency   : cold=1133.6 ms | warm median=✓ 3.4 ms (384-dim cosine)
  Skill Hygiene  : PASS (3 skills scanned, 0 issues)
  MCP Clients    : Antigravity, Gemini CLI
- Local LLM      : READY (ollama: qwen3.5:4b — enable via 'goal_guard.py config --set localSummarizer=ollama --set localLlmModel=qwen3.5:4b')
+ Local LLM      : READY (ollama: qwen3.5:4b [vision] — enable via 'goal_guard.py config --set localSummarizer=ollama --set localLlmModel=qwen3.5:4b')
+ Local OCR      : READY (Windows.Media.Ocr built-in — zero LLM required)
+ Import Formats : .md, .txt, .pdf (+scanned OCR), .xlsx, .csv/.tsv, .docx, .pptx, .svg, images (--ocr | --vision)
 ----------------------------------------------------------------------
- Embedding Fit Matrix (Sidecar RAM budget: 6.39 GB)
+ Embedding Fit Matrix (Sidecar RAM budget: 6.90 GB)
  Profile                   Dim    Disk  Est RSS     Latency  Fit       Status
  FTS5-only                   -    0 MB    25 MB    ~ 0.5 ms  Perfect   (supported)
  multilingual-e5-small     384  123 MB   350 MB    ✓ 3.4 ms  Perfect   [ACTIVE]
@@ -213,19 +229,20 @@ flowchart LR
         GC[Gemini CLI]
     end
 
-    subgraph Engine["KnowledgeMcp v2.6 (Single .NET 11 Binary · 0 Telemetry)"]
+    subgraph Engine["KnowledgeMcp v2.8.0 (Single .NET 11 Binary · 0 Telemetry)"]
         MCP["9 MCP Tools + 3 Prompts\n+ 2 Templates + knowledge://stats"]
         SEC["ContentSecurityGuard (SIMD)\n<private> · Fail-Closed Tags · 12 Secrets · BiDi"]
         CACHE["4µs Table-Isolated ReadCache\n(PRAGMA data_version + doc/mem_write_gen)"]
         RRF["Dual-FTS5 + SIMD Vector RRF\n+ Single UNION ALL get_project_context"]
         ONNX["Zero-Copy OrtValue ONNX (3.4ms)\n+ Sidecar qcache + Opt-In Ollama qwen3.5:4b"]
-        CLI["CLI: setup --profile · doctor --fix/--json\ncollect · remember --batch-json · import/export"]
+        CLI["CLI: setup · doctor · sync --dir · eval\ncollect · remember --batch-json · import/export"]
     end
 
-    subgraph Storage["~/.knowledge-mcp/knowledge.sqlite (WAL · 0600 on Unix)"]
+    subgraph Storage["~/.knowledge-mcp/knowledge.sqlite (Schema v3 · WAL · 0600 on Unix)"]
         DOCS["knowledge_docs\n(stable rid, trailing body_md)\nADRs, Notes, Tech Radar"]
-        MEM["agent_memories\n(bitemporal valid_to + decay)\nDecisions, Gotchas, Checkpoints"]
-        MD["Markdown Vault\nnotes/*.md <-> [[wikilinks]]"]
+        MEM["agent_memories\n(ULID + HLC + slot CAS + tombstone)\nDecisions, Gotchas, Checkpoints"]
+        OPLOG["Per-Device Op-Log Sync\noplog-<device>.jsonl (git/Syncthing/folder)"]
+        MD["Markdown Backup\nnotes/*.md <-> [[wikilinks]]"]
     end
 
     Clients <--> MCP
@@ -238,6 +255,7 @@ flowchart LR
     CLI <--> SEC
     CLI <--> DOCS
     CLI <--> MEM
+    CLI <--> OPLOG
     CLI <--> MD
 ```
 
