@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Runtime.CompilerServices;
+using KnowledgeMcp.Sync;
 using Microsoft.Data.Sqlite;
 using SQLitePCL;
 
@@ -8,7 +9,9 @@ namespace KnowledgeMcp.Storage;
 public sealed class KnowledgeDb : IDisposable
 {
     public const int EmbeddingDimensions = 384;
-    public const int CurrentSchemaVersion = 2;
+    public const int CurrentSchemaVersion = 3;
+    public const string MaxValidityTs = "9999-12-31T23:59:59.999Z";
+    public const string DefaultEmbeddingModelTag = "multilingual-e5-small@384d";
     private const long AutoWalCheckpointThresholdBytes = 16L * 1024L * 1024L;
 
     private static readonly ConditionalWeakTable<sqlite3, ConnectionInitState> ConnInitCache = new();
@@ -39,11 +42,47 @@ public sealed class KnowledgeDb : IDisposable
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
             expires_at TEXT,
+            valid_from TEXT,
             valid_to TEXT,
             superseded_by TEXT,
             related_files TEXT,
+            slot_version INTEGER NOT NULL DEFAULT 1,
+            hlc TEXT,
+            device_id TEXT,
+            sync_scope TEXT NOT NULL DEFAULT 'shared',
+            deleted_at TEXT,
+            parent_hash TEXT,
+            reuse_count INTEGER NOT NULL DEFAULT 0,
+            pinned INTEGER NOT NULL DEFAULT 0,
+            detail_doc_id TEXT,
             fact TEXT NOT NULL
         );
+        """;
+
+    private const string AuxiliaryTablesV3Sql = """
+        CREATE TABLE IF NOT EXISTS kv_text (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        ) WITHOUT ROWID;
+
+        CREATE TABLE IF NOT EXISTS sync_applied_ops (
+            op_id TEXT PRIMARY KEY,
+            device_id TEXT NOT NULL,
+            hlc TEXT NOT NULL,
+            applied_at TEXT NOT NULL
+        ) WITHOUT ROWID;
+
+        CREATE TABLE IF NOT EXISTS sync_conflicts (
+            conflict_id TEXT PRIMARY KEY,
+            entity_id TEXT NOT NULL,
+            local_hlc TEXT,
+            remote_hlc TEXT,
+            local_version INTEGER,
+            remote_version INTEGER,
+            remote_payload TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        ) WITHOUT ROWID;
         """;
 
     private const string AuxiliaryTablesV2Sql = """
@@ -245,6 +284,8 @@ public sealed class KnowledgeDb : IDisposable
     public string ConnectionString { get; }
     public string? VecExtensionPath { get; }
     public bool VectorEnabled { get; private set; }
+    public string DeviceId { get; private set; } = "local";
+    public HybridLogicalClock Clock { get; private set; } = new("local");
     internal InMemoryVectorIndex VectorIndex { get; }
 
     private KnowledgeDb(string dbPath, string? vecExtensionPath)
@@ -698,15 +739,21 @@ public sealed class KnowledgeDb : IDisposable
                     if (hasDocsInTx || hasMemoriesInTx)
                     {
                         MigrateLegacyTablesToV2(connection, tx, hasDocsInTx, hasMemoriesInTx);
+                        UpgradeSchemaV2ToV3(connection, tx);
                     }
                     else
                     {
-                        CreateFreshSchemaV2(connection, tx);
+                        CreateFreshSchemaV3(connection, tx);
                     }
                 }
-                else
+                else if (versionInTx == 1)
                 {
                     UpgradeSchemaV1ToV2(connection, tx);
+                    UpgradeSchemaV2ToV3(connection, tx);
+                }
+                else if (versionInTx == 2)
+                {
+                    UpgradeSchemaV2ToV3(connection, tx);
                 }
 
                 ExecuteNonQuery(connection, tx, $"PRAGMA user_version = {CurrentSchemaVersion};");
@@ -714,6 +761,8 @@ public sealed class KnowledgeDb : IDisposable
 
             tx.Commit();
         }
+
+        EnsureDeviceIdentityAndModelTag(connection);
 
         if (string.IsNullOrEmpty(VecExtensionPath))
         {
@@ -762,12 +811,95 @@ public sealed class KnowledgeDb : IDisposable
         sourceConnection.BackupDatabase(backupConnection);
     }
 
-    private static void CreateFreshSchemaV2(SqliteConnection connection, SqliteTransaction tx)
+    public string? CreateOnlineSnapshot(string suffix)
+    {
+        if (_isMemoryDb || !File.Exists(DbPath))
+        {
+            return null;
+        }
+
+        var backupPath = DbPath + suffix;
+        using var sourceConnection = OpenConnection(loadVec: false);
+        var backupConnStr = new SqliteConnectionStringBuilder
+        {
+            DataSource = backupPath,
+            Mode = SqliteOpenMode.ReadWriteCreate,
+            Pooling = false
+        }.ToString();
+
+        using var backupConnection = new SqliteConnection(backupConnStr);
+        backupConnection.Open();
+        sourceConnection.BackupDatabase(backupConnection);
+        return backupPath;
+    }
+
+    private void EnsureDeviceIdentityAndModelTag(SqliteConnection connection)
+    {
+        string? deviceId = null;
+        using (var cmd = connection.CreateCommand())
+        {
+            cmd.CommandText = "SELECT value FROM kv_text WHERE key = 'device_id' LIMIT 1;";
+            deviceId = cmd.ExecuteScalar() as string;
+        }
+
+        if (string.IsNullOrWhiteSpace(deviceId))
+        {
+            var host = TextFormatting.Slugify(Environment.MachineName, maxLength: 16);
+            deviceId = $"{host}-{UlidGenerator.NewUlid()[..8].ToLowerInvariant()}";
+            using var ins = connection.CreateCommand();
+            ins.CommandText = """
+                INSERT OR IGNORE INTO kv_text(key, value) VALUES ('device_id', $dev);
+                INSERT OR IGNORE INTO kv_text(key, value) VALUES ('embedding_model', $model);
+                """;
+            ins.Parameters.AddWithValue("$dev", deviceId);
+            ins.Parameters.AddWithValue("$model", DefaultEmbeddingModelTag);
+            ins.ExecuteNonQuery();
+
+            using var reread = connection.CreateCommand();
+            reread.CommandText = "SELECT value FROM kv_text WHERE key = 'device_id' LIMIT 1;";
+            deviceId = reread.ExecuteScalar() as string ?? deviceId;
+        }
+
+        DeviceId = deviceId;
+        Clock = new HybridLogicalClock(deviceId);
+    }
+
+    private static void CreateFreshSchemaV3(SqliteConnection connection, SqliteTransaction tx)
     {
         ExecuteNonQuery(connection, tx, KnowledgeDocsTableSql);
         ExecuteNonQuery(connection, tx, AgentMemoriesTableSql);
         ExecuteNonQuery(connection, tx, AuxiliaryTablesV2Sql);
+        ExecuteNonQuery(connection, tx, AuxiliaryTablesV3Sql);
         ExecuteNonQuery(connection, tx, IndexesTriggersAndFtsSql);
+    }
+
+    private static void UpgradeSchemaV2ToV3(SqliteConnection connection, SqliteTransaction tx)
+    {
+        var cols = GetTableColumns(connection, tx, "agent_memories");
+        (string Col, string Sql)[] additions =
+        [
+            ("valid_from", "ALTER TABLE agent_memories ADD COLUMN valid_from TEXT;"),
+            ("slot_version", "ALTER TABLE agent_memories ADD COLUMN slot_version INTEGER NOT NULL DEFAULT 1;"),
+            ("hlc", "ALTER TABLE agent_memories ADD COLUMN hlc TEXT;"),
+            ("device_id", "ALTER TABLE agent_memories ADD COLUMN device_id TEXT;"),
+            ("sync_scope", "ALTER TABLE agent_memories ADD COLUMN sync_scope TEXT NOT NULL DEFAULT 'shared';"),
+            ("deleted_at", "ALTER TABLE agent_memories ADD COLUMN deleted_at TEXT;"),
+            ("parent_hash", "ALTER TABLE agent_memories ADD COLUMN parent_hash TEXT;"),
+            ("reuse_count", "ALTER TABLE agent_memories ADD COLUMN reuse_count INTEGER NOT NULL DEFAULT 0;"),
+            ("pinned", "ALTER TABLE agent_memories ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;"),
+            ("detail_doc_id", "ALTER TABLE agent_memories ADD COLUMN detail_doc_id TEXT;")
+        ];
+
+        foreach (var (col, sql) in additions)
+        {
+            if (!cols.Contains(col))
+            {
+                ExecuteNonQuery(connection, tx, sql);
+            }
+        }
+
+        ExecuteNonQuery(connection, tx, "UPDATE agent_memories SET valid_from = created_at WHERE valid_from IS NULL;");
+        ExecuteNonQuery(connection, tx, AuxiliaryTablesV3Sql);
     }
 
     private static void MigrateLegacyTablesToV2(

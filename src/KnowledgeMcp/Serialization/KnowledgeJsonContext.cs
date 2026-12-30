@@ -2,9 +2,11 @@ using System.Text.Json.Serialization;
 using KnowledgeMcp.Cli;
 using KnowledgeMcp.Collectors;
 using KnowledgeMcp.Diagnostics;
+using KnowledgeMcp.Eval;
 using KnowledgeMcp.Mcp;
 using KnowledgeMcp.Memory;
 using KnowledgeMcp.Storage;
+using KnowledgeMcp.Sync;
 
 namespace KnowledgeMcp.Serialization;
 
@@ -33,6 +35,11 @@ namespace KnowledgeMcp.Serialization;
 [JsonSerializable(typeof(DoctorFixResult))]
 [JsonSerializable(typeof(LocalLlmProbeReport))]
 [JsonSerializable(typeof(LocalOcrProbeReport))]
+[JsonSerializable(typeof(EvalReport))]
+[JsonSerializable(typeof(EvalQueryResult))]
+[JsonSerializable(typeof(IReadOnlyList<EvalQueryResult>))]
+[JsonSerializable(typeof(SyncOpRecord))]
+[JsonSerializable(typeof(SyncReport))]
 [JsonSerializable(typeof(CliRememberItem))]
 [JsonSerializable(typeof(List<CliRememberItem>))]
 [JsonSerializable(typeof(CliRememberBatchResult))]

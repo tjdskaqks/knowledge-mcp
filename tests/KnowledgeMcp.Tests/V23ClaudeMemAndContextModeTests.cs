@@ -41,7 +41,7 @@ public sealed class V23ClaudeMemAndContextModeTests : IDisposable
         var cache = new ReadCache(db);
         var tools = new MemoryTools(repo, embeddingProvider: null, cache: cache);
 
-        var t0 = new DateTimeOffset(2026, 12, 10, 10, 0, 0, TimeSpan.Zero);
+        var t0 = DateTimeOffset.UtcNow.AddHours(-2);
         var m1 = await repo.RememberAsync("Step 1: chose SQLite WAL.", "decision", "timeline-app", nowOverride: t0);
         var m2 = await repo.RememberAsync("Step 2: hit Windows BOM bug.", "gotcha", "timeline-app", nowOverride: t0.AddMinutes(10));
         var m3 = await repo.RememberAsync("Step 3: added utf-8-sig decode.", "decision", "timeline-app", nowOverride: t0.AddMinutes(20));

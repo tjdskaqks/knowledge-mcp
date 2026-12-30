@@ -274,7 +274,7 @@ public sealed class StdioServerEndToEndTests : IDisposable
         var statsRes = await client.ReadResourceAsync("knowledge://stats");
         var statsText = Assert.IsType<TextResourceContents>(Assert.Single(statsRes.Contents)).Text;
         using var statsJson = JsonDocument.Parse(statsText);
-        Assert.Equal(2, statsJson.RootElement.GetProperty("schemaVersion").GetInt32());
+        Assert.Equal(3, statsJson.RootElement.GetProperty("schemaVersion").GetInt32());
         Assert.True(statsJson.RootElement.GetProperty("estimatedTokensSaved").GetInt64() >= 0);
     }
 

@@ -874,13 +874,22 @@ def lookup_project_session_memories(project_slug: str, max_items: int = 12) -> l
     try:
         cur = conn.cursor()
         now_iso = utc_now_iso()
-        cur.execute(
+        cols = {row[1] for row in cur.execute("PRAGMA table_info(agent_memories)").fetchall()}
+        has_v3_pack = "pinned" in cols and "reuse_count" in cols
+        order_sql = (
             """
-            SELECT id, category, fact, related_files
-            FROM agent_memories
-            WHERE valid_to IS NULL
-              AND (expires_at IS NULL OR expires_at > ?)
-              AND project = ?
+            ORDER BY COALESCE(pinned, 0) DESC,
+            CASE category
+                WHEN 'checkpoint' THEN 0
+                WHEN 'handoff' THEN 1
+                WHEN 'todo' THEN 2
+                WHEN 'gotcha' THEN 3
+                WHEN 'decision' THEN 4
+                ELSE 5
+            END, updated_at DESC, COALESCE(reuse_count, 0) DESC
+            """
+            if has_v3_pack
+            else """
             ORDER BY CASE category
                 WHEN 'checkpoint' THEN 0
                 WHEN 'handoff' THEN 1
@@ -889,6 +898,18 @@ def lookup_project_session_memories(project_slug: str, max_items: int = 12) -> l
                 WHEN 'decision' THEN 4
                 ELSE 5
             END, updated_at DESC
+            """
+        )
+        deleted_filter = "AND deleted_at IS NULL" if "deleted_at" in cols else ""
+        cur.execute(
+            f"""
+            SELECT id, category, fact, related_files
+            FROM agent_memories
+            WHERE valid_to IS NULL
+              {deleted_filter}
+              AND (expires_at IS NULL OR expires_at > ?)
+              AND project = ?
+            {order_sql}
             LIMIT ?
             """,
             (now_iso, project_slug, max_items),

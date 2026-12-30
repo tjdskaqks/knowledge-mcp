@@ -10,14 +10,22 @@ public sealed record MemoryItem(
     string? RelatedFiles = null,
     bool? IsStale = null,
     string? ValidTo = null,
-    string? SupersededBy = null);
+    string? SupersededBy = null,
+    string? DetailDocId = null,
+    int? SlotVersion = null,
+    string? SyncScope = null,
+    int? ReuseCount = null,
+    bool? Pinned = null);
 
 public sealed record RememberResult(
     string Status,
     MemoryItem Memory,
     string? SupersededId = null,
     IReadOnlyList<MemoryItem>? SimilarExisting = null,
-    string? Hint = null);
+    string? Hint = null,
+    IReadOnlyList<string>? SimilarIds = null,
+    bool? WasSplit = null,
+    string? DetailDocId = null);
 
 public sealed record ProjectContextResult(
     string Project,

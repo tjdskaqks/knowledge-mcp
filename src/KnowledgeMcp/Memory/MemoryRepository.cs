@@ -14,8 +14,21 @@ public sealed class MemoryRepository(KnowledgeDb db)
     public const int DefaultTransientTtlDays = 14;
     public const int DefaultCheckpointTtlDays = 7;
     private const double MergeDistanceThreshold = 0.08;
-    private const double ConflictDistanceThreshold = 0.22;
+    private const double DefaultConflictDistanceThreshold = 0.22;
     private const double VectorRecallDistanceThreshold = 0.85;
+
+    internal static double ResolveConflictDistanceThreshold()
+    {
+        var raw = Environment.GetEnvironmentVariable("KNOWLEDGE_MCP_SIMILAR_THRESHOLD");
+        if (!string.IsNullOrWhiteSpace(raw)
+            && double.TryParse(raw.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed)
+            && !double.IsNaN(parsed) && !double.IsInfinity(parsed))
+        {
+            return Math.Clamp(parsed, 0.05, 0.60);
+        }
+
+        return DefaultConflictDistanceThreshold;
+    }
     private const double ProjectRecallBoost = 0.002;
     private const double RecencyWeight = 0.003;
     private const double StalePenalty = -0.004;
@@ -34,8 +47,9 @@ public sealed class MemoryRepository(KnowledgeDb db)
 
     internal long GetMemWriteGenerationFast() => db.GetMemWriteGenerationFast();
 
-    public static string NormalizeAndValidateFact(string fact)
+    public static (string Summary, string? FullDetailBody, bool WasSplit, string SyncScope) NormalizeAndSplitFact(string fact)
     {
+        var hadPrivateTag = !string.IsNullOrEmpty(fact) && fact.Contains("<private", StringComparison.OrdinalIgnoreCase);
         var stripped = ContentSecurityGuard.StripPrivateAndContextTags(fact);
         var normalizedFact = TextFormatting.CollapseWhitespace(stripped);
         if (string.IsNullOrEmpty(normalizedFact))
@@ -50,13 +64,6 @@ public sealed class MemoryRepository(KnowledgeDb db)
                 nameof(fact));
         }
 
-        if (normalizedFact.Length > MaxFactLength)
-        {
-            throw new ArgumentException(
-                $"fact exceeds {MaxFactLength} characters ({normalizedFact.Length}). Pass a concise atomic memory to remember, or use add_note for long markdown documents.",
-                nameof(fact));
-        }
-
         var threat = ContentSecurityGuard.DetectMemoryThreat(normalizedFact);
         if (threat is not null)
         {
@@ -65,8 +72,19 @@ public sealed class MemoryRepository(KnowledgeDb db)
                 nameof(fact));
         }
 
-        return normalizedFact;
+        var syncScope = hadPrivateTag ? "local_only" : "shared";
+        if (normalizedFact.Length <= MaxFactLength)
+        {
+            return (normalizedFact, null, false, syncScope);
+        }
+
+        // Deterministic zero-LLM split: preserve <=500-char summary + full lossless detail document
+        var summary = TextFormatting.NormalizeSummary(normalizedFact, normalizedFact, MaxFactLength);
+        return (summary, stripped.Trim(), true, syncScope);
     }
+
+    public static string NormalizeAndValidateFact(string fact)
+        => NormalizeAndSplitFact(fact).Summary;
 
     public static string NormalizeAndValidateCategory(string category)
     {
@@ -181,7 +199,9 @@ public sealed class MemoryRepository(KnowledgeDb db)
         CancellationToken ct = default,
         bool alreadyValidated = false)
     {
-        var normalizedFact = alreadyValidated ? fact : NormalizeAndValidateFact(fact);
+        var (normalizedFact, fullDetailBody, wasSplit, syncScope) = alreadyValidated
+            ? (fact, (string?)null, false, "shared")
+            : NormalizeAndSplitFact(fact);
         var normalizedCategory = alreadyValidated ? category : NormalizeAndValidateCategory(category);
         var normalizedProject = alreadyValidated ? (project ?? "global") : NormalizeProject(project);
         var normalizedSlot = NormalizeSlot(slot);
@@ -189,6 +209,25 @@ public sealed class MemoryRepository(KnowledgeDb db)
         var now = nowOverride ?? DateTimeOffset.UtcNow;
         var nowStr = KnowledgeRepository.FormatUtc(now);
         var expiresAtStr = ComputeExpiresAt(normalizedCategory, ttlDays, now);
+        string? detailDocId = null;
+
+        if (wasSplit && !string.IsNullOrWhiteSpace(fullDetailBody))
+        {
+            detailDocId = $"note:mem-detail-{UlidGenerator.NewUlid(now).ToLowerInvariant()}";
+            var docsRepo = new KnowledgeRepository(db);
+            var detailTitle = TextFormatting.NormalizeSummary(normalizedFact, detailDocId, 100);
+            var detailBody = $"# {detailTitle}\n\n- Project: `{normalizedProject}`\n- Category: `{normalizedCategory}`\n\n## Full Detail\n\n{fullDetailBody}";
+            await docsRepo.UpsertAsync(new KnowledgeDocument(
+                Id: detailDocId,
+                Kind: "note",
+                Title: detailTitle,
+                SourceUrl: null,
+                PublishedAt: now,
+                OneLineSummary: TextFormatting.NormalizeSummary(normalizedFact, detailTitle),
+                Tags: $"note,memory-detail,{normalizedProject},{normalizedCategory}",
+                BodyMd: detailBody,
+                CollectedAt: now), ct);
+        }
 
         await using var connection = db.OpenConnection(loadVec: db.VectorEnabled);
         await using var transaction = connection.BeginTransaction(deferred: false);
@@ -198,7 +237,7 @@ public sealed class MemoryRepository(KnowledgeDb db)
         var isCheckpoint = string.Equals(normalizedCategory, "checkpoint", StringComparison.Ordinal);
         var plannedNewId = normalizedSlot is not null
             ? $"mem:{normalizedProject}:{normalizedCategory}:{normalizedSlot}"
-            : $"mem:{Guid.NewGuid().ToString("N")[..12]}";
+            : $"mem:{UlidGenerator.NewUlid(now).ToLowerInvariant()}";
 
         string? actualSupersededId = null;
         if (!string.IsNullOrWhiteSpace(supersedeId))
@@ -244,13 +283,18 @@ public sealed class MemoryRepository(KnowledgeDb db)
                         expiresAtStr,
                         normalizedFiles,
                         embedding,
-                        ct);
+                        ct,
+                        incrementReuse: false,
+                        detailDocId: detailDocId);
 
                     await transaction.CommitAsync(ct);
                     return new RememberResult(
                         Status: "updated_slot",
-                        Memory: new MemoryItem(slotId, normalizedProject, normalizedCategory, normalizedFact, nowStr, expiresAtStr, normalizedFiles, ComputeStaleFlag(normalizedFiles, nowStr)),
-                        SupersededId: actualSupersededId);
+                        Memory: new MemoryItem(slotId, normalizedProject, normalizedCategory, normalizedFact, nowStr, expiresAtStr, normalizedFiles, ComputeStaleFlag(normalizedFiles, nowStr), DetailDocId: detailDocId, SyncScope: syncScope),
+                        SupersededId: actualSupersededId,
+                        Hint: wasSplit ? $"Input exceeded {MaxFactLength} chars and was losslessly split into linked document '{detailDocId}'." : null,
+                        WasSplit: wasSplit ? true : null,
+                        DetailDocId: detailDocId);
                 }
 
                 var archivedSlotId = await BuildUniqueArchiveSlotIdAsync(connection, transaction, slotId, now, ct);
@@ -319,7 +363,9 @@ public sealed class MemoryRepository(KnowledgeDb db)
                 expiresAtStr,
                 mergedExactFiles,
                 embedding,
-                ct);
+                ct,
+                incrementReuse: true,
+                detailDocId: detailDocId);
 
             if (actualSupersededId is not null && !isCheckpoint)
             {
@@ -329,14 +375,16 @@ public sealed class MemoryRepository(KnowledgeDb db)
             await transaction.CommitAsync(ct);
             return new RememberResult(
                 Status: "merged_duplicate",
-                Memory: new MemoryItem(exactMatch.Value.Id, normalizedProject, normalizedCategory, normalizedFact, nowStr, expiresAtStr, mergedExactFiles, ComputeStaleFlag(mergedExactFiles, nowStr)),
-                SupersededId: actualSupersededId);
+                Memory: new MemoryItem(exactMatch.Value.Id, normalizedProject, normalizedCategory, normalizedFact, nowStr, expiresAtStr, mergedExactFiles, ComputeStaleFlag(mergedExactFiles, nowStr), DetailDocId: detailDocId, SyncScope: syncScope),
+                SupersededId: actualSupersededId,
+                WasSplit: wasSplit ? true : null,
+                DetailDocId: detailDocId);
         }
 
         List<MemoryItem>? similarExisting = null;
         if (db.VectorEnabled && embedding is { Length: KnowledgeDb.EmbeddingDimensions } vec)
         {
-            var neighbors = await FindVectorNeighborsAsync(connection, transaction, vec, normalizedProject, nowStr, ConflictDistanceThreshold, limit: 5, ct);
+            var neighbors = await FindVectorNeighborsAsync(connection, transaction, vec, normalizedProject, nowStr, ResolveConflictDistanceThreshold(), limit: 5, ct);
             if (neighbors.Count > 0)
             {
                 var closest = neighbors[0];
@@ -355,7 +403,9 @@ public sealed class MemoryRepository(KnowledgeDb db)
                         expiresAtStr,
                         normalizedFiles ?? closest.Item.RelatedFiles,
                         vec,
-                        ct);
+                        ct,
+                        incrementReuse: true,
+                        detailDocId: detailDocId);
 
                     if (actualSupersededId is not null && !isCheckpoint)
                     {
@@ -366,8 +416,10 @@ public sealed class MemoryRepository(KnowledgeDb db)
                     var mergedFiles = normalizedFiles ?? closest.Item.RelatedFiles;
                     return new RememberResult(
                         Status: "merged_duplicate",
-                        Memory: new MemoryItem(closest.Item.Id, normalizedProject, normalizedCategory, normalizedFact, nowStr, expiresAtStr, mergedFiles, ComputeStaleFlag(mergedFiles, nowStr)),
-                        SupersededId: actualSupersededId);
+                        Memory: new MemoryItem(closest.Item.Id, normalizedProject, normalizedCategory, normalizedFact, nowStr, expiresAtStr, mergedFiles, ComputeStaleFlag(mergedFiles, nowStr), DetailDocId: detailDocId, SyncScope: syncScope),
+                        SupersededId: actualSupersededId,
+                        WasSplit: wasSplit ? true : null,
+                        DetailDocId: detailDocId);
                 }
 
                 similarExisting = [.. neighbors.Select(static n => n.Item)];
@@ -385,7 +437,9 @@ public sealed class MemoryRepository(KnowledgeDb db)
             nowStr,
             expiresAtStr,
             normalizedFiles,
-            ct);
+            ct,
+            syncScope: syncScope,
+            detailDocId: detailDocId);
 
         if (db.VectorEnabled && embedding is { Length: KnowledgeDb.EmbeddingDimensions } insertVec)
         {
@@ -394,16 +448,26 @@ public sealed class MemoryRepository(KnowledgeDb db)
 
         await transaction.CommitAsync(ct);
 
-        var hint = similarExisting is { Count: > 0 }
+        var splitHint = wasSplit ? $"Input exceeded {MaxFactLength} chars and was losslessly split into linked document '{detailDocId}'." : null;
+        var similarHint = similarExisting is { Count: > 0 }
             ? "Similar memory already exists. If the policy/state changed, replace it via supersede_id or remove the outdated entry via forget."
+            : null;
+        var hint = splitHint is not null && similarHint is not null
+            ? $"{splitHint} {similarHint}"
+            : splitHint ?? similarHint;
+        var similarIds = similarExisting is { Count: > 0 }
+            ? similarExisting.Select(static x => x.Id).ToArray()
             : null;
 
         return new RememberResult(
             Status: "created",
-            Memory: new MemoryItem(newId, normalizedProject, normalizedCategory, normalizedFact, nowStr, expiresAtStr, normalizedFiles, ComputeStaleFlag(normalizedFiles, nowStr)),
+            Memory: new MemoryItem(newId, normalizedProject, normalizedCategory, normalizedFact, nowStr, expiresAtStr, normalizedFiles, ComputeStaleFlag(normalizedFiles, nowStr), DetailDocId: detailDocId, SyncScope: syncScope),
             SupersededId: actualSupersededId,
             SimilarExisting: similarExisting,
-            Hint: hint);
+            Hint: hint,
+            SimilarIds: similarIds,
+            WasSplit: wasSplit ? true : null,
+            DetailDocId: detailDocId);
     }
 
     public Task<IReadOnlyList<MemoryItem>> RecallAsync(
@@ -1336,17 +1400,27 @@ public sealed class MemoryRepository(KnowledgeDb db)
         string? expiresAt,
         string? relatedFiles,
         ReadOnlyMemory<float>? embedding,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool incrementReuse = false,
+        string? detailDocId = null)
     {
+        var hlc = db.Clock.Next().Format();
+        var factHash = TextFormatting.ComputeContentHash(id, category, fact);
         await using var cmd = connection.CreateCommand();
         cmd.Transaction = transaction;
-        cmd.CommandText = """
+        cmd.CommandText = $"""
             UPDATE agent_memories
             SET category = $category,
                 fact = $fact,
                 updated_at = $updatedAt,
                 expires_at = $expiresAt,
-                related_files = $relatedFiles
+                related_files = $relatedFiles,
+                slot_version = slot_version + 1,
+                hlc = $hlc,
+                device_id = $deviceId,
+                parent_hash = $parentHash,
+                detail_doc_id = COALESCE($detailDocId, detail_doc_id)
+                {(incrementReuse ? ", reuse_count = reuse_count + 1" : "")}
             WHERE id = $id;
             """;
         cmd.Parameters.AddWithValue("$category", category);
@@ -1354,6 +1428,10 @@ public sealed class MemoryRepository(KnowledgeDb db)
         cmd.Parameters.AddWithValue("$updatedAt", updatedAt);
         cmd.Parameters.AddWithValue("$expiresAt", (object?)expiresAt ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$relatedFiles", (object?)relatedFiles ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$hlc", hlc);
+        cmd.Parameters.AddWithValue("$deviceId", db.DeviceId);
+        cmd.Parameters.AddWithValue("$parentHash", factHash);
+        cmd.Parameters.AddWithValue("$detailDocId", (object?)detailDocId ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$id", id);
         await cmd.ExecuteNonQueryAsync(ct);
 
@@ -1375,7 +1453,7 @@ public sealed class MemoryRepository(KnowledgeDb db)
         }
     }
 
-    private static async Task<long> InsertMemoryCoreAsync(
+    private async Task<long> InsertMemoryCoreAsync(
         SqliteConnection connection,
         SqliteTransaction transaction,
         string id,
@@ -1385,13 +1463,23 @@ public sealed class MemoryRepository(KnowledgeDb db)
         string nowStr,
         string? expiresAt,
         string? relatedFiles,
-        CancellationToken ct)
+        CancellationToken ct,
+        string syncScope = "shared",
+        string? detailDocId = null)
     {
+        var hlc = db.Clock.Next().Format();
+        var factHash = TextFormatting.ComputeContentHash(id, category, fact);
         await using var cmd = connection.CreateCommand();
         cmd.Transaction = transaction;
         cmd.CommandText = """
-            INSERT INTO agent_memories (id, project, category, fact, created_at, updated_at, expires_at, related_files)
-            VALUES ($id, $project, $category, $fact, $createdAt, $updatedAt, $expiresAt, $relatedFiles);
+            INSERT INTO agent_memories (
+                id, project, category, fact, created_at, updated_at, expires_at,
+                valid_from, related_files, slot_version, hlc, device_id, sync_scope, parent_hash, detail_doc_id
+            )
+            VALUES (
+                $id, $project, $category, $fact, $createdAt, $updatedAt, $expiresAt,
+                $validFrom, $relatedFiles, 1, $hlc, $deviceId, $syncScope, $parentHash, $detailDocId
+            );
             SELECT last_insert_rowid();
             """;
         cmd.Parameters.AddWithValue("$id", id);
@@ -1401,7 +1489,13 @@ public sealed class MemoryRepository(KnowledgeDb db)
         cmd.Parameters.AddWithValue("$createdAt", nowStr);
         cmd.Parameters.AddWithValue("$updatedAt", nowStr);
         cmd.Parameters.AddWithValue("$expiresAt", (object?)expiresAt ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$validFrom", nowStr);
         cmd.Parameters.AddWithValue("$relatedFiles", (object?)relatedFiles ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$hlc", hlc);
+        cmd.Parameters.AddWithValue("$deviceId", db.DeviceId);
+        cmd.Parameters.AddWithValue("$syncScope", syncScope);
+        cmd.Parameters.AddWithValue("$parentHash", factHash);
+        cmd.Parameters.AddWithValue("$detailDocId", (object?)detailDocId ?? DBNull.Value);
 
         var scalar = await cmd.ExecuteScalarAsync(ct);
         return Convert.ToInt64(scalar, CultureInfo.InvariantCulture);

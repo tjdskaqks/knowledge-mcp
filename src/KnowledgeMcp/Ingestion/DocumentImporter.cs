@@ -202,6 +202,23 @@ public static class DocumentImporter
             }
 
             var relative = isSingleFile ? Path.GetFileName(file) : Path.GetRelativePath(rootDir, file);
+            // Workspace Jail: reject symlinks or paths escaping the import root directory
+            if (!isSingleFile && !IsPathInsideRoot(rootDir, file))
+            {
+                skippedUnsupported++;
+                var warn = $"Skipped file escaping import root (Workspace Jail): '{relative}'.";
+                warnings.Add(warn);
+                Console.Error.WriteLine($"[Import][Security] {warn}");
+                continue;
+            }
+
+            // Skip exported agent_memories markdown files so import-notes never duplicates memories as docs
+            if (isMd && IsExportedMemoriesMarkdown(file))
+            {
+                skippedUnsupported++;
+                continue;
+            }
+
             var id = BuildDocumentId(relative, ext);
             activeDiskIds.Add(id);
 
@@ -447,6 +464,71 @@ public static class DocumentImporter
     }
 
     private static bool IsRasterImage(string ext) => RasterImageExtensions.Contains(ext);
+
+    internal static bool IsPathInsideRoot(string rootDir, string filePath)
+    {
+        try
+        {
+            var fullRoot = Path.GetFullPath(rootDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var fullFile = Path.GetFullPath(filePath);
+            var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            if (!fullFile.StartsWith(fullRoot + Path.DirectorySeparatorChar, cmp))
+            {
+                return false;
+            }
+
+            // Also resolve symlink target if the file is a reparse point / symlink
+            var info = new FileInfo(fullFile);
+            if (info.LinkTarget is not null)
+            {
+                var resolved = info.ResolveLinkTarget(returnFinalTarget: true)?.FullName;
+                if (resolved is not null && !resolved.StartsWith(fullRoot + Path.DirectorySeparatorChar, cmp))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    internal static bool IsExportedMemoriesMarkdown(string filePath)
+    {
+        try
+        {
+            using var reader = new StreamReader(filePath, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+            var first = reader.ReadLine()?.Trim();
+            if (first != "---")
+            {
+                return false;
+            }
+
+            for (var i = 0; i < 12; i++)
+            {
+                var line = reader.ReadLine()?.Trim();
+                if (line is null || line == "---")
+                {
+                    break;
+                }
+
+                if (line.StartsWith("kind:", StringComparison.OrdinalIgnoreCase))
+                {
+                    var val = line["kind:".Length..].Trim();
+                    return string.Equals(val, "agent_memories", StringComparison.OrdinalIgnoreCase);
+                }
+            }
+
+            return false;
+        }
+        catch (IOException)
+        {
+            return false;
+        }
+    }
 
     private static bool HasTag(string tags, string expected)
     {

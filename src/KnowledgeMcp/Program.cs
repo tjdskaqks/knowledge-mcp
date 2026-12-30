@@ -6,11 +6,13 @@ using KnowledgeMcp;
 using KnowledgeMcp.Cli;
 using KnowledgeMcp.Collectors;
 using KnowledgeMcp.Embeddings;
+using KnowledgeMcp.Eval;
 using KnowledgeMcp.Ingestion;
 using KnowledgeMcp.Mcp;
 using KnowledgeMcp.Memory;
 using KnowledgeMcp.Serialization;
 using KnowledgeMcp.Storage;
+using KnowledgeMcp.Sync;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -33,6 +35,8 @@ return parsed.Command switch
     "export-notes" => await RunExportNotesAsync(parsed.DbPath, parsed.TargetDirectory, !parsed.NotesOnly),
     "embed" => await RunEmbedAsync(parsed.DbPath, parsed.Reindex),
     "remember" => await RunRememberCliAsync(parsed),
+    "eval" => await RunEvalCliAsync(parsed),
+    "sync" => await RunSyncCliAsync(parsed),
     "setup" => await RunSetupCommandAsync(parsed),
     "doctor" => await SetupService.RunDoctorAsync(parsed.DbPath, parsed.JsonOutput, parsed.RamMbOverride, parsed.Fix, parsed.Vacuum),
     _ => UnknownCommand(parsed.Command)
@@ -533,6 +537,64 @@ static async Task<int> RunRememberCliAsync(ParsedCli parsed)
     return result.SavedIds.Count > 0 || items.Count == 0 ? 0 : 1;
 }
 
+static async Task<int> RunEvalCliAsync(ParsedCli parsed)
+{
+    Console.OutputEncoding = Encoding.UTF8;
+    var report = await EvalHarness.RunAsync(embeddingProvider: null, topK: EvalHarness.DefaultTopK);
+    if (parsed.JsonOutput)
+    {
+        Console.WriteLine(EvalHarness.SerializeJson(report));
+    }
+    else
+    {
+        Console.WriteLine($"[Eval] version={report.Version}, topK={report.TopK}, queries={report.TotalQueries}, recall@k={report.RecallAtK:P1}, mrr={report.Mrr:F3}, dup_guard={report.DuplicateGuardPassed}, contradiction={report.ContradictionFixturePassed}, banner={report.BannerBytes}B (~{report.BannerEstTokens} tok, ok={report.BannerWithinBudget}), passed={report.Passed}");
+    }
+
+    return report.Passed ? 0 : 1;
+}
+
+static async Task<int> RunSyncCliAsync(ParsedCli parsed)
+{
+    Console.OutputEncoding = Encoding.UTF8;
+    var syncDir = parsed.SyncDir ?? parsed.TargetDirectory;
+    if (string.IsNullOrWhiteSpace(syncDir))
+    {
+        Console.Error.WriteLine("Missing sync directory. Usage: KnowledgeMcp sync --dir <sync-dir> [--dry-run] [--json] [--no-embed] [--db <path>]");
+        return 1;
+    }
+
+    using var db = KnowledgeDb.Initialize(parsed.DbPath);
+    var report = await OpLogSyncService.SyncAsync(db, syncDir, dryRun: parsed.DryRun);
+
+    if (!parsed.DryRun && !parsed.NoEmbed && (report.Added > 0 || report.Updated > 0))
+    {
+        var docsRepo = new KnowledgeRepository(db);
+        var memRepo = new MemoryRepository(db);
+        await EmbedMissingVectorsAsync(db, docsRepo);
+        var missingMems = await memRepo.GetMemoriesForEmbeddingAsync(onlyMissing: true);
+        if (missingMems.Count > 0)
+        {
+            await EmbedBatchAsync(
+                db,
+                missingMems,
+                static m => m.Id,
+                static m => LocalOnnxEmbeddingProvider.BuildMemoryEmbeddingText(m.Project, m.Category, m.Fact),
+                (batch, ct) => memRepo.UpsertMemoryVectorBatchAsync(batch, ct));
+        }
+    }
+
+    if (parsed.JsonOutput)
+    {
+        Console.WriteLine(OpLogSyncService.SerializeReportJson(report));
+    }
+    else
+    {
+        Console.WriteLine($"[Sync] device={report.DeviceId}, dry_run={report.DryRun}, exported={report.ExportedOps}, added={report.Added}, updated={report.Updated}, tombstoned={report.Tombstoned}, stale={report.SkippedStale}, conflicts={report.Conflicts}, rejected_sec={report.RejectedSecurity}, dir={report.SyncDirectory}");
+    }
+
+    return 0;
+}
+
 static int UnknownCommand(string? command)
 {
     Console.Error.WriteLine($"Unknown command: '{command}'");
@@ -552,6 +614,8 @@ static void PrintUsage()
           KnowledgeMcp import-notes <file-or-dir> [--ocr] [--vision] [--vision-model <name>] [--include-images] [--md-only] [--prune] [--force] [--no-embed] [--db <path>]
           KnowledgeMcp export-notes <out-dir> [--notes-only] [--db <path>]
           KnowledgeMcp embed [--db <path>] [--reindex]
+          KnowledgeMcp eval [--json]
+          KnowledgeMcp sync --dir <sync-dir> [--dry-run] [--json] [--no-embed] [--db <path>]
           KnowledgeMcp remember [--category <cat>] [--project <slug>] [--slot <slot>] [--ttl-days <N>] [--related-files <csv>] [--fact <text> | --stdin] [--batch-json] [--no-embed] [--db <path>]
 
         Default DB path:
@@ -593,6 +657,7 @@ static ParsedCli ParseArguments(string[] cliArgs)
     var ocr = false;
     var includeImages = false;
     var markdownOnly = false;
+    string? syncDir = null;
 
     for (var i = 0; i < cliArgs.Length; i++)
     {
@@ -659,6 +724,9 @@ static ParsedCli ParseArguments(string[] cliArgs)
             case "--vision-model" when i + 1 < cliArgs.Length:
                 visionModel = cliArgs[++i];
                 vision = true;
+                break;
+            case "--dir" when i + 1 < cliArgs.Length:
+                syncDir = cliArgs[++i];
                 break;
             case "--category" when i + 1 < cliArgs.Length:
                 category = cliArgs[++i];
@@ -746,6 +814,10 @@ static ParsedCli ParseArguments(string[] cliArgs)
                     visionModel = arg["--vision-model=".Length..];
                     vision = true;
                 }
+                else if (arg.StartsWith("--dir=", StringComparison.Ordinal))
+                {
+                    syncDir = arg["--dir=".Length..];
+                }
                 else if (command is null)
                 {
                     command = arg.ToLowerInvariant();
@@ -780,7 +852,7 @@ static ParsedCli ParseArguments(string[] cliArgs)
             "knowledge.sqlite");
     }
 
-    return new ParsedCli(command, dbPath, targetDir, showHelp, reindex, skipModel, forceModel, noPlugin, dryRun, notesOnly, clients, jsonOutput, profile, ramMbOverride, fix, vacuum, prune, force, category, project, slot, relatedFiles, fact, ttlDays, readStdin, batchJson, noEmbed, vision, visionModel, includeImages, markdownOnly, ocr);
+    return new ParsedCli(command, dbPath, targetDir, showHelp, reindex, skipModel, forceModel, noPlugin, dryRun, notesOnly, clients, jsonOutput, profile, ramMbOverride, fix, vacuum, prune, force, category, project, slot, relatedFiles, fact, ttlDays, readStdin, batchJson, noEmbed, vision, visionModel, includeImages, markdownOnly, ocr, syncDir);
 }
 
 internal sealed record ParsedCli(
@@ -815,4 +887,5 @@ internal sealed record ParsedCli(
     string? VisionModel = null,
     bool IncludeImages = false,
     bool MarkdownOnly = false,
-    bool Ocr = false);
+    bool Ocr = false,
+    string? SyncDir = null);

@@ -374,6 +374,8 @@ KnowledgeMcp import <file-or-dir> [--ocr] [--vision] [--vision-model <name>] [--
 KnowledgeMcp import-notes <file-or-dir> [--ocr] [--vision] [--vision-model <name>] [--include-images] [--md-only] [--prune] [--force] [--no-embed] [--db <path>]
 KnowledgeMcp export-notes <out-dir> [--notes-only] [--db <path>]
 KnowledgeMcp embed [--db <path>] [--reindex]
+KnowledgeMcp eval [--json]
+KnowledgeMcp sync --dir <sync-dir> [--dry-run] [--json] [--no-embed] [--db <path>]
 KnowledgeMcp remember [--category <cat>] [--project <slug>] [--slot <slot>] [--ttl-days <N>] [--related-files <csv>] [--fact <text> | --stdin] [--batch-json] [--no-embed] [--db <path>]
 
 # Run full test suite (.NET + Python plugin)
@@ -388,10 +390,17 @@ dotnet run -c Release --project bench/KnowledgeMcp.Bench -- --docs 1000 --memori
 </details>
 
 <details>
-<summary>Changelog (<code>v2.7.0</code> -> <code>v1.0.0</code>) & Product Positioning Docs</summary>
+<summary>Changelog (<code>v2.8.0</code> -> <code>v1.0.0</code>) & Product Positioning Docs</summary>
 
 - Product positioning SSOT: [`.agents/product-marketing.md`](.agents/product-marketing.md)
 - Security policy & threat model: [`SECURITY.md`](SECURITY.md)
+
+### [`v2.8.0`](https://github.com/tjdskaqks/knowledge-mcp/releases/tag/v2.8.0) — Eval Harness (`eval`), Schema v3 (ULID + HLC + Tombstones), Op-Log File Sync (`sync --dir`) & Lossless >500-Char Split (`151/151` Tests)
+> *Design rationale: Implements the 2026-12-30 AI architecture consensus (Muse, Gemini, Claude + 172-source Deep Research) for multi-device sync integrity and offline eval gates while preserving single-binary, fixed 9-tool, zero-LLM-write, zero-telemetry constraints.*
+- **Offline Evaluation Harness (`KnowledgeMcp eval [--json]`)**: Measures bilingual `Recall@k`, `MRR`, duplicate/contradiction guardrails, and `<= 2,048 B` session banner token/byte budget before any threshold or model change.
+- **Schema v3 Integrity Core (`KnowledgeDb.cs`, `UlidGenerator.cs`, `HybridLogicalClock.cs`)**: Auto-creates `.pre-schema-v3.bak` and adds monotonic ULIDs, HLC (`ts:counter:device`), `slot_version` CAS, `valid_from`/`valid_to`, tombstones (`deleted_at`), `sync_scope` (`shared`|`local_only`), `reuse_count`, `pinned`, `embedding_model` tag, and `sync_conflicts` quarantine. `export-notes` emits explicit `kind: note` frontmatter; `import-notes` automatically skips `kind: agent_memories` files and enforces Workspace Jail.
+- **Per-Device Append-Only Op-Log Sync (`KnowledgeMcp sync --dir <path> [--dry-run]`)**: Each device appends only to its own `oplog-<device>.jsonl` (excluding FTS5/embeddings, rebuilt locally), creates an automatic pre-sync online SQLite snapshot, supports `--dry-run` merge reports, isolates concurrent branch conflicts via HLC + `slot_version` + `parent_hash`, propagates tombstones, and re-applies `ContentSecurityGuard` on every incoming op.
+- **Zero Silent Loss & Guardrails**: Inputs >500 chars to `remember` are deterministically split (zero LLM) into a `<=500`-char summary + auto-linked detail note (`detailDocId`, `wasSplit: true`); adds configurable `KNOWLEDGE_MCP_SIMILAR_THRESHOLD` + `similarIds` warning + `reuse_count` tracking and priority banner packing (`pinned` -> active slot -> recency -> `reuse_count`) in `goal_guard.py` (**151/151 automated tests**: `112 .NET` + `39 Python`).
 
 ### [`v2.7.0`](https://github.com/tjdskaqks/knowledge-mcp/releases/tag/v2.7.0) — Local Multimodal Document Ingestion & Zero-LLM OS OCR (PDF, Scanned PDF, Excel `.xlsx`, CSV/TSV, Word, PPT, SVG & Images, `146/146` Tests)
 - **Markdown-Normalized Multimodal Ingestion (`src/KnowledgeMcp/Ingestion/`, Fixed 9 Tools & Schema v2)**: `KnowledgeMcp import <file-or-dir>` (backwards-compatible with `import-notes`) indexes `.md`, `.txt`, `.pdf` (`PdfPig` Apache-2.0 with `CVE-2026-135173` fix + automatic zero-LLM OCR on scanned PDF embedded images), `.xlsx` (pure-BCL OOXML with date serials, sparse columns & multi-sheet tables), `.csv`/`.tsv` (RFC 4180), `.docx`, `.pptx` (numerically ordered slides + speaker notes), `.svg`, and raster images with `## Page N` / `## Sheet:` / `## Slide N` headings ready for `get_item(section|query)`.

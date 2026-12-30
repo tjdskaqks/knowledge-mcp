@@ -59,11 +59,12 @@ public sealed class MemoryToolsTests : IDisposable
         Assert.Contains("preference, decision, gotcha, handoff, todo, checkpoint", catEx.Message, StringComparison.Ordinal);
 
         var hugeFact = new string('가', MemoryRepository.MaxFactLength + 1);
-        var lenEx = await Assert.ThrowsAsync<ArgumentException>(
-            () => tools.Remember(hugeFact, category: "decision"));
-        Assert.Contains("500", lenEx.Message, StringComparison.Ordinal);
-        Assert.Contains("add_note", lenEx.Message, StringComparison.Ordinal);
-        Assert.Equal(0, embedCallCount);
+        var splitResult = await tools.Remember(hugeFact, category: "decision");
+        Assert.True(splitResult.WasSplit);
+        Assert.False(string.IsNullOrWhiteSpace(splitResult.DetailDocId));
+        Assert.True(splitResult.Memory.Fact.Length <= MemoryRepository.MaxFactLength);
+        Assert.Contains(splitResult.DetailDocId!, splitResult.Hint ?? string.Empty, StringComparison.Ordinal);
+        Assert.Equal(1, embedCallCount);
     }
 
     [Fact]

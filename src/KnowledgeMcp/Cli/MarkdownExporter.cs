@@ -34,6 +34,7 @@ public static class MarkdownExporter
             var sb = new StringBuilder();
             sb.AppendLine("---");
             sb.AppendLine($"id: {note.Id}");
+            sb.AppendLine("kind: note");
             sb.AppendLine($"title: {note.Title}");
             sb.AppendLine($"tags: {note.Tags}");
             sb.AppendLine($"published_at: {KnowledgeRepository.FormatUtc(note.PublishedAt)}");

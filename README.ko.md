@@ -374,6 +374,8 @@ KnowledgeMcp import <file-or-dir> [--ocr] [--vision] [--vision-model <name>] [--
 KnowledgeMcp import-notes <file-or-dir> [--ocr] [--vision] [--vision-model <name>] [--include-images] [--md-only] [--prune] [--force] [--no-embed] [--db <path>]
 KnowledgeMcp export-notes <out-dir> [--notes-only] [--db <path>]
 KnowledgeMcp embed [--db <path>] [--reindex]
+KnowledgeMcp eval [--json]
+KnowledgeMcp sync --dir <sync-dir> [--dry-run] [--json] [--no-embed] [--db <path>]
 KnowledgeMcp remember [--category <cat>] [--project <slug>] [--slot <slot>] [--ttl-days <N>] [--related-files <csv>] [--fact <text> | --stdin] [--batch-json] [--no-embed] [--db <path>]
 
 # 전체 테스트 실행 (.NET + Python 플러그인)
@@ -388,10 +390,17 @@ dotnet run -c Release --project bench/KnowledgeMcp.Bench -- --docs 1000 --memori
 </details>
 
 <details>
-<summary>변경 이력 (<code>v2.7.0</code> → <code>v1.0.0</code>) 및 포지셔닝 문서</summary>
+<summary>변경 이력 (<code>v2.8.0</code> → <code>v1.0.0</code>) 및 포지셔닝 문서</summary>
 
 - 제품 포지셔닝 SSOT: [`.agents/product-marketing.md`](.agents/product-marketing.md)
 - 보안 정책 및 위협 모델: [`SECURITY.md`](SECURITY.md)
+
+### [`v2.8.0`](https://github.com/tjdskaqks/knowledge-mcp/releases/tag/v2.8.0) — 평가 하네스(`eval`), 스키마 v3(ULID+HLC+Tombstone), Op-Log 파일 동기화(`sync --dir`), 500자 초과 무손실 분리 (`151/151` 테스트)
+> *설계 근거: 2026-12-30 AI 회의(Muse·Gemini·Claude·웹 리서치 172건) 합의안을 반영해 단일 바이너리·9도구 고정·제로 텔레메트리 정체성을 유지하면서 다기기 동기화 무결성과 평가 게이트를 확립했습니다.*
+- **평가 하네스 (`KnowledgeMcp eval [--json]`)**: 한/영 골든 쿼리 기반 `Recall@k`·`MRR`, 중복/모순 fixture, `<= 2,048 B` 배너 토큰 예산을 오프라인 측정해 임계값·모델 변경 전 검증 게이트를 제공합니다.
+- **스키마 v3 무결성 코어 (`KnowledgeDb.cs`, `UlidGenerator.cs`, `HybridLogicalClock.cs`)**: 자동 `.pre-schema-v3.bak` 백업과 함께 단조 ULID, HLC(`ts:counter:device`), `slot_version` CAS, `valid_from`/`valid_to`, tombstone(`deleted_at`), `sync_scope`(`shared`|`local_only`), `reuse_count`, `pinned`, `embedding_model` 태그, `sync_conflicts` 격리 테이블을 추가했습니다. `export-notes` 프론트매터에 `kind: note`를 명시하고 `import-notes`가 `kind: agent_memories` 파일과 Workspace Jail 이탈 경로를 자동 차단합니다.
+- **기기별 Append-Only Op-Log 동기화 (`KnowledgeMcp sync --dir <path> [--dry-run]`)**: 각 기기가 자기 `oplog-<device>.jsonl`에만 append하고 FTS5/임베딩을 제외한 변경분을 멱등 replay합니다. 병합 전 온라인 SQLite 스냅샷 자동 생성, `--dry-run` 리포트, HLC+`slot_version`+`parent_hash` 분기 충돌 격리, tombstone 전파, 수신 op 보안 가드 재적용을 지원합니다.
+- **500자 초과 무손실 분리 & 가드레일**: `remember` 입력이 500자를 초과하면 LLM 없이 결정론적으로 `<=500자` 요약 + 자동 연결 상세 문서(`detail_doc_id`)로 무손실 분리해 `wasSplit`/`detailDocId`를 반환하며, 설정 가능 임계값(`KNOWLEDGE_MCP_SIMILAR_THRESHOLD`) 기반 `similarIds` 경고 + `reuse_count` 증가 및 `goal_guard.py` 우선순위 배너 패커(`pinned`→활성 슬롯→최근성→`reuse_count`)를 적용했습니다 (**151/151 자동화 테스트**: `.NET` 112 + `Python` 39).
 
 ### [`v2.7.0`](https://github.com/tjdskaqks/knowledge-mcp/releases/tag/v2.7.0) — 로컬 멀티모달 문서 인덱싱 & 제로-LLM OS OCR (PDF · 스캔 PDF · Excel `.xlsx` · CSV/TSV · Word · PPT · SVG · 이미지, `146/146` 테스트)
 - **마크다운 정규화 멀티모달 인제션 (`src/KnowledgeMcp/Ingestion/`, 툴 9개·스키마 v2 유지)**: `KnowledgeMcp import <파일-또는-폴더>`(기존 `import-notes` 완전 호환)로 `.md`·`.txt`·`.pdf`(`PdfPig` Apache-2.0, `CVE-2026-135173` 패치 포함 + 스캔 PDF 내장 이미지 자동 OS OCR)·`.xlsx`(순수 BCL OOXML, 날짜 직렬값·희소 열·다중 시트)·`.csv`/`.tsv`(RFC 4180)·`.docx`·`.pptx`(숫자 정렬 슬라이드+발표자 노트)·`.svg`·래스터 이미지를 구조화 마크다운으로 인덱싱합니다.

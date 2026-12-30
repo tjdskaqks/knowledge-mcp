@@ -20,7 +20,7 @@ public sealed class MemoryTools(
     [McpServerTool(Name = "remember", Destructive = false, OpenWorld = false)]
     [Description("Store a concise atomic memory (<=500 chars) shared across Antigravity, Claude Code, Codex CLI, and Gemini CLI. Automatically merges near-duplicate vectors, returns conflict hints for related entries, supports deterministic O(1) slot overwrite (slot='active-goal'), and tracks related_files for stale-code detection. Use add_note for long markdown docs.")]
     public async Task<RememberResult> Remember(
-        [Description("Concise atomic fact, decision, gotcha, handoff, or checkpoint (1-3 sentences, max 500 chars)")] string fact,
+        [Description("Concise atomic fact, decision, gotcha, handoff, or checkpoint (1-3 sentences; >500 chars are deterministically split into a <=500-char summary + auto-linked detail note without silent loss)")] string fact,
         [Description("Category: preference | decision | gotcha | handoff | todo | checkpoint")] string category,
         [Description("Project slug (omit for 'global' user preferences/rules)")] string? project = null,
         [Description("Optional: existing memory ID to replace atomically (e.g. mem:abc123def456)")] string? supersede_id = null,
@@ -29,7 +29,7 @@ public sealed class MemoryTools(
         [Description("Optional: comma-separated file paths linked to this memory for automatic isStale detection when code changes")] string? related_files = null,
         CancellationToken ct = default)
     {
-        var normalizedFact = MemoryRepository.NormalizeAndValidateFact(fact);
+        var (summaryFact, _, _, _) = MemoryRepository.NormalizeAndSplitFact(fact);
         var normalizedCategory = MemoryRepository.NormalizeAndValidateCategory(category);
         var normalizedProject = MemoryRepository.NormalizeProject(project);
 
@@ -37,12 +37,12 @@ public sealed class MemoryTools(
         if (embeddingProvider is not null && repository.VectorEnabled)
         {
             embedding = await embeddingProvider.EmbedPassageAsync(
-                LocalOnnxEmbeddingProvider.BuildMemoryEmbeddingText(normalizedProject, normalizedCategory, normalizedFact),
+                LocalOnnxEmbeddingProvider.BuildMemoryEmbeddingText(normalizedProject, normalizedCategory, summaryFact),
                 ct);
         }
 
         return await repository.RememberAsync(
-            fact: normalizedFact,
+            fact: fact,
             category: normalizedCategory,
             project: normalizedProject,
             embedding: embedding,
@@ -51,7 +51,7 @@ public sealed class MemoryTools(
             slot: slot,
             relatedFiles: related_files,
             ct: ct,
-            alreadyValidated: true);
+            alreadyValidated: false);
     }
 
     [McpServerTool(Name = "recall", ReadOnly = true, Idempotent = true, OpenWorld = false)]

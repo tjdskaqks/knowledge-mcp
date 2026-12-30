@@ -123,7 +123,7 @@ public sealed class SchemaMigrationTests : IDisposable
             await using (var uv = conn.CreateCommand())
             {
                 uv.CommandText = "PRAGMA user_version;";
-                Assert.Equal(2, Convert.ToInt32(await uv.ExecuteScalarAsync()));
+                Assert.Equal(3, Convert.ToInt32(await uv.ExecuteScalarAsync()));
             }
 
             var docCols = new List<string>();
@@ -302,8 +302,8 @@ public sealed class SchemaMigrationTests : IDisposable
 
         using var db = KnowledgeDb.Initialize(_dbPath);
 
-        Assert.True(File.Exists(_dbPath + ".pre-schema-v2.bak"));
-        Assert.Equal(2, db.GetSchemaVersion());
+        Assert.True(File.Exists(_dbPath + ".pre-schema-v3.bak"));
+        Assert.Equal(3, db.GetSchemaVersion());
 
         await using (var conn = db.OpenConnection(loadVec: false))
         {

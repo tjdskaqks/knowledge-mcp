@@ -316,7 +316,7 @@ public sealed class V24PerformanceAndFeaturesTests : IDisposable
         var statsRes = await resources.GetStatsResource();
         var statsText = Assert.IsType<TextResourceContents>(statsRes).Text;
         using var statsDoc = JsonDocument.Parse(statsText);
-        Assert.Equal(2, statsDoc.RootElement.GetProperty("schemaVersion").GetInt32());
+        Assert.Equal(3, statsDoc.RootElement.GetProperty("schemaVersion").GetInt32());
         Assert.True(statsDoc.RootElement.GetProperty("estimatedCharsSaved").GetInt64() > 0);
         Assert.True(statsDoc.RootElement.GetProperty("estimatedTokensSaved").GetInt64() > 0);
     }
@@ -384,7 +384,7 @@ public sealed class V24PerformanceAndFeaturesTests : IDisposable
 
         var afterFix = await SetupService.InspectHealthAsync(db, fixApplied: fix);
         Assert.Equal(0, afterFix.OrphanDocVectors);
-        Assert.Equal(2, afterFix.SchemaVersion);
+        Assert.Equal(3, afterFix.SchemaVersion);
     }
 
     private static float[] MakeUnitVector(int seed)
