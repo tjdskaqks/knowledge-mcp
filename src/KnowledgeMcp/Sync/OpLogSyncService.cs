@@ -53,9 +53,16 @@ public sealed record SyncReport(
     int Conflicts,
     int RejectedSecurity);
 
+public sealed record SyncDriftReport(
+    string DeviceId,
+    string SyncDirectory,
+    string LocalStateHash,
+    bool InSync,
+    SyncReport DryRunReport);
+
 /// <summary>
 /// Per-device append-only JSONL Op-Log synchronization with HLC, slot_version CAS, parent_hash branch conflict isolation,
-/// tombstone propagation, pre-sync online snapshot, dry-run report, and full ContentSecurityGuard re-validation.
+/// tombstone propagation, pre-sync online snapshot, dry-run report, optional AEAD encryption, unified note sync, and full ContentSecurityGuard re-validation.
 /// Zero network APIs; FTS5 and embeddings are excluded from sync bundles and rebuilt locally.
 /// </summary>
 public static class OpLogSyncService
@@ -79,10 +86,65 @@ public static class OpLogSyncService
     public static string SerializeReportJson(SyncReport report)
         => JsonSerializer.Serialize(report, PrettyJsonOptions);
 
+    public static string SerializeDriftReportJson(SyncDriftReport report)
+        => JsonSerializer.Serialize(report, PrettyJsonOptions);
+
+    public static string ComputeDocContentHash(string title, string bodyMd)
+    {
+        var normTitle = (title ?? string.Empty).Replace("\r\n", "\n", StringComparison.Ordinal).Trim();
+        var normBody = (bodyMd ?? string.Empty).Replace("\r\n", "\n", StringComparison.Ordinal).Trim();
+        return TextFormatting.ComputeContentHash("doc", normTitle, normBody);
+    }
+
+    public static async Task<string> ComputeLocalStateHashAsync(KnowledgeDb db, CancellationToken ct = default)
+    {
+        var hashes = new List<string>();
+        await using var conn = db.OpenConnection(loadVec: false);
+        await using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = $"""
+                SELECT fact FROM agent_memories
+                WHERE sync_scope = 'shared' AND deleted_at IS NULL
+                  AND (valid_to IS NULL OR valid_to = '{KnowledgeDb.MaxValidityTs}');
+                """;
+            await using var r = await cmd.ExecuteReaderAsync(ct);
+            while (await r.ReadAsync(ct))
+            {
+                hashes.Add("m:" + ComputeMemoryContentHash(r.GetString(0)));
+            }
+        }
+
+        await using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "SELECT title, body_md FROM knowledge_docs WHERE kind = 'note';";
+            await using var r = await cmd.ExecuteReaderAsync(ct);
+            while (await r.ReadAsync(ct))
+            {
+                hashes.Add("d:" + ComputeDocContentHash(r.GetString(0), r.GetString(1)));
+            }
+        }
+
+        hashes.Sort(StringComparer.Ordinal);
+        return TextFormatting.ComputeContentHash("state", "v1", string.Join("|", hashes));
+    }
+
+    public static async Task<SyncDriftReport> CheckSyncDriftAsync(
+        KnowledgeDb db,
+        string syncDirectory,
+        string? passphrase = null,
+        CancellationToken ct = default)
+    {
+        var stateHash = await ComputeLocalStateHashAsync(db, ct);
+        var dry = await SyncAsync(db, syncDirectory, dryRun: true, passphrase: passphrase, ct: ct);
+        var inSync = dry.ExportedOps == 0 && dry.Added == 0 && dry.Updated == 0 && dry.Tombstoned == 0 && dry.Conflicts == 0;
+        return new SyncDriftReport(db.DeviceId, dry.SyncDirectory, stateHash, inSync, dry);
+    }
+
     public static async Task<SyncReport> SyncAsync(
         KnowledgeDb db,
         string syncDirectory,
         bool dryRun = false,
+        string? passphrase = null,
         CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(syncDirectory))
@@ -103,7 +165,7 @@ public static class OpLogSyncService
         }
 
         // 1. Export local shared memories & notes to this device's append-only oplog-<deviceId>.jsonl
-        var exportedOps = await ExportLocalOpsAsync(db, fullSyncDir, dryRun, ct);
+        var exportedOps = await ExportLocalOpsAsync(db, fullSyncDir, dryRun, passphrase, ct);
 
         // 2. Replay all oplog-*.jsonl files in syncDirectory in HLC order
         var added = 0;
@@ -131,6 +193,16 @@ public static class OpLogSyncService
                     if (string.IsNullOrEmpty(line))
                     {
                         continue;
+                    }
+
+                    if (OpLogEncryption.IsEncryptedLine(line))
+                    {
+                        if (!OpLogEncryption.TryDecryptLine(line, passphrase, out var decrypted))
+                        {
+                            rejectedSecurity++;
+                            continue;
+                        }
+                        line = decrypted;
                     }
 
                     try
@@ -205,6 +277,7 @@ public static class OpLogSyncService
                     {
                         case ReplayOutcome.Added: added++; break;
                         case ReplayOutcome.Updated: updated++; break;
+                        case ReplayOutcome.Deduped: deduped++; break;
                         case ReplayOutcome.RejectedSecurity: rejectedSecurity++; break;
                     }
 
@@ -264,6 +337,7 @@ public static class OpLogSyncService
         KnowledgeDb db,
         string syncDir,
         bool dryRun,
+        string? passphrase,
         CancellationToken ct)
     {
         var ownLogPath = Path.Combine(syncDir, $"oplog-{db.DeviceId}.jsonl");
@@ -272,14 +346,23 @@ public static class OpLogSyncService
         {
             foreach (var rawLine in await File.ReadAllLinesAsync(ownLogPath, Encoding.UTF8, ct))
             {
-                if (string.IsNullOrWhiteSpace(rawLine))
+                var line = rawLine.Trim();
+                if (string.IsNullOrWhiteSpace(line))
                 {
                     continue;
                 }
 
+                if (OpLogEncryption.IsEncryptedLine(line))
+                {
+                    if (!OpLogEncryption.TryDecryptLine(line, passphrase, out line))
+                    {
+                        continue;
+                    }
+                }
+
                 try
                 {
-                    var prev = JsonSerializer.Deserialize<SyncOpRecord>(rawLine, LineJsonOptions);
+                    var prev = JsonSerializer.Deserialize<SyncOpRecord>(line, LineJsonOptions);
                     if (prev is not null)
                     {
                         alreadyEmittedKeys.Add($"{prev.EntityType}|{prev.EntityId}|{prev.Action}|{prev.SlotVersion}|{prev.ParentHash}");
@@ -355,12 +438,61 @@ public static class OpLogSyncService
             }
         }
 
+        // Export local notes (kind='note') into the same per-device Op-Log (unified transport)
+        await using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = """
+                SELECT id, title, tags, body_md, published_at
+                FROM knowledge_docs
+                WHERE kind = 'note'
+                ORDER BY published_at ASC;
+                """;
+            await using var reader = await cmd.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+            {
+                var id = reader.GetString(0);
+                var title = reader.GetString(1);
+                var tags = reader.IsDBNull(2) ? "note" : reader.GetString(2);
+                var body = reader.GetString(3);
+                if (ContentSecurityGuard.DetectNoteWriteThreat(body) is not null
+                    || ContentSecurityGuard.DetectNoteWriteThreat(title) is not null)
+                {
+                    continue;
+                }
+
+                var docHash = ComputeDocContentHash(title, body);
+                var dedupKey = $"doc|{id}|upsert|1|{docHash}";
+                if (alreadyEmittedKeys.Contains(dedupKey))
+                {
+                    continue;
+                }
+
+                toAppend.Add(new SyncOpRecord(
+                    OpId: UlidGenerator.NewUlid(),
+                    SchemaVersion: KnowledgeDb.CurrentSchemaVersion,
+                    DeviceId: db.DeviceId,
+                    Hlc: db.Clock.Next().Format(),
+                    EntityType: "doc",
+                    EntityId: id,
+                    Action: "upsert",
+                    SlotVersion: 1,
+                    ParentHash: docHash,
+                    SyncScope: "shared",
+                    Title: title,
+                    Tags: tags,
+                    BodyMd: body,
+                    TimestampUtc: reader.GetString(4),
+                    ContentHash: docHash));
+            }
+        }
+
         if (!dryRun && toAppend.Count > 0)
         {
             var sb = new StringBuilder();
             foreach (var op in toAppend)
             {
-                sb.AppendLine(JsonSerializer.Serialize(op, LineJsonOptions));
+                var json = JsonSerializer.Serialize(op, LineJsonOptions);
+                sb.AppendLine(string.IsNullOrEmpty(passphrase) ? json : OpLogEncryption.EncryptLine(json, passphrase));
             }
 
             await File.AppendAllTextAsync(ownLogPath, sb.ToString(), new UTF8Encoding(false), ct);
@@ -752,6 +884,26 @@ public static class OpLogSyncService
             sel.CommandText = "SELECT 1 FROM knowledge_docs WHERE id = $id LIMIT 1;";
             sel.Parameters.AddWithValue("$id", op.EntityId);
             exists = await sel.ExecuteScalarAsync(ct) is not null;
+        }
+
+        if (!exists)
+        {
+            // v2.9.0: Content-hash dedupe for notes whose IDs diverged across devices
+            var incomingHash = !string.IsNullOrWhiteSpace(op.ContentHash)
+                ? op.ContentHash
+                : ComputeDocContentHash(title, body);
+
+            await using var dupCmd = conn.CreateCommand();
+            dupCmd.Transaction = tx;
+            dupCmd.CommandText = "SELECT title, body_md FROM knowledge_docs WHERE kind = 'note';";
+            await using var r = await dupCmd.ExecuteReaderAsync(ct);
+            while (await r.ReadAsync(ct))
+            {
+                if (string.Equals(ComputeDocContentHash(r.GetString(0), r.GetString(1)), incomingHash, StringComparison.Ordinal))
+                {
+                    return ReplayOutcome.Deduped;
+                }
+            }
         }
 
         if (!dryRun)

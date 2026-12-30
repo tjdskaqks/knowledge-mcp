@@ -68,11 +68,24 @@ public sealed class MemoryTools(
         [Description("Optional lower date/timestamp bound (e.g. 2026-12-01)")] string? date_start = null,
         [Description("Optional upper date/timestamp bound (e.g. 2026-12-31)")] string? date_end = null,
         [Description("Optional detail level: standard (default) | compact (140-char fact, omits relatedFiles/expiresAt)")] string detail = "standard",
+        [Description("Optional ISO-8601 point-in-time query (returns memories valid at that timestamp based on valid_from/valid_to)")] string? as_of = null,
         CancellationToken ct = default)
     {
         var clamped = Math.Clamp(limit, 1, 10);
         var isCompact = KnowledgeTools.ParseCompactDetail(detail);
         var normalizedAroundId = string.IsNullOrWhiteSpace(around_id) ? null : around_id.Trim();
+
+        if (!string.IsNullOrWhiteSpace(as_of))
+        {
+            var asOfItems = await repository.RecallAsOfAsync(
+                as_of.Trim(),
+                query,
+                project,
+                category,
+                clamped,
+                ct);
+            return isCompact ? ProjectCompactMemories(asOfItems, null) : asOfItems;
+        }
         var isAutoTimeline = string.Equals(normalizedAroundId, "auto", StringComparison.OrdinalIgnoreCase);
         var cleanedQueries = KnowledgeTools.NormalizeQueries(query, queries);
 

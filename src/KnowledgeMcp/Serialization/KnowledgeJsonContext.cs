@@ -3,6 +3,7 @@ using KnowledgeMcp.Cli;
 using KnowledgeMcp.Collectors;
 using KnowledgeMcp.Diagnostics;
 using KnowledgeMcp.Eval;
+using KnowledgeMcp.Maintenance;
 using KnowledgeMcp.Mcp;
 using KnowledgeMcp.Memory;
 using KnowledgeMcp.Storage;
@@ -40,6 +41,10 @@ namespace KnowledgeMcp.Serialization;
 [JsonSerializable(typeof(IReadOnlyList<EvalQueryResult>))]
 [JsonSerializable(typeof(SyncOpRecord))]
 [JsonSerializable(typeof(SyncReport))]
+[JsonSerializable(typeof(SyncDriftReport))]
+[JsonSerializable(typeof(ConsolidationReport))]
+[JsonSerializable(typeof(DuplicateMemoryGroup))]
+[JsonSerializable(typeof(IReadOnlyList<DuplicateMemoryGroup>))]
 [JsonSerializable(typeof(CliRememberItem))]
 [JsonSerializable(typeof(List<CliRememberItem>))]
 [JsonSerializable(typeof(CliRememberBatchResult))]

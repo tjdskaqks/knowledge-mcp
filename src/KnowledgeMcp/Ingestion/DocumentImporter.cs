@@ -39,6 +39,13 @@ public sealed record DocumentImportBatchResult(
 
 public static class DocumentImporter
 {
+    public const string ReadOnlyMirrorSentinelFile = "READ_ONLY_MIRROR.md";
+
+    public static bool IsReadOnlyMirrorDirectory(string directoryPath)
+        => !string.IsNullOrWhiteSpace(directoryPath)
+           && Directory.Exists(directoryPath)
+           && File.Exists(Path.Combine(directoryPath, ReadOnlyMirrorSentinelFile));
+
     public const int MaxStoredBodyChars = 480_000;
     private const long MaxPlainTextBytes = 20L * 1024 * 1024;
     private static readonly char[] BracketChars = ['[', ']'];
@@ -89,6 +96,11 @@ public static class DocumentImporter
         if (!Directory.Exists(fullTarget))
         {
             throw new DirectoryNotFoundException($"Notes or document path not found: {targetPath}");
+        }
+
+        if (IsReadOnlyMirrorDirectory(fullTarget))
+        {
+            throw new InvalidOperationException($"Refusing to import from read-only Markdown mirror '{fullTarget}' ({ReadOnlyMirrorSentinelFile} detected). SQLite is the single source of truth.");
         }
 
         var files = EnumerateCandidateFiles(fullTarget);

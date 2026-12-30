@@ -470,6 +470,82 @@ public sealed class MemoryRepository(KnowledgeDb db)
             DetailDocId: detailDocId);
     }
 
+    /// <summary>
+    /// Point-in-time ("as-of") bitemporal query: returns memories valid at the given ISO-8601 timestamp
+    /// based on valid_from / valid_to / deleted_at.
+    /// </summary>
+    public async Task<IReadOnlyList<MemoryItem>> RecallAsOfAsync(
+        string asOfTimestamp,
+        string? query = null,
+        string? project = null,
+        string? category = null,
+        int limit = 5,
+        CancellationToken ct = default)
+    {
+        if (!DateTimeOffset.TryParse(asOfTimestamp, out var parsedAsOf))
+        {
+            throw new ArgumentException($"Invalid as_of timestamp: '{asOfTimestamp}'. Expected ISO-8601 format.", nameof(asOfTimestamp));
+        }
+
+        var asOfIso = KnowledgeRepository.FormatUtc(parsedAsOf.ToUniversalTime());
+        var clamped = Math.Clamp(limit, 1, 20);
+        var normalizedProject = string.IsNullOrWhiteSpace(project) || project == "*" ? null : NormalizeProject(project);
+        var normalizedCategory = string.IsNullOrWhiteSpace(category) ? null : NormalizeAndValidateCategory(category);
+        var normalizedQuery = string.IsNullOrWhiteSpace(query) ? null : query.Trim();
+
+        await using var conn = db.OpenConnection(loadVec: false);
+        await using var cmd = conn.CreateCommand();
+        var sql = $"""
+            SELECT {MemorySelectColumns}
+            FROM agent_memories m
+            WHERE COALESCE(m.valid_from, m.created_at) <= $asOf
+              AND (m.valid_to IS NULL OR m.valid_to = '{KnowledgeDb.MaxValidityTs}' OR m.valid_to > $asOf)
+              AND (m.deleted_at IS NULL OR m.deleted_at > $asOf)
+            """;
+
+        cmd.Parameters.AddWithValue("$asOf", asOfIso);
+
+        if (normalizedProject is not null)
+        {
+            sql += " AND (m.project = $project OR m.project = 'global')";
+            cmd.Parameters.AddWithValue("$project", normalizedProject);
+        }
+
+        if (normalizedCategory is not null)
+        {
+            sql += " AND m.category = $category";
+            cmd.Parameters.AddWithValue("$category", normalizedCategory);
+        }
+
+        if (normalizedQuery is not null)
+        {
+            sql += " AND m.fact LIKE $q";
+            cmd.Parameters.AddWithValue("$q", $"%{normalizedQuery}%");
+        }
+
+        sql += " ORDER BY m.updated_at DESC LIMIT $limit;";
+        cmd.Parameters.AddWithValue("$limit", clamped);
+        cmd.CommandText = sql;
+
+        var results = new List<MemoryItem>();
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            results.Add(new MemoryItem(
+                Id: reader.GetString(0),
+                Project: reader.GetString(1),
+                Category: reader.GetString(2),
+                Fact: reader.GetString(3),
+                UpdatedAt: reader.GetString(4),
+                ExpiresAt: reader.IsDBNull(5) ? null : reader.GetString(5),
+                RelatedFiles: reader.IsDBNull(6) ? null : reader.GetString(6),
+                ValidTo: reader.IsDBNull(7) ? null : reader.GetString(7),
+                SupersededBy: reader.IsDBNull(8) ? null : reader.GetString(8)));
+        }
+
+        return results;
+    }
+
     public Task<IReadOnlyList<MemoryItem>> RecallAsync(
         string query,
         ReadOnlyMemory<float>? queryEmbedding,

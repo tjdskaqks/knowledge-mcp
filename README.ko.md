@@ -10,7 +10,7 @@
 
 ### Claude Code · Codex CLI · Gemini CLI · Antigravity가 하나의 로컬 기억을 `₩0`에 공유합니다 — CI로 검증된 제로 텔레메트리.
 
-세션이 압축되거나 코딩 에이전트를 바꿀 때마다 아키텍처와 과거 버그 원인을 다시 설명하지 마세요. `KnowledgeMcp v2.8.0`은 하이브리드 검색(**SQLite WAL + Dual-FTS5(`unicode61`+`trigram`) + 테이블 분리 인메모리 SIMD `TensorPrimitives.Dot` + `sqlite-vec` + Zero-Copy 로컬 CPU ONNX**), **기기 간 append-only Op-Log 동기화(`sync --dir`)**, **세션 시작/압축 직후 가시적 기억 복원 배너**, **옵트인 온디바이스 LLM(`qwen3.5:4b --think=false`) 자동 요약**, 그리고 **4-에이전트 자율 `/goal` 안전 하네스**를 단일 `.NET 11` 바이너리에 담았습니다 — Docker·클라우드 API 과금 없이 캐시 조회 **`0.004 ms` (`4 µs`)**, 비캐시 세션 브리핑 **`0.328 ms`**(`v2.6.0` 실측)로 동작합니다.
+세션이 압축되거나 코딩 에이전트를 바꿀 때마다 아키텍처와 과거 버그 원인을 다시 설명하지 마세요. `KnowledgeMcp v2.9.0`은 하이브리드 검색(**SQLite WAL + Dual-FTS5(`unicode61`+`trigram`) + 테이블 분리 인메모리 SIMD `TensorPrimitives.Dot` + `sqlite-vec` + Zero-Copy 로컬 CPU ONNX**), **기기 간 append-only Op-Log 동기화(`sync --dir`, 메모리·노트 통합 및 선택적 AEAD 암호화)**, **`consolidate` 오프라인 정비 및 `recall(as_of)` 시점 질의**, **세션 시작/압축 직후 가시적 기억 복원 배너**, **옵트인 온디바이스 LLM(`qwen3.5:4b --think=false`) 자동 요약**, 그리고 **4-에이전트 자율 `/goal` 안전 하네스**를 단일 `.NET 11` 바이너리에 담았습니다 — Docker·클라우드 API 과금 없이 캐시 조회 **`0.004 ms` (`4 µs`)**, 비캐시 세션 브리핑 **`0.328 ms`**(`v2.6.0` 실측)로 동작합니다.
 
 **[30초 1줄 설치](#30초-1줄-설치)** · **[최신 릴리즈 다운로드](https://github.com/tjdskaqks/knowledge-mcp/releases/latest)** · **[온디바이스 자동 요약](#온디바이스-llm-자동-요약-모델-선택-가이드-0)** · **[왜 KnowledgeMcp인가](#왜-knowledgemcp인가)** · **[실측 벤치마크](#실측-성능-벤치마크-v260-기준)** · **[보안 아키텍처](SECURITY.md)**
 
@@ -412,6 +412,15 @@ dotnet run -c Release --project bench/KnowledgeMcp.Bench -- --docs 1000 --memori
 
 - 제품 포지셔닝 SSOT: [`.agents/product-marketing.md`](.agents/product-marketing.md)
 - 보안 정책 및 위협 모델: [`SECURITY.md`](SECURITY.md)
+
+### [`v2.9.0`](https://github.com/tjdskaqks/knowledge-mcp/releases/tag/v2.9.0) — `consolidate` CLI, `recall(as_of)`, 노트 Op-Log 통합, 선택적 AEAD 암호화, `export-mirror` & `doctor --sync` (`160/160` 테스트)
+- **오프라인 정비 (`KnowledgeMcp consolidate [--dry-run] [--json]`)**: 만료 TTL 메모리 무손실 아카이브(`superseded_by = 'expired:ttl'`), 깨진 `related_files` 탐지, 고아 벡터 정리, 중복 content-hash 그룹 리포트를 기본 결정론적 패스로 제공하며, 실행 전 온라인 SQLite 스냅샷을 자동 생성합니다.
+- **시점 질의 (`recall(..., as_of?)`)**: MCP 도구 수(9개 고정)를 늘리지 않고 `valid_from`/`valid_to`/`deleted_at` 기준으로 특정 ISO-8601 시점에 유효했던 기억을 조회합니다.
+- **노트 Op-Log 통합 + 선택적 AEAD 암호화 + `doctor --sync`**: 노트(`kind='note'`)도 메모리와 동일한 기기별 `oplog-<device>.jsonl`로 통합 동기화(content-hash dedupe 포함)하며, `--passphrase`/`--passphrase-env`로 `.NET` 표준 `AesGcm`(`ENC1:`) 암호화(기본 OFF)를 지원합니다. `doctor --sync <dir>`로 기기 간 상태 해시 및 어긋남을 조기 탐지합니다.
+- **읽기 전용 마크다운 미러 (`export-mirror`) & 파생 엔터티 인덱스**: `export-mirror`는 `READ_ONLY_MIRROR.md` 센티넬을 생성하며 `DocumentImporter`가 미러 역수입을 명시 거부합니다(SQLite 단일 원본 보장). 파생 `entity_mentions` 인덱스는 재구축 가능하며, `multilingual-e5-small`이 이미 `Recall@5 100.0%` / `MRR 1.000` (`3.4 ms` 웜 중앙값)을 달성하므로 엔터티 검색 부스트는 기본 OFF(`KNOWLEDGE_MCP_ENTITY_BOOST=1`)로 유지합니다 (**160/160 자동화 테스트**: `.NET` 121 + `Python` 39).
+
+### [`v2.8.1`](https://github.com/tjdskaqks/knowledge-mcp/releases/tag/v2.8.1) — Op-Log Content-Hash Dedupe & Superseded 이력 가드 (`153/153` 테스트)
+- 구 export/import로 기기별 `entityId`가 갈라진 메모리를 `content_hash`로 재매핑하는 dedupe(`sync --dry-run --json`의 `deduped` 집계)와 superseded 이력 op의 활성 부활 차단 가드를 추가했습니다.
 
 ### [`v2.8.0`](https://github.com/tjdskaqks/knowledge-mcp/releases/tag/v2.8.0) — 평가 하네스(`eval`), 스키마 v3(ULID+HLC+Tombstone), Op-Log 파일 동기화(`sync --dir`), 500자 초과 무손실 분리 (`151/151` 테스트)
 > *설계 근거: 2026-12-30 AI 회의(Muse·Gemini·Claude·웹 리서치 172건) 합의안을 반영해 단일 바이너리·9도구 고정·제로 텔레메트리 정체성을 유지하면서 다기기 동기화 무결성과 평가 게이트를 확립했습니다.*

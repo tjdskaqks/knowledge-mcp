@@ -10,7 +10,7 @@
 
 ### Share local memory across Claude Code, Codex CLI, Gemini CLI & Antigravity — at `$0/mo`, with CI-enforced zero telemetry.
 
-Stop re-explaining your architecture every time you compact a session or switch coding agents. `KnowledgeMcp v2.8.0` puts hybrid semantic + keyword search (**SQLite WAL + Dual-FTS5 (`unicode61` + `trigram`) + table-isolated in-memory SIMD `TensorPrimitives.Dot` + `sqlite-vec` + zero-copy local CPU ONNX**), **cross-device append-only Op-Log sync (`sync --dir`)**, **visible session-start/compaction memory restore**, an **opt-in on-device LLM (`qwen3.5:4b --think=false`) auto-summarizer**, and a **4-agent autonomous `/goal` safety harness** into a single `.NET 11` binary — with zero Docker containers, zero cloud API fees, **`0.004 ms` (`4 µs`)** cached lookups, and **`0.328 ms`** uncached session briefings (`v2.6.0` benchmark).
+Stop re-explaining your architecture every time you compact a session or switch coding agents. `KnowledgeMcp v2.9.0` puts hybrid semantic + keyword search (**SQLite WAL + Dual-FTS5 (`unicode61` + `trigram`) + table-isolated in-memory SIMD `TensorPrimitives.Dot` + `sqlite-vec` + zero-copy local CPU ONNX**), **cross-device append-only Op-Log sync (`sync --dir`, unified memories + notes, optional AEAD encryption)**, **`consolidate` maintenance & `recall(as_of)` point-in-time queries**, **visible session-start/compaction memory restore**, an **opt-in on-device LLM (`qwen3.5:4b --think=false`) auto-summarizer**, and a **4-agent autonomous `/goal` safety harness** into a single `.NET 11` binary — with zero Docker containers, zero cloud API fees, **`0.004 ms` (`4 µs`)** cached lookups, and **`0.328 ms`** uncached session briefings (`v2.6.0` benchmark).
 
 **[Install in 30s](#30-second-install)** · **[Download Latest Release](https://github.com/tjdskaqks/knowledge-mcp/releases/latest)** · **[On-Device Auto-Summarizer](#on-device-llm-auto-summarizer-model-guide-0)** · **[Why KnowledgeMcp](#why-knowledgemcp)** · **[Benchmarks](#measured-performance-v260-baseline)** · **[Security Model](SECURITY.md)**
 
@@ -412,6 +412,15 @@ dotnet run -c Release --project bench/KnowledgeMcp.Bench -- --docs 1000 --memori
 
 - Product positioning SSOT: [`.agents/product-marketing.md`](.agents/product-marketing.md)
 - Security policy & threat model: [`SECURITY.md`](SECURITY.md)
+
+### [`v2.9.0`](https://github.com/tjdskaqks/knowledge-mcp/releases/tag/v2.9.0) — `consolidate` CLI, `recall(as_of)`, Unified Note Op-Log Sync, Optional AEAD Encryption, `export-mirror` & `doctor --sync` (`160/160` Tests)
+- **Offline Maintenance (`KnowledgeMcp consolidate [--dry-run] [--json]`)**: Deterministic pass archives expired TTL memories (`superseded_by = 'expired:ttl'`, zero silent deletion), flags broken `related_files`, cleans orphan vectors, and reports duplicate content-hash groups; creates an online SQLite snapshot before writing.
+- **Point-in-Time Query (`recall(..., as_of?)`)**: Queries memories valid at an exact ISO-8601 timestamp using `valid_from`/`valid_to`/`deleted_at` without adding any new MCP tools (still 9 tools).
+- **Unified Note Op-Log Sync + Optional AEAD Encryption + `doctor --sync`**: Notes (`kind='note'`) sync via the same per-device `oplog-<device>.jsonl` with content-hash dedupe; optional `--passphrase` / `--passphrase-env` enables `.NET` BCL `AesGcm` (`ENC1:`) encryption (default OFF); `doctor --sync <dir>` compares local state hashes against remote oplogs to detect drift early.
+- **Read-Only Markdown Mirror (`export-mirror`) & Derived Entity Index**: `export-mirror` writes a `READ_ONLY_MIRROR.md` sentinel and `DocumentImporter` refuses reverse-import (preserving SQLite as single source of truth). Derived `entity_mentions` index is rebuildable with search boost default OFF (`KNOWLEDGE_MCP_ENTITY_BOOST=1`) since `multilingual-e5-small` already achieves `Recall@5 100.0%` / `MRR 1.000` at `3.4 ms` warm CPU median (**160/160 automated tests**: `121 .NET` + `39 Python`).
+
+### [`v2.8.1`](https://github.com/tjdskaqks/knowledge-mcp/releases/tag/v2.8.1) — Op-Log Content-Hash Dedupe & Superseded History Guard (`153/153` Tests)
+- Added deterministic content-hash dedupe (`deduped` count in `sync --dry-run --json` and `--json`) so divergent `entityId`s from pre-Op-Log migrations remap cleanly without duplicating memories, plus a superseded-history guard preventing archived rows from resurrecting as active.
 
 ### [`v2.8.0`](https://github.com/tjdskaqks/knowledge-mcp/releases/tag/v2.8.0) — Eval Harness (`eval`), Schema v3 (ULID + HLC + Tombstones), Op-Log File Sync (`sync --dir`) & Lossless >500-Char Split (`151/151` Tests)
 > *Design rationale: Implements the 2026-12-30 AI architecture consensus (Muse, Gemini, Claude + 172-source Deep Research) for multi-device sync integrity and offline eval gates while preserving single-binary, fixed 9-tool, zero-LLM-write, zero-telemetry constraints.*
