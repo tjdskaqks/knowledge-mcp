@@ -10,9 +10,9 @@
 
 ### Share local memory across Claude Code, Codex CLI, Gemini CLI & Antigravity — at `$0/mo`, with CI-enforced zero telemetry.
 
-Stop re-explaining your architecture every time you compact a session or switch coding agents. `KnowledgeMcp v2.9.0` puts hybrid semantic + keyword search (**SQLite WAL + Dual-FTS5 (`unicode61` + `trigram`) + table-isolated in-memory SIMD `TensorPrimitives.Dot` + `sqlite-vec` + zero-copy local CPU ONNX**), **cross-device append-only Op-Log sync (`sync --dir`, unified memories + notes, optional AEAD encryption)**, **`consolidate` maintenance & `recall(as_of)` point-in-time queries**, **visible session-start/compaction memory restore**, an **opt-in on-device LLM (`qwen3.5:4b --think=false`) auto-summarizer**, and a **4-agent autonomous `/goal` safety harness** into a single `.NET 11` binary — with zero Docker containers, zero cloud API fees, **`0.004 ms` (`4 µs`)** cached lookups, and **`0.328 ms`** uncached session briefings (`v2.6.0` benchmark).
+Stop re-explaining your architecture every time you compact a session or switch coding agents. `KnowledgeMcp v2.9.0` puts hybrid semantic + keyword search (**SQLite WAL + Dual-FTS5 (`unicode61` + `trigram`) + table-isolated in-memory SIMD `TensorPrimitives.Dot` + `sqlite-vec` + zero-copy local CPU ONNX**), **cross-device append-only Op-Log sync (`sync --dir`, unified memories + notes, optional AEAD encryption)**, **`consolidate` maintenance & `recall(as_of)` point-in-time queries**, **visible session-start/compaction memory restore**, an **opt-in on-device LLM (`qwen3.5:4b --think=false`) auto-summarizer**, and a **4-agent autonomous `/goal` safety harness** into a single `.NET 11` binary — with zero Docker containers, zero cloud API fees, **`0.004 ms` (`4 µs`)** cached lookups, and **`0.273 ms`** uncached session briefings (`v2.9.0` benchmark).
 
-**[Install in 30s](#30-second-install)** · **[Download Latest Release](https://github.com/tjdskaqks/knowledge-mcp/releases/latest)** · **[On-Device Auto-Summarizer](#on-device-llm-auto-summarizer-model-guide-0)** · **[Why KnowledgeMcp](#why-knowledgemcp)** · **[Benchmarks](#measured-performance-v260-baseline)** · **[Security Model](SECURITY.md)**
+**[Install in 30s](#30-second-install)** · **[Download Latest Release](https://github.com/tjdskaqks/knowledge-mcp/releases/latest)** · **[On-Device Auto-Summarizer](#on-device-llm-auto-summarizer-model-guide-0)** · **[Why KnowledgeMcp](#why-knowledgemcp)** · **[Benchmarks](#measured-performance-v290)** · **[Security Model](SECURITY.md)**
 
 ---
 
@@ -162,24 +162,29 @@ python ~/.gemini/config/plugins/solo-goal-harness/scripts/goal_guard.py config -
 
 ---
 
-## Measured Performance (`v2.6.0` Baseline)
+## Measured Performance (`v2.9.0`)
 
-Measured on `v2.6.0` with `bench/KnowledgeMcp.Bench` (`--docs 1000 --memories 500 --iterations 200 --repeat 3`, real `multilingual-e5-small` ONNX + `sqlite-vec`, Windows x64 `i7-1360P` CPU):
+Measured on `v2.9.0` with [`bench/KnowledgeMcp.Bench`](bench/KnowledgeMcp.Bench) (`--docs 1000 --memories 500 --iterations 200 --repeat 3`, real `multilingual-e5-small` ONNX + `sqlite-vec`, Windows 11 x64 `i7-1360P` 16T CPU, 32 GB RAM) and [`scripts/bench_v29.ps1`](scripts/bench_v29.ps1) (`-Repeats 5`, cold CLI process median):
 
-| Workload (p50 latency) | `v2.0.0` Baseline | `v2.6.0` (Uncached) | `v2.6.0` (`ReadCache`) | Speedup vs `v2.0.0` |
-| :--- | :---: | :---: | :---: | :---: |
-| Repeated hybrid search (`search_tech_radar`) | `12.042 ms` | `2.779 ms` (`4.3x`) | **`0.004 ms`** (`4 µs`) | **3,010x** |
-| Shared memory recall (`recall`) | `6.142 ms` | **`1.131 ms`** (`5.4x`) | **`0.005 ms`** (`5 µs`) | **1,228x** |
-| Recent items listing (`get_recent`) | `2.338 ms` | **`0.040 ms`** (`58.5x`) | **`0.004 ms`** (`4 µs`) | **585x** |
-| Session briefing (`get_project_context`, 1 `UNION ALL`) | `0.440 ms` | **`0.328 ms`** | **`0.006 ms`** (`6 µs`) | **73x** |
-| Warm hybrid search (50 distinct queries) | `25.008 ms` | **`2.510 ms`** | — | **10.0x** |
-| Short 2-char CJK/code query (`AI`, `C#`, `검색`) | `9.092 ms` | **`1.627 ms`** | — | **5.6x** |
-| 30 KB item fetch (`get_item`) | — | **`0.111 ms`** | — | Sub-millisecond |
-| SQLite connection open (`open_connection`) | `21.5 µs` (`v2.1`) | **`0.1 µs`** p50 | — | **215x** (vs `v2.1`) |
-| Cold first hybrid search (`cold_first_search`) | `~1,256 ms` (`v2.1`) | **`732.44 ms`** | — | **1.7x** (sidecar `qcache` bypasses ONNX on repeat restarts) |
-| On-device auto-summarizer (`qwen3.5:4b --think=false`) | — | **`9.8 s` warm** (`21.2 s` cold) | — | **`$0` cloud cost** (`i7-1360P` CPU) |
+| Workload (p50 median) | `v2.0.0` Baseline | `v2.9.0` (Uncached) | `v2.9.0` (`ReadCache`) | Speedup / Notes |
+| :--- | :---: | :---: | :---: | :--- |
+| Repeated hybrid search (`search_tech_radar`) | `12.042 ms` | `2.459 ms` (`4.9x`) | **`0.004 ms`** (`4 µs`) | **3,010x** |
+| Shared memory recall (`recall`) | `6.142 ms` | **`0.907 ms`** (`6.8x`) | **`0.004 ms`** (`4 µs`) | **1,535x** |
+| Recent items listing (`get_recent`) | `2.338 ms` | **`0.039 ms`** (`59.9x`) | **`0.003 ms`** (`3 µs`) | **779x** |
+| Session briefing (`get_project_context`, 1 `UNION ALL`) | `0.440 ms` | **`0.273 ms`** | **`0.006 ms`** (`6 µs`) | **73x** |
+| Warm hybrid search (50 distinct queries) | `25.008 ms` | **`2.117 ms`** | — | **11.8x** |
+| Short 2-char CJK/code query (`AI`, `C#`, `검색`) | `9.092 ms` | **`1.361 ms`** | — | **6.7x** |
+| 30 KB item fetch (`get_item`) | — | **`0.103 ms`** | — | Sub-millisecond |
+| ONNX query embedding (`multilingual-e5-small`) | — | **`3.436 ms`** (p95 `4.390 ms`) | — | `working_set` **`319.0 MB` RSS** |
+| SQLite connection open (`open_connection`) | `21.5 µs` (`v2.1`) | **`0.2 µs`** p50 | — | **107x** (vs `v2.1`) |
+| Cold first hybrid search (`cold_first_search`) | `~1,256 ms` (`v2.1`) | **`753.10 ms`** | — | **1.7x** (+20 ms vs `v2.6.0` from Schema v3 init) |
+| **v2.9.0 CLI:** `sync --dry-run --no-embed` (166 ops + dedupe) | — | **`424.54 ms`** | — | **`391.0 ops/sec`** (cold CLI process) |
+| **v2.9.0 CLI:** `consolidate --dry-run` (1,338 docs, 50 mems) | — | **`248.24 ms`** | — | Cold CLI process median |
+| **v2.9.0 CLI:** `eval` (8 bilingual queries + 440 B banner) | — | **`377.38 ms`** | — | In-memory SQLite, `Recall@5 100.0%` |
+| **v2.9.0 CLI:** `doctor --sync` (live DB + 166-op dir) | — | **`383.80 ms`** | — | State hash + dry-run drift check |
+| On-device auto-summarizer (`qwen3.5:4b --think=false`) | — | **`9.8 s` warm** (`21.2 s` cold) | — | **`$0` cloud cost** (`v2.6.0` measured on `i7-1360P`) |
 
-> 585x–3,010x speedups apply to repeated reads served from cross-process `PRAGMA data_version` + table-scoped `doc_write_gen`/`mem_write_gen` `ReadCache` (`0.004–0.006 ms`). Since `v2.6.0`, calling `remember()` no longer invalidates `knowledge_docs` cache entries or document SIMD vector snapshots; uncached paths deliver consistent sub-3ms retrieval via Dual-FTS5, in-memory SIMD, single `UNION ALL` context queries, and zero-copy `OrtValue` ONNX (`✓ 3.4 ms`).
+> **Changes vs `v2.6.0`:** Warm hybrid search (`2.510 -> 2.117 ms`), `recall` (`1.131 -> 0.907 ms`), and `get_project_context` (`0.328 -> 0.273 ms`) improved slightly under identical conditions; `cold_first_search` (`732.44 -> 753.10 ms`) increased by ~20 ms due to Schema v3 metadata initialization. 779x–3,010x speedups apply to repeated reads served from cross-process `PRAGMA data_version` + table-scoped `doc_write_gen`/`mem_write_gen` `ReadCache` (`0.003–0.006 ms`).
 
 <details>
 <summary>Live <code>KnowledgeMcp doctor</code> output (<code>v2.8.0</code> · Schema v3 · hardware probe · <code>Local LLM</code> / <code>Local OCR</code> · Embedding Fit Matrix & Skill Hygiene)</summary>

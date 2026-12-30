@@ -10,9 +10,9 @@
 
 ### Claude Code · Codex CLI · Gemini CLI · Antigravity가 하나의 로컬 기억을 `₩0`에 공유합니다 — CI로 검증된 제로 텔레메트리.
 
-세션이 압축되거나 코딩 에이전트를 바꿀 때마다 아키텍처와 과거 버그 원인을 다시 설명하지 마세요. `KnowledgeMcp v2.9.0`은 하이브리드 검색(**SQLite WAL + Dual-FTS5(`unicode61`+`trigram`) + 테이블 분리 인메모리 SIMD `TensorPrimitives.Dot` + `sqlite-vec` + Zero-Copy 로컬 CPU ONNX**), **기기 간 append-only Op-Log 동기화(`sync --dir`, 메모리·노트 통합 및 선택적 AEAD 암호화)**, **`consolidate` 오프라인 정비 및 `recall(as_of)` 시점 질의**, **세션 시작/압축 직후 가시적 기억 복원 배너**, **옵트인 온디바이스 LLM(`qwen3.5:4b --think=false`) 자동 요약**, 그리고 **4-에이전트 자율 `/goal` 안전 하네스**를 단일 `.NET 11` 바이너리에 담았습니다 — Docker·클라우드 API 과금 없이 캐시 조회 **`0.004 ms` (`4 µs`)**, 비캐시 세션 브리핑 **`0.328 ms`**(`v2.6.0` 실측)로 동작합니다.
+세션이 압축되거나 코딩 에이전트를 바꿀 때마다 아키텍처와 과거 버그 원인을 다시 설명하지 마세요. `KnowledgeMcp v2.9.0`은 하이브리드 검색(**SQLite WAL + Dual-FTS5(`unicode61`+`trigram`) + 테이블 분리 인메모리 SIMD `TensorPrimitives.Dot` + `sqlite-vec` + Zero-Copy 로컬 CPU ONNX**), **기기 간 append-only Op-Log 동기화(`sync --dir`, 메모리·노트 통합 및 선택적 AEAD 암호화)**, **`consolidate` 오프라인 정비 및 `recall(as_of)` 시점 질의**, **세션 시작/압축 직후 가시적 기억 복원 배너**, **옵트인 온디바이스 LLM(`qwen3.5:4b --think=false`) 자동 요약**, 그리고 **4-에이전트 자율 `/goal` 안전 하네스**를 단일 `.NET 11` 바이너리에 담았습니다 — Docker·클라우드 API 과금 없이 캐시 조회 **`0.004 ms` (`4 µs`)**, 비캐시 세션 브리핑 **`0.273 ms`**(`v2.9.0` 실측)로 동작합니다.
 
-**[30초 1줄 설치](#30초-1줄-설치)** · **[최신 릴리즈 다운로드](https://github.com/tjdskaqks/knowledge-mcp/releases/latest)** · **[온디바이스 자동 요약](#온디바이스-llm-자동-요약-모델-선택-가이드-0)** · **[왜 KnowledgeMcp인가](#왜-knowledgemcp인가)** · **[실측 벤치마크](#실측-성능-벤치마크-v260-기준)** · **[보안 아키텍처](SECURITY.md)**
+**[30초 1줄 설치](#30초-1줄-설치)** · **[최신 릴리즈 다운로드](https://github.com/tjdskaqks/knowledge-mcp/releases/latest)** · **[온디바이스 자동 요약](#온디바이스-llm-자동-요약-모델-선택-가이드-0)** · **[왜 KnowledgeMcp인가](#왜-knowledgemcp인가)** · **[실측 벤치마크](#실측-성능-벤치마크-v290)** · **[보안 아키텍처](SECURITY.md)**
 
 ---
 
@@ -162,24 +162,29 @@ python ~/.gemini/config/plugins/solo-goal-harness/scripts/goal_guard.py config -
 
 ---
 
-## 실측 성능 벤치마크 (`v2.6.0` 기준)
+## 실측 성능 벤치마크 (`v2.9.0`)
 
-`v2.6.0` 기준 `bench/KnowledgeMcp.Bench` 동일 조건(`--docs 1000 --memories 500 --iterations 200 --repeat 3`, 실 `multilingual-e5-small` ONNX + `sqlite-vec`, Windows x64 `i7-1360P` CPU) 3회 반복 중앙값:
+`v2.9.0` 기준 [`bench/KnowledgeMcp.Bench`](bench/KnowledgeMcp.Bench)(`--docs 1000 --memories 500 --iterations 200 --repeat 3`, 실 `multilingual-e5-small` ONNX + `sqlite-vec`, Windows 11 x64 `i7-1360P` 16T CPU, 32 GB RAM) 및 [`scripts/bench_v29.ps1`](scripts/bench_v29.ps1)(`-Repeats 5`, 콜드 CLI 프로세스 중앙값) 실측치:
 
-| 워크로드 (p50 지연시간) | `v2.0.0` 기준선 | `v2.6.0` (비캐시) | `v2.6.0` (`ReadCache`) | 기준선 대비 배수 |
-| :--- | :---: | :---: | :---: | :---: |
-| 반복 하이브리드 검색 (`search_tech_radar`) | `12.042 ms` | `2.779 ms` (`4.3배`) | **`0.004 ms`** (`4 µs`) | **3,010배** |
-| 공유 메모리 조회 (`recall`) | `6.142 ms` | **`1.131 ms`** (`5.4배`) | **`0.005 ms`** (`5 µs`) | **1,228배** |
-| 최신 항목 목록 (`get_recent`) | `2.338 ms` | **`0.040 ms`** (`58.5배`) | **`0.004 ms`** (`4 µs`) | **585배** |
-| 세션 브리핑 (`get_project_context`, 단일 `UNION ALL`) | `0.440 ms` | **`0.328 ms`** | **`0.006 ms`** (`6 µs`) | **73배** |
-| 웜 하이브리드 검색 (서로 다른 50개 쿼리) | `25.008 ms` | **`2.510 ms`** | — | **10.0배** |
-| 2글자 한글/영문 검색 (`AI`, `C#`, `검색`) | `9.092 ms` | **`1.627 ms`** | — | **5.6배** |
-| 30 KB 문서 단건 조회 (`get_item`) | — | **`0.111 ms`** | — | 서브밀리초 |
-| SQLite 연결 오픈 (`open_connection`) | `21.5 µs` (`v2.1`) | **`0.1 µs`** p50 | — | **215배** (`v2.1` 대비) |
-| 콜드 첫 검색 (`cold_first_search`) | `~1,256 ms` (`v2.1`) | **`732.44 ms`** | — | **1.7배** (사이드카 `qcache`로 재시작 시 ONNX 로드 우회) |
-| 온디바이스 자동 요약 (`qwen3.5:4b --think=false`) | — | **웜 `9.8 s`** (콜드 `21.2 s`) | — | **클라우드 비용 `₩0`** (`i7-1360P` CPU) |
+| 워크로드 (p50 중앙값) | `v2.0.0` 기준선 | `v2.9.0` (비캐시) | `v2.9.0` (`ReadCache`) | 배수 / 비고 |
+| :--- | :---: | :---: | :---: | :--- |
+| 반복 하이브리드 검색 (`search_tech_radar`) | `12.042 ms` | `2.459 ms` (`4.9배`) | **`0.004 ms`** (`4 µs`) | **3,010배** |
+| 공유 메모리 조회 (`recall`) | `6.142 ms` | **`0.907 ms`** (`6.8배`) | **`0.004 ms`** (`4 µs`) | **1,535배** |
+| 최신 항목 목록 (`get_recent`) | `2.338 ms` | **`0.039 ms`** (`59.9배`) | **`0.003 ms`** (`3 µs`) | **779배** |
+| 세션 브리핑 (`get_project_context`, 단일 `UNION ALL`) | `0.440 ms` | **`0.273 ms`** | **`0.006 ms`** (`6 µs`) | **73배** |
+| 웜 하이브리드 검색 (서로 다른 50개 쿼리) | `25.008 ms` | **`2.117 ms`** | — | **11.8배** |
+| 2글자 한글/영문 검색 (`AI`, `C#`, `검색`) | `9.092 ms` | **`1.361 ms`** | — | **6.7배** |
+| 30 KB 문서 단건 조회 (`get_item`) | — | **`0.103 ms`** | — | 서브밀리초 |
+| ONNX 쿼리 임베딩 (`multilingual-e5-small`) | — | **`3.436 ms`** (p95 `4.390 ms`) | — | 메모리 사용량 **`319.0 MB` RSS** |
+| SQLite 연결 오픈 (`open_connection`) | `21.5 µs` (`v2.1`) | **`0.2 µs`** p50 | — | **107배** (`v2.1` 대비) |
+| 콜드 첫 검색 (`cold_first_search`) | `~1,256 ms` (`v2.1`) | **`753.10 ms`** | — | **1.7배** (`v2.6.0` 대비 +20 ms, 스키마 v3 초기화) |
+| **v2.9.0 CLI:** `sync --dry-run --no-embed` (166 ops + dedupe) | — | **`424.54 ms`** | — | **`391.0 ops/sec`** (콜드 CLI 프로세스) |
+| **v2.9.0 CLI:** `consolidate --dry-run` (1,338 docs, 50 mems) | — | **`248.24 ms`** | — | 콜드 CLI 프로세스 중앙값 |
+| **v2.9.0 CLI:** `eval` (한/영 8쿼리 + 440 B 배너) | — | **`377.38 ms`** | — | 인메모리 SQLite, `Recall@5 100.0%` |
+| **v2.9.0 CLI:** `doctor --sync` (실 DB + 166-op 폴더) | — | **`383.80 ms`** | — | 상태 해시 + 드라이런 어긋남 점검 |
+| 온디바이스 자동 요약 (`qwen3.5:4b --think=false`) | — | **웜 `9.8 s`** (콜드 `21.2 s`) | — | **클라우드 비용 `₩0`** (`v2.6.0` `i7-1360P` 실측) |
 
-> 585배~3,010배 가속은 프로세스 간 `PRAGMA data_version` + 테이블별 `doc_write_gen`/`mem_write_gen`으로 정합성이 보장되는 `ReadCache` 반복 조회(`0.004~0.006 ms`) 수치입니다. `v2.6.0`부터는 `remember()` 호출이 문서 캐시와 문서 SIMD 벡터 스냅샷을 무효화하지 않으며, 비캐시 경로에서도 Dual-FTS5, 인메모리 SIMD, 단일 `UNION ALL` 컨텍스트 조회, Zero-Copy `OrtValue` ONNX(`✓ 3.4 ms`)로 일관된 서브-3ms 응답을 제공합니다.
+> **`v2.6.0` 대비 변화:** 동일 조건에서 웜 하이브리드 검색(`2.510 → 2.117 ms`), `recall`(`1.131 → 0.907 ms`), `get_project_context`(`0.328 → 0.273 ms`)가 소폭 개선되었고, `cold_first_search`(`732.44 → 753.10 ms`)는 스키마 v3 메타 초기화로 약 20 ms 증가했습니다. 779배~3,010배 가속은 `PRAGMA data_version` + 테이블별 `doc_write_gen`/`mem_write_gen` `ReadCache` 반복 조회(`0.003~0.006 ms`) 기준입니다.
 
 <details>
 <summary>실제 <code>KnowledgeMcp doctor</code> 출력 예시 (<code>v2.8.0</code> · 스키마 v3 · 하드웨어 프로브 · <code>Local LLM</code> / <code>Local OCR</code> · 임베딩 적합도 표 · 스킬 위생)</summary>
