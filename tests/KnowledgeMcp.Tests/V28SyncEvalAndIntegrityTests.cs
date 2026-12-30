@@ -246,4 +246,74 @@ public sealed class V28SyncEvalAndIntegrityTests : IDisposable
         Assert.Equal(1, Convert.ToInt32(await cCmd.ExecuteScalarAsync()));
         Assert.Equal(0, await memB.MemoryCountAsync());
     }
+
+    [Fact]
+    public async Task OpLogSync_ContentHashDedupe_DivergentEntityIdsConvergeWithoutDuplicates()
+    {
+        var syncDir = Path.Combine(_tempDir, "sync-dedupe");
+        using var dbA = KnowledgeDb.Initialize(Path.Combine(_tempDir, "pc-dedupe-a.sqlite"));
+        using var dbB = KnowledgeDb.Initialize(Path.Combine(_tempDir, "vm-dedupe-b.sqlite"));
+        var memA = new MemoryRepository(dbA);
+        var memB = new MemoryRepository(dbB);
+
+        // Simulate pre-Op-Log divergent entityIds: both devices hold the exact same fact text with different IDs
+        var sharedFact = "Always run dotnet test before tagging a release.";
+        var recA = await memA.RememberAsync(sharedFact, "decision", "proj-x", relatedFiles: "src/Program.cs");
+        var recB = await memB.RememberAsync(sharedFact, "decision", "proj-x");
+        Assert.NotEqual(recA.Memory.Id, recB.Memory.Id);
+
+        // Export from VM-B first
+        var syncBExport = await OpLogSyncService.SyncAsync(dbB, syncDir, dryRun: false);
+        Assert.Equal(1, syncBExport.ExportedOps);
+
+        // PC-A dry-run MUST report deduped=1 and added=0
+        var dryA = await OpLogSyncService.SyncAsync(dbA, syncDir, dryRun: true);
+        Assert.True(dryA.DryRun);
+        Assert.Equal(1, dryA.Deduped);
+        Assert.Equal(0, dryA.Added);
+        Assert.Equal(1, await memA.MemoryCountAsync());
+
+        // PC-A real sync remaps to existing entityId, zero duplicates created
+        var syncA = await OpLogSyncService.SyncAsync(dbA, syncDir, dryRun: false);
+        Assert.Equal(1, syncA.Deduped);
+        Assert.Equal(0, syncA.Added);
+        Assert.Equal(1, await memA.MemoryCountAsync());
+
+        // Second sync on PC-A is idempotent
+        var syncA2 = await OpLogSyncService.SyncAsync(dbA, syncDir, dryRun: false);
+        Assert.Equal(0, syncA2.Added);
+        Assert.Equal(0, syncA2.Deduped);
+        Assert.Equal(1, await memA.MemoryCountAsync());
+    }
+
+    [Fact]
+    public async Task OpLogSync_SupersededHistoryOp_NeverResurrectsAsActiveMemory()
+    {
+        var syncDir = Path.Combine(_tempDir, "sync-history");
+        using var dbA = KnowledgeDb.Initialize(Path.Combine(_tempDir, "pc-hist-a.sqlite"));
+        using var dbB = KnowledgeDb.Initialize(Path.Combine(_tempDir, "vm-hist-b.sqlite"));
+        var memA = new MemoryRepository(dbA);
+        var memB = new MemoryRepository(dbB);
+
+        // Device A creates a memory, then supersedes it with a newer version (leaving v1 as superseded history)
+        var v1 = await memA.RememberAsync("Checkpoint P7: lobby draft.", "decision", "proj-h");
+        var v2 = await memA.RememberAsync("Checkpoint P8: lobby finalized.", "decision", "proj-h", supersedeId: v1.Memory.Id);
+        Assert.NotEqual(v1.Memory.Id, v2.Memory.Id);
+        Assert.Equal(1, await memA.MemoryCountAsync());
+
+        // Export from Device A (contains both superseded v1 history and active v2)
+        var syncA = await OpLogSyncService.SyncAsync(dbA, syncDir, dryRun: false);
+        Assert.True(syncA.ExportedOps >= 2);
+
+        // Device B syncs: active count MUST be 1 (only v2), superseded v1 must NOT become active
+        var syncB = await OpLogSyncService.SyncAsync(dbB, syncDir, dryRun: false);
+        Assert.Equal(1, await memB.MemoryCountAsync());
+
+        // Verify v1 is NOT active on Device B
+        var activeRows = await memB.RecallAsync("Checkpoint", queryEmbedding: null, project: "proj-h", limit: 10, includeHistory: false);
+        Assert.Single(activeRows);
+        Assert.Contains("P8", activeRows[0].Fact);
+        Assert.NotEqual(v1.Memory.Id, activeRows[0].Id);
+        Assert.Equal(v2.Memory.Id, activeRows[0].Id);
+    }
 }

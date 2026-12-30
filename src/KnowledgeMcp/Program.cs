@@ -589,7 +589,7 @@ static async Task<int> RunSyncCliAsync(ParsedCli parsed)
     }
     else
     {
-        Console.WriteLine($"[Sync] device={report.DeviceId}, dry_run={report.DryRun}, exported={report.ExportedOps}, added={report.Added}, updated={report.Updated}, tombstoned={report.Tombstoned}, stale={report.SkippedStale}, conflicts={report.Conflicts}, rejected_sec={report.RejectedSecurity}, dir={report.SyncDirectory}");
+        Console.WriteLine($"[Sync] device={report.DeviceId}, dry_run={report.DryRun}, exported={report.ExportedOps}, added={report.Added}, updated={report.Updated}, deduped={report.Deduped}, tombstoned={report.Tombstoned}, stale={report.SkippedStale}, conflicts={report.Conflicts}, rejected_sec={report.RejectedSecurity}, dir={report.SyncDirectory}");
     }
 
     return 0;

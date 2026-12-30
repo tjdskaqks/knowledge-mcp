@@ -34,7 +34,9 @@ public sealed record SyncOpRecord(
     string? Title = null,
     string? Tags = null,
     string? BodyMd = null,
-    string? TimestampUtc = null);
+    string? TimestampUtc = null,
+    string? SupersededBy = null,
+    string? ContentHash = null);
 
 public sealed record SyncReport(
     string DeviceId,
@@ -44,6 +46,7 @@ public sealed record SyncReport(
     int ExportedOps,
     int Added,
     int Updated,
+    int Deduped,
     int Tombstoned,
     int SkippedStale,
     int SkippedAlreadyApplied,
@@ -105,6 +108,7 @@ public static class OpLogSyncService
         // 2. Replay all oplog-*.jsonl files in syncDirectory in HLC order
         var added = 0;
         var updated = 0;
+        var deduped = 0;
         var tombstoned = 0;
         var skippedStale = 0;
         var skippedAlreadyApplied = 0;
@@ -182,6 +186,7 @@ public static class OpLogSyncService
                     {
                         case ReplayOutcome.Added: added++; break;
                         case ReplayOutcome.Updated: updated++; break;
+                        case ReplayOutcome.Deduped: deduped++; break;
                         case ReplayOutcome.Tombstoned: tombstoned++; break;
                         case ReplayOutcome.SkippedStale: skippedStale++; break;
                         case ReplayOutcome.Conflict: conflicts++; break;
@@ -221,6 +226,7 @@ public static class OpLogSyncService
             ExportedOps: exportedOps,
             Added: added,
             Updated: updated,
+            Deduped: deduped,
             Tombstoned: tombstoned,
             SkippedStale: skippedStale,
             SkippedAlreadyApplied: skippedAlreadyApplied,
@@ -232,11 +238,27 @@ public static class OpLogSyncService
     {
         Added,
         Updated,
+        Deduped,
         Tombstoned,
         SkippedStale,
         Conflict,
         RejectedSecurity
     }
+
+    /// <summary>
+    /// Computes a deterministic content hash for a memory fact (line-ending & outer-whitespace normalized).
+    /// Used to deduplicate identical memories whose entityIds diverged across devices before Op-Log sync.
+    /// </summary>
+    public static string ComputeMemoryContentHash(string fact)
+    {
+        var normalized = (fact ?? string.Empty).Replace("\r\n", "\n", StringComparison.Ordinal).Trim();
+        return TextFormatting.ComputeContentHash("memory", "fact", normalized);
+    }
+
+    private static bool IsSupersededHistory(string? validTo, string? supersededBy)
+        => !string.IsNullOrWhiteSpace(supersededBy)
+           || (!string.IsNullOrWhiteSpace(validTo)
+               && !string.Equals(validTo, KnowledgeDb.MaxValidityTs, StringComparison.Ordinal));
 
     private static async Task<int> ExportLocalOpsAsync(
         KnowledgeDb db,
@@ -278,7 +300,7 @@ public static class OpLogSyncService
         {
             cmd.CommandText = """
                 SELECT id, project, category, fact, related_files, expires_at, valid_from, valid_to,
-                       slot_version, hlc, sync_scope, deleted_at, parent_hash, reuse_count, pinned, detail_doc_id, updated_at
+                       slot_version, hlc, sync_scope, deleted_at, parent_hash, reuse_count, pinned, detail_doc_id, updated_at, superseded_by
                 FROM agent_memories
                 WHERE sync_scope = 'shared'
                 ORDER BY updated_at ASC;
@@ -305,6 +327,7 @@ public static class OpLogSyncService
                 }
 
                 var hlc = reader.IsDBNull(9) ? db.Clock.Next().Format() : reader.GetString(9);
+                var supersededBy = reader.IsDBNull(17) ? null : reader.GetString(17);
                 toAppend.Add(new SyncOpRecord(
                     OpId: UlidGenerator.NewUlid(),
                     SchemaVersion: KnowledgeDb.CurrentSchemaVersion,
@@ -326,7 +349,9 @@ public static class OpLogSyncService
                     DetailDocId: reader.IsDBNull(15) ? null : reader.GetString(15),
                     Pinned: reader.GetInt32(14) != 0,
                     ReuseCount: reader.GetInt32(13),
-                    TimestampUtc: deletedAt ?? reader.GetString(16)));
+                    TimestampUtc: deletedAt ?? reader.GetString(16),
+                    SupersededBy: supersededBy,
+                    ContentHash: ComputeMemoryContentHash(fact)));
             }
         }
 
@@ -365,7 +390,7 @@ public static class OpLogSyncService
             }
         }
 
-        // Check existing row state
+        // Check existing row state by entityId
         bool exists = false;
         int localVersion = 0;
         string? localHlc = null;
@@ -373,12 +398,14 @@ public static class OpLogSyncService
         string? localParentHash = null;
         string? localFact = null;
         string? localDeletedAt = null;
+        string? localValidTo = null;
+        string? localSupersededBy = null;
 
         await using (var sel = conn.CreateCommand())
         {
             sel.Transaction = tx;
             sel.CommandText = """
-                SELECT slot_version, hlc, device_id, parent_hash, fact, deleted_at
+                SELECT slot_version, hlc, device_id, parent_hash, fact, deleted_at, valid_to, superseded_by
                 FROM agent_memories
                 WHERE id = $id
                 LIMIT 1;
@@ -394,6 +421,8 @@ public static class OpLogSyncService
                 localParentHash = r.IsDBNull(3) ? null : r.GetString(3);
                 localFact = r.GetString(4);
                 localDeletedAt = r.IsDBNull(5) ? null : r.GetString(5);
+                localValidTo = r.IsDBNull(6) ? null : r.GetString(6);
+                localSupersededBy = r.IsDBNull(7) ? null : r.GetString(7);
             }
         }
 
@@ -428,8 +457,32 @@ public static class OpLogSyncService
             return ReplayOutcome.Tombstoned;
         }
 
+        var incomingIsSuperseded = IsSupersededHistory(op.ValidTo, op.SupersededBy);
+
         if (!exists)
         {
+            // v2.8.1: Content-hash dedupe for divergent entityIds across devices (e.g., pre-Op-Log export/import).
+            var incomingHash = !string.IsNullOrWhiteSpace(op.ContentHash)
+                ? op.ContentHash
+                : ComputeMemoryContentHash(sanitizedFact);
+
+            var dupMatch = await FindExistingByContentHashAsync(conn, tx, incomingHash, op.Project, ct);
+            if (dupMatch is not null)
+            {
+                // Superseded history op matching an existing memory must never overwrite or resurrect it.
+                if (incomingIsSuperseded)
+                {
+                    return ReplayOutcome.Deduped;
+                }
+
+                if (!dryRun)
+                {
+                    await MergeDedupedMetadataAsync(conn, tx!, dupMatch, op, nowIso, ct);
+                }
+
+                return ReplayOutcome.Deduped;
+            }
+
             if (!dryRun)
             {
                 await using var ins = conn.CreateCommand();
@@ -442,7 +495,7 @@ public static class OpLogSyncService
                     )
                     VALUES (
                         $id, $proj, $cat, $now, $now, $exp,
-                        $vf, $vt, NULL, $files,
+                        $vf, $vt, $sup, $files,
                         $ver, $hlc, $dev, 'shared', NULL, $ph, $reuse, $pin, $detail, $fact
                     );
                     """;
@@ -452,7 +505,8 @@ public static class OpLogSyncService
                 ins.Parameters.AddWithValue("$now", nowIso);
                 ins.Parameters.AddWithValue("$exp", (object?)op.ExpiresAt ?? DBNull.Value);
                 ins.Parameters.AddWithValue("$vf", (object?)(op.ValidFrom ?? nowIso) ?? DBNull.Value);
-                ins.Parameters.AddWithValue("$vt", (object?)op.ValidTo ?? DBNull.Value);
+                ins.Parameters.AddWithValue("$vt", incomingIsSuperseded ? (object)(op.ValidTo ?? nowIso) : ((object?)op.ValidTo ?? DBNull.Value));
+                ins.Parameters.AddWithValue("$sup", incomingIsSuperseded ? (object)(op.SupersededBy ?? "history:sync") : DBNull.Value);
                 ins.Parameters.AddWithValue("$files", (object?)op.RelatedFiles ?? DBNull.Value);
                 ins.Parameters.AddWithValue("$ver", Math.Max(1, op.SlotVersion));
                 ins.Parameters.AddWithValue("$hlc", op.Hlc);
@@ -466,6 +520,12 @@ public static class OpLogSyncService
             }
 
             return ReplayOutcome.Added;
+        }
+
+        // v2.8.1: Never allow a superseded history op to overwrite an active memory or resurrect as active.
+        if (incomingIsSuperseded)
+        {
+            return ReplayOutcome.SkippedStale;
         }
 
         // CAS + HLC + parent_hash conflict detection
@@ -527,6 +587,147 @@ public static class OpLogSyncService
         }
 
         return ReplayOutcome.Updated;
+    }
+
+    private sealed record ExistingMemoryMatch(
+        string Id,
+        string Project,
+        string Category,
+        string? RelatedFiles,
+        string? ExpiresAt,
+        string? DetailDocId,
+        string? Hlc,
+        int SlotVersion,
+        bool Pinned,
+        int ReuseCount,
+        bool IsActive);
+
+    private static async Task<ExistingMemoryMatch?> FindExistingByContentHashAsync(
+        SqliteConnection conn,
+        SqliteTransaction? tx,
+        string targetHash,
+        string? incomingProject,
+        CancellationToken ct)
+    {
+        var normalizedIncomingProj = MemoryRepository.NormalizeProject(incomingProject);
+        ExistingMemoryMatch? best = null;
+
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            SELECT id, project, category, fact, related_files, expires_at, detail_doc_id,
+                   hlc, slot_version, pinned, reuse_count, valid_to, superseded_by
+            FROM agent_memories
+            WHERE deleted_at IS NULL;
+            """;
+
+        await using var r = await cmd.ExecuteReaderAsync(ct);
+        while (await r.ReadAsync(ct))
+        {
+            var fact = r.GetString(3);
+            if (!string.Equals(ComputeMemoryContentHash(fact), targetHash, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            var validTo = r.IsDBNull(11) ? null : r.GetString(11);
+            var supersededBy = r.IsDBNull(12) ? null : r.GetString(12);
+            var isActive = !IsSupersededHistory(validTo, supersededBy);
+            var candidate = new ExistingMemoryMatch(
+                Id: r.GetString(0),
+                Project: r.GetString(1),
+                Category: r.GetString(2),
+                RelatedFiles: r.IsDBNull(4) ? null : r.GetString(4),
+                ExpiresAt: r.IsDBNull(5) ? null : r.GetString(5),
+                DetailDocId: r.IsDBNull(6) ? null : r.GetString(6),
+                Hlc: r.IsDBNull(7) ? null : r.GetString(7),
+                SlotVersion: r.GetInt32(8),
+                Pinned: r.GetInt32(9) != 0,
+                ReuseCount: r.GetInt32(10),
+                IsActive: isActive);
+
+            if (best is null)
+            {
+                best = candidate;
+                continue;
+            }
+
+            // Prefer active over history, then same project over different project.
+            var candSameProj = string.Equals(candidate.Project, normalizedIncomingProj, StringComparison.OrdinalIgnoreCase);
+            var bestSameProj = string.Equals(best.Project, normalizedIncomingProj, StringComparison.OrdinalIgnoreCase);
+            if ((candidate.IsActive && !best.IsActive)
+                || (candidate.IsActive == best.IsActive && candSameProj && !bestSameProj))
+            {
+                best = candidate;
+            }
+        }
+
+        return best;
+    }
+
+    /// <summary>
+    /// Deterministic metadata merge when remapping a duplicate content-hash op onto an existing entityId:
+    /// - Monotonic fields: pinned = local || remote, reuse_count = max(local, remote), slot_version = max(local, remote).
+    /// - HLC-newer wins for category, project (if non-empty), expires_at, related_files (if non-empty), detail_doc_id (if non-empty).
+    /// - If HLC-older, fills only missing local related_files / detail_doc_id without overwriting populated local metadata.
+    /// </summary>
+    private static async Task MergeDedupedMetadataAsync(
+        SqliteConnection conn,
+        SqliteTransaction tx,
+        ExistingMemoryMatch local,
+        SyncOpRecord remote,
+        string nowIso,
+        CancellationToken ct)
+    {
+        var remoteNewer = HlcTimestamp.CompareStrings(remote.Hlc, local.Hlc) > 0;
+        var mergedPinned = local.Pinned || remote.Pinned;
+        var mergedReuse = Math.Max(local.ReuseCount, remote.ReuseCount);
+        var mergedVersion = Math.Max(local.SlotVersion, remote.SlotVersion);
+        var mergedHlc = remoteNewer ? remote.Hlc : (local.Hlc ?? remote.Hlc);
+
+        var mergedProject = remoteNewer && !string.IsNullOrWhiteSpace(remote.Project)
+            ? MemoryRepository.NormalizeProject(remote.Project)
+            : local.Project;
+        var mergedCategory = remoteNewer && !string.IsNullOrWhiteSpace(remote.Category)
+            ? MemoryRepository.NormalizeAndValidateCategory(remote.Category)
+            : local.Category;
+        var mergedFiles = remoteNewer
+            ? (!string.IsNullOrWhiteSpace(remote.RelatedFiles) ? remote.RelatedFiles : local.RelatedFiles)
+            : (!string.IsNullOrWhiteSpace(local.RelatedFiles) ? local.RelatedFiles : remote.RelatedFiles);
+        var mergedExpires = remoteNewer ? (remote.ExpiresAt ?? local.ExpiresAt) : (local.ExpiresAt ?? remote.ExpiresAt);
+        var mergedDetail = remoteNewer
+            ? (!string.IsNullOrWhiteSpace(remote.DetailDocId) ? remote.DetailDocId : local.DetailDocId)
+            : (!string.IsNullOrWhiteSpace(local.DetailDocId) ? local.DetailDocId : remote.DetailDocId);
+
+        await using var upd = conn.CreateCommand();
+        upd.Transaction = tx;
+        upd.CommandText = """
+            UPDATE agent_memories
+            SET project = $proj,
+                category = $cat,
+                related_files = $files,
+                expires_at = $exp,
+                detail_doc_id = $detail,
+                pinned = $pin,
+                reuse_count = $reuse,
+                slot_version = $ver,
+                hlc = $hlc,
+                updated_at = CASE WHEN $newer = 1 THEN $now ELSE updated_at END
+            WHERE id = $id;
+            """;
+        upd.Parameters.AddWithValue("$proj", mergedProject);
+        upd.Parameters.AddWithValue("$cat", mergedCategory);
+        upd.Parameters.AddWithValue("$files", (object?)mergedFiles ?? DBNull.Value);
+        upd.Parameters.AddWithValue("$exp", (object?)mergedExpires ?? DBNull.Value);
+        upd.Parameters.AddWithValue("$detail", (object?)mergedDetail ?? DBNull.Value);
+        upd.Parameters.AddWithValue("$pin", mergedPinned ? 1 : 0);
+        upd.Parameters.AddWithValue("$reuse", mergedReuse);
+        upd.Parameters.AddWithValue("$ver", mergedVersion);
+        upd.Parameters.AddWithValue("$hlc", mergedHlc);
+        upd.Parameters.AddWithValue("$newer", remoteNewer ? 1 : 0);
+        upd.Parameters.AddWithValue("$now", nowIso);
+        upd.Parameters.AddWithValue("$id", local.Id);
+        await upd.ExecuteNonQueryAsync(ct);
     }
 
     private static async Task<ReplayOutcome> ReplayDocOpAsync(
