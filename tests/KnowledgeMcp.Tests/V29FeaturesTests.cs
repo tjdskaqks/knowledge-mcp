@@ -224,4 +224,57 @@ public sealed class V29FeaturesTests : IDisposable
         Assert.True(count >= 2);
         Assert.False(EntityIndexService.IsEntityBoostEnabled());
     }
+
+    [Fact]
+    public async Task ExpiredMemory_TombstonePropagatesAcrossDivergentIds_AndConvergesIdempotently()
+    {
+        var syncDir = Path.Combine(_tempDir, "sync-expiry");
+        using var dbPc = KnowledgeDb.Initialize(Path.Combine(_tempDir, "pc-exp.sqlite"));
+        using var dbVm = KnowledgeDb.Initialize(Path.Combine(_tempDir, "vm-exp.sqlite"));
+        var memPc = new MemoryRepository(dbPc);
+        var memVm = new MemoryRepository(dbVm);
+
+        // Both devices hold the same expiring checkpoint under divergent entityIds + 1 permanent decision
+        var expFact = "Checkpoint P5: expires on 2020-01-01.";
+        var permFact = "Permanent architecture decision.";
+        var pcExp = await memPc.RememberAsync(expFact, "checkpoint", "proj-exp", ttlDays: 1);
+        var vmExp = await memVm.RememberAsync(expFact, "checkpoint", "proj-exp", ttlDays: 1);
+        await memPc.RememberAsync(permFact, "decision", "proj-exp");
+        await memVm.RememberAsync(permFact, "decision", "proj-exp");
+        Assert.NotEqual(pcExp.Memory.Id, vmExp.Memory.Id);
+
+        // Force expires_at into the past on PC only (simulating PC expiry trigger)
+        await using (var conn = dbPc.OpenConnection(loadVec: false))
+        await using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "UPDATE agent_memories SET expires_at = '2020-01-01T00:00:00Z' WHERE id = $id;";
+            cmd.Parameters.AddWithValue("$id", pcExp.Memory.Id);
+            await cmd.ExecuteNonQueryAsync();
+        }
+
+        // PC consolidates -> soft-tombstones expired memory (does not hard-delete)
+        var cons = await ConsolidationService.RunAsync(dbPc, dryRun: false);
+        Assert.Equal(1, cons.ExpiredArchived);
+        Assert.Equal(1, await memPc.MemoryCountAsync());
+
+        // PC exports tombstone op
+        var pcSync = await OpLogSyncService.SyncAsync(dbPc, syncDir, dryRun: false);
+        Assert.True(pcSync.ExportedOps >= 2);
+
+        // VM replays PC's oplog -> matches divergent entityId by content_hash and tombstones it!
+        var vmSync1 = await OpLogSyncService.SyncAsync(dbVm, syncDir, dryRun: false);
+        Assert.Equal(1, vmSync1.Tombstoned);
+        Assert.Equal(1, await memVm.MemoryCountAsync());
+
+        // Second sync on VM is strictly idempotent (added=0, tombstoned=0)
+        var vmSync2 = await OpLogSyncService.SyncAsync(dbVm, syncDir, dryRun: false);
+        Assert.Equal(0, vmSync2.Added);
+        Assert.Equal(0, vmSync2.Tombstoned);
+
+        // Both devices converge to identical active count and identical localStateHash!
+        Assert.Equal(await memPc.MemoryCountAsync(), await memVm.MemoryCountAsync());
+        Assert.Equal(
+            await OpLogSyncService.ComputeLocalStateHashAsync(dbPc),
+            await OpLogSyncService.ComputeLocalStateHashAsync(dbVm));
+    }
 }

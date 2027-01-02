@@ -10,7 +10,7 @@
 
 ### Claude Code · Codex CLI · Gemini CLI · Antigravity가 하나의 로컬 기억을 `₩0`에 공유합니다 — CI로 검증된 제로 텔레메트리.
 
-세션이 압축되거나 코딩 에이전트를 바꿀 때마다 아키텍처와 과거 버그 원인을 다시 설명하지 마세요. `KnowledgeMcp v2.9.0`은 하이브리드 검색(**SQLite WAL + Dual-FTS5(`unicode61`+`trigram`) + 테이블 분리 인메모리 SIMD `TensorPrimitives.Dot` + `sqlite-vec` + Zero-Copy 로컬 CPU ONNX**), **기기 간 append-only Op-Log 동기화(`sync --dir`, 메모리·노트 통합 및 선택적 AEAD 암호화)**, **`consolidate` 오프라인 정비 및 `recall(as_of)` 시점 질의**, **세션 시작/압축 직후 가시적 기억 복원 배너**, **옵트인 온디바이스 LLM(`qwen3.5:4b --think=false`) 자동 요약**, 그리고 **4-에이전트 자율 `/goal` 안전 하네스**를 단일 `.NET 11` 바이너리에 담았습니다 — Docker·클라우드 API 과금 없이 캐시 조회 **`0.004 ms` (`4 µs`)**, 비캐시 세션 브리핑 **`0.273 ms`**(`v2.9.0` 실측)로 동작합니다.
+세션이 압축되거나 코딩 에이전트를 바꿀 때마다 아키텍처와 과거 버그 원인을 다시 설명하지 마세요. `KnowledgeMcp v2.9.1`은 하이브리드 검색(**SQLite WAL + Dual-FTS5(`unicode61`+`trigram`) + 테이블 분리 인메모리 SIMD `TensorPrimitives.Dot` + `sqlite-vec` + Zero-Copy 로컬 CPU ONNX**), **기기 간 append-only Op-Log 동기화(`sync --dir`, 메모리·노트 통합 및 선택적 AEAD 암호화)**, **`consolidate` 오프라인 정비 및 `recall(as_of)` 시점 질의**, **세션 시작/압축 직후 가시적 기억 복원 배너**, **옵트인 온디바이스 LLM(`qwen3.5:4b --think=false`) 자동 요약**, 그리고 **4-에이전트 자율 `/goal` 안전 하네스**를 단일 `.NET 11` 바이너리에 담았습니다 — Docker·클라우드 API 과금 없이 캐시 조회 **`0.004 ms` (`4 µs`)**, 비캐시 세션 브리핑 **`0.273 ms`**(`v2.9.0` 실측)로 동작합니다.
 
 **[30초 1줄 설치](#30초-1줄-설치)** · **[최신 릴리즈 다운로드](https://github.com/tjdskaqks/knowledge-mcp/releases/latest)** · **[온디바이스 자동 요약](#온디바이스-llm-자동-요약-모델-선택-가이드-0)** · **[왜 KnowledgeMcp인가](#왜-knowledgemcp인가)** · **[실측 벤치마크](#실측-성능-벤치마크-v290)** · **[보안 아키텍처](SECURITY.md)**
 
@@ -234,7 +234,7 @@ flowchart LR
         GC[Gemini CLI]
     end
 
-    subgraph Engine["KnowledgeMcp v2.8.0 (단일 .NET 11 바이너리 · 제로 텔레메트리)"]
+    subgraph Engine["KnowledgeMcp v2.9.1 (단일 .NET 11 바이너리 · 제로 텔레메트리)"]
         MCP["MCP 툴 9종 + 프롬프트 3종\n+ 템플릿 2종 + knowledge://stats"]
         SEC["ContentSecurityGuard (SIMD)\n<private> · Fail-Closed 태그 · 12종 시크릿 · BiDi"]
         CACHE["4µs 테이블 분리 ReadCache\n(PRAGMA data_version + doc/mem_write_gen)"]
@@ -417,6 +417,10 @@ dotnet run -c Release --project bench/KnowledgeMcp.Bench -- --docs 1000 --memori
 
 - 제품 포지셔닝 SSOT: [`.agents/product-marketing.md`](.agents/product-marketing.md)
 - 보안 정책 및 위협 모델: [`SECURITY.md`](SECURITY.md)
+
+### [`v2.9.1`](https://github.com/tjdskaqks/knowledge-mcp/releases/tag/v2.9.1) — 만료 Tombstone 전파, Content-Hash Tombstone 매칭 & 소급 Backfill (`161/161` 테스트)
+- **만료 소프트 툼스톤 통일 (`MemoryRepository.cs`, `ConsolidationService.cs`)**: `PruneExpiredCoreAsync`와 `consolidate`의 TTL 만료 처리를 하드 삭제 대신 소프트 툼스톤(`deleted_at`, `valid_to`, `superseded_by = 'expired:ttl'`, `slot_version + 1`, `hlc`)으로 통일해 Op-Log 동기화 시 만료가 양쪽 기기에 결정론적으로 전파됩니다.
+- **Content-Hash Tombstone 매칭 & 소급 Backfill (`OpLogSyncService.cs`)**: 수신 `tombstone` op가 다른 `entityId`로 들어와도 `content_hash`로 매칭해 비활성화하며, 이미 하드 삭제된 과거 만료 항목도 `oplog-*.jsonl`에서 탐지해 소급 `tombstone` op를 발행함으로써 갈라진 기기의 활성 수와 `localStateHash`를 수렴시킵니다 (**161/161 자동화 테스트**: `.NET` 122 + `Python` 39).
 
 ### [`v2.9.0`](https://github.com/tjdskaqks/knowledge-mcp/releases/tag/v2.9.0) — `consolidate` CLI, `recall(as_of)`, 노트 Op-Log 통합, 선택적 AEAD 암호화, `export-mirror` & `doctor --sync` (`160/160` 테스트)
 - **오프라인 정비 (`KnowledgeMcp consolidate [--dry-run] [--json]`)**: 만료 TTL 메모리 무손실 아카이브(`superseded_by = 'expired:ttl'`), 깨진 `related_files` 탐지, 고아 벡터 정리, 중복 content-hash 그룹 리포트를 기본 결정론적 패스로 제공하며, 실행 전 온라인 SQLite 스냅샷을 자동 생성합니다.

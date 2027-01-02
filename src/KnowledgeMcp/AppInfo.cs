@@ -2,5 +2,5 @@ namespace KnowledgeMcp;
 
 public static class AppInfo
 {
-    public const string Version = "2.9.0";
+    public const string Version = "2.9.1";
 }

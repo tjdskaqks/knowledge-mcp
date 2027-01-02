@@ -1225,7 +1225,7 @@ public sealed class MemoryRepository(KnowledgeDb db)
         await using (var checkConn = db.OpenConnection(loadVec: false))
         await using (var checkCmd = checkConn.CreateCommand())
         {
-            checkCmd.CommandText = "SELECT 1 FROM agent_memories WHERE expires_at IS NOT NULL AND expires_at <= $now LIMIT 1;";
+            checkCmd.CommandText = "SELECT 1 FROM agent_memories WHERE expires_at IS NOT NULL AND expires_at <= $now AND deleted_at IS NULL LIMIT 1;";
             checkCmd.Parameters.AddWithValue("$now", nowStr);
             if (await checkCmd.ExecuteScalarAsync(ct) is null)
             {
@@ -1248,7 +1248,7 @@ public sealed class MemoryRepository(KnowledgeDb db)
         await using (var existsCmd = connection.CreateCommand())
         {
             existsCmd.Transaction = transaction;
-            existsCmd.CommandText = "SELECT 1 FROM agent_memories WHERE expires_at IS NOT NULL AND expires_at <= $now LIMIT 1;";
+            existsCmd.CommandText = "SELECT 1 FROM agent_memories WHERE expires_at IS NOT NULL AND expires_at <= $now AND deleted_at IS NULL LIMIT 1;";
             existsCmd.Parameters.AddWithValue("$now", nowStr);
             if (await existsCmd.ExecuteScalarAsync(ct) is null)
             {
@@ -1264,17 +1264,28 @@ public sealed class MemoryRepository(KnowledgeDb db)
                 DELETE FROM agent_memories_vec
                 WHERE mem_rowid IN (
                     SELECT rowid FROM agent_memories
-                    WHERE expires_at IS NOT NULL AND expires_at <= $now
+                    WHERE expires_at IS NOT NULL AND expires_at <= $now AND deleted_at IS NULL
                 );
                 """;
             delVec.Parameters.AddWithValue("$now", nowStr);
             await delVec.ExecuteNonQueryAsync(ct);
         }
 
+        // v2.9.1: Soft-tombstone expired memories instead of hard-deleting so Op-Log sync propagates expiry tombstones across devices.
         await using var delMem = connection.CreateCommand();
         delMem.Transaction = transaction;
-        delMem.CommandText = "DELETE FROM agent_memories WHERE expires_at IS NOT NULL AND expires_at <= $now;";
+        delMem.CommandText = """
+            UPDATE agent_memories
+            SET deleted_at = $now,
+                valid_to = $now,
+                superseded_by = COALESCE(superseded_by, 'expired:ttl'),
+                updated_at = $now,
+                slot_version = slot_version + 1,
+                hlc = $hlc
+            WHERE expires_at IS NOT NULL AND expires_at <= $now AND deleted_at IS NULL;
+            """;
         delMem.Parameters.AddWithValue("$now", nowStr);
+        delMem.Parameters.AddWithValue("$hlc", db.Clock.Next().Format());
         await delMem.ExecuteNonQueryAsync(ct);
     }
 

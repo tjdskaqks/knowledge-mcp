@@ -10,7 +10,7 @@
 
 ### Share local memory across Claude Code, Codex CLI, Gemini CLI & Antigravity — at `$0/mo`, with CI-enforced zero telemetry.
 
-Stop re-explaining your architecture every time you compact a session or switch coding agents. `KnowledgeMcp v2.9.0` puts hybrid semantic + keyword search (**SQLite WAL + Dual-FTS5 (`unicode61` + `trigram`) + table-isolated in-memory SIMD `TensorPrimitives.Dot` + `sqlite-vec` + zero-copy local CPU ONNX**), **cross-device append-only Op-Log sync (`sync --dir`, unified memories + notes, optional AEAD encryption)**, **`consolidate` maintenance & `recall(as_of)` point-in-time queries**, **visible session-start/compaction memory restore**, an **opt-in on-device LLM (`qwen3.5:4b --think=false`) auto-summarizer**, and a **4-agent autonomous `/goal` safety harness** into a single `.NET 11` binary — with zero Docker containers, zero cloud API fees, **`0.004 ms` (`4 µs`)** cached lookups, and **`0.273 ms`** uncached session briefings (`v2.9.0` benchmark).
+Stop re-explaining your architecture every time you compact a session or switch coding agents. `KnowledgeMcp v2.9.1` puts hybrid semantic + keyword search (**SQLite WAL + Dual-FTS5 (`unicode61` + `trigram`) + table-isolated in-memory SIMD `TensorPrimitives.Dot` + `sqlite-vec` + zero-copy local CPU ONNX**), **cross-device append-only Op-Log sync (`sync --dir`, unified memories + notes, optional AEAD encryption)**, **`consolidate` maintenance & `recall(as_of)` point-in-time queries**, **visible session-start/compaction memory restore**, an **opt-in on-device LLM (`qwen3.5:4b --think=false`) auto-summarizer**, and a **4-agent autonomous `/goal` safety harness** into a single `.NET 11` binary — with zero Docker containers, zero cloud API fees, **`0.004 ms` (`4 µs`)** cached lookups, and **`0.273 ms`** uncached session briefings (`v2.9.0` benchmark).
 
 **[Install in 30s](#30-second-install)** · **[Download Latest Release](https://github.com/tjdskaqks/knowledge-mcp/releases/latest)** · **[On-Device Auto-Summarizer](#on-device-llm-auto-summarizer-model-guide-0)** · **[Why KnowledgeMcp](#why-knowledgemcp)** · **[Benchmarks](#measured-performance-v290)** · **[Security Model](SECURITY.md)**
 
@@ -234,7 +234,7 @@ flowchart LR
         GC[Gemini CLI]
     end
 
-    subgraph Engine["KnowledgeMcp v2.8.0 (Single .NET 11 Binary · 0 Telemetry)"]
+    subgraph Engine["KnowledgeMcp v2.9.1 (Single .NET 11 Binary · 0 Telemetry)"]
         MCP["9 MCP Tools + 3 Prompts\n+ 2 Templates + knowledge://stats"]
         SEC["ContentSecurityGuard (SIMD)\n<private> · Fail-Closed Tags · 12 Secrets · BiDi"]
         CACHE["4µs Table-Isolated ReadCache\n(PRAGMA data_version + doc/mem_write_gen)"]
@@ -417,6 +417,10 @@ dotnet run -c Release --project bench/KnowledgeMcp.Bench -- --docs 1000 --memori
 
 - Product positioning SSOT: [`.agents/product-marketing.md`](.agents/product-marketing.md)
 - Security policy & threat model: [`SECURITY.md`](SECURITY.md)
+
+### [`v2.9.1`](https://github.com/tjdskaqks/knowledge-mcp/releases/tag/v2.9.1) — Expiry Tombstone Propagation, Content-Hash Tombstone Matching & Retroactive Backfill (`161/161` Tests)
+- **Soft-Tombstone Expiry (`MemoryRepository.cs`, `ConsolidationService.cs`)**: Unified TTL expiration across `PruneExpiredCoreAsync` and `consolidate` to soft-tombstone (`deleted_at`, `valid_to`, `superseded_by = 'expired:ttl'`, `slot_version + 1`, `hlc`) instead of hard-deleting, so Op-Log sync deterministically propagates expirations across devices.
+- **Content-Hash Tombstone Replay & Retroactive Backfill (`OpLogSyncService.cs`)**: Incoming `tombstone` ops now fall back to `content_hash` matching when `entityId`s diverged across devices; `ExportLocalOpsAsync` also backfills retroactive `tombstone` ops for previously hard-purged expired memories still present in `oplog-*.jsonl` so diverged devices converge to identical active counts and `localStateHash` (**161/161 automated tests**: `122 .NET` + `39 Python`).
 
 ### [`v2.9.0`](https://github.com/tjdskaqks/knowledge-mcp/releases/tag/v2.9.0) — `consolidate` CLI, `recall(as_of)`, Unified Note Op-Log Sync, Optional AEAD Encryption, `export-mirror` & `doctor --sync` (`160/160` Tests)
 - **Offline Maintenance (`KnowledgeMcp consolidate [--dry-run] [--json]`)**: Deterministic pass archives expired TTL memories (`superseded_by = 'expired:ttl'`, zero silent deletion), flags broken `related_files`, cleans orphan vectors, and reports duplicate content-hash groups; creates an online SQLite snapshot before writing.

@@ -378,7 +378,9 @@ public static class OpLogSyncService
         var toAppend = new List<SyncOpRecord>();
         await using var conn = db.OpenConnection(loadVec: false);
 
-        // Export shared memories (including tombstoned rows so deletions propagate)
+        // Export shared memories (including tombstoned and expired rows so deletions/expirations propagate)
+        var nowUtc = DateTimeOffset.UtcNow;
+        var nowIso = KnowledgeRepository.FormatUtc(nowUtc);
         await using (var cmd = conn.CreateCommand())
         {
             cmd.CommandText = """
@@ -398,9 +400,14 @@ public static class OpLogSyncService
                     continue; // Never emit secrets/injections into sync op-log
                 }
 
+                var expiresAt = reader.IsDBNull(5) ? null : reader.GetString(5);
                 var deletedAt = reader.IsDBNull(11) ? null : reader.GetString(11);
-                var action = deletedAt is not null ? "tombstone" : "upsert";
-                var slotVersion = reader.GetInt32(8);
+                var isExpired = deletedAt is null
+                    && !string.IsNullOrWhiteSpace(expiresAt)
+                    && string.Compare(expiresAt, nowIso, StringComparison.Ordinal) <= 0;
+                var effectiveDeletedAt = deletedAt ?? (isExpired ? expiresAt : null);
+                var action = effectiveDeletedAt is not null ? "tombstone" : "upsert";
+                var slotVersion = reader.GetInt32(8) + (isExpired ? 1 : 0);
                 var factHash = TextFormatting.ComputeContentHash(id, reader.GetString(2), fact);
                 var parentHash = reader.IsDBNull(12) ? factHash : reader.GetString(12);
                 var dedupKey = $"memory|{id}|{action}|{slotVersion}|{parentHash}";
@@ -409,8 +416,8 @@ public static class OpLogSyncService
                     continue;
                 }
 
-                var hlc = reader.IsDBNull(9) ? db.Clock.Next().Format() : reader.GetString(9);
-                var supersededBy = reader.IsDBNull(17) ? null : reader.GetString(17);
+                var hlc = isExpired || reader.IsDBNull(9) ? db.Clock.Next().Format() : reader.GetString(9);
+                var supersededBy = reader.IsDBNull(17) ? (isExpired ? "expired:ttl" : null) : reader.GetString(17);
                 toAppend.Add(new SyncOpRecord(
                     OpId: UlidGenerator.NewUlid(),
                     SchemaVersion: KnowledgeDb.CurrentSchemaVersion,
@@ -426,15 +433,96 @@ public static class OpLogSyncService
                     Category: reader.GetString(2),
                     Fact: fact,
                     RelatedFiles: reader.IsDBNull(4) ? null : reader.GetString(4),
-                    ExpiresAt: reader.IsDBNull(5) ? null : reader.GetString(5),
+                    ExpiresAt: expiresAt,
                     ValidFrom: reader.IsDBNull(6) ? null : reader.GetString(6),
-                    ValidTo: reader.IsDBNull(7) ? null : reader.GetString(7),
+                    ValidTo: isExpired ? effectiveDeletedAt : (reader.IsDBNull(7) ? null : reader.GetString(7)),
                     DetailDocId: reader.IsDBNull(15) ? null : reader.GetString(15),
                     Pinned: reader.GetInt32(14) != 0,
                     ReuseCount: reader.GetInt32(13),
-                    TimestampUtc: deletedAt ?? reader.GetString(16),
+                    TimestampUtc: effectiveDeletedAt ?? reader.GetString(16),
                     SupersededBy: supersededBy,
                     ContentHash: ComputeMemoryContentHash(fact)));
+            }
+        }
+
+        // v2.9.1 Backfill: emit retroactive tombstones for expired memories that were previously hard-purged
+        // (present in oplog-*.jsonl with expiresAt <= now, no tombstone yet in any oplog).
+        if (Directory.Exists(syncDir))
+        {
+            var tombstonedKeys = new HashSet<string>(StringComparer.Ordinal);
+            var expiredCandidates = new List<SyncOpRecord>();
+            foreach (var file in Directory.EnumerateFiles(syncDir, "oplog-*.jsonl", SearchOption.TopDirectoryOnly))
+            {
+                foreach (var rawLine in await File.ReadAllLinesAsync(file, Encoding.UTF8, ct))
+                {
+                    var line = rawLine.Trim();
+                    if (string.IsNullOrEmpty(line)) continue;
+                    if (OpLogEncryption.IsEncryptedLine(line) && !OpLogEncryption.TryDecryptLine(line, passphrase, out line)) continue;
+                    try
+                    {
+                        var rec = JsonSerializer.Deserialize<SyncOpRecord>(line, LineJsonOptions);
+                        if (rec is null || !string.Equals(rec.EntityType, "memory", StringComparison.OrdinalIgnoreCase)) continue;
+                        var ch = !string.IsNullOrWhiteSpace(rec.ContentHash)
+                            ? rec.ContentHash
+                            : (!string.IsNullOrWhiteSpace(rec.Fact) ? ComputeMemoryContentHash(rec.Fact) : null);
+                        if (string.Equals(rec.Action, "tombstone", StringComparison.OrdinalIgnoreCase))
+                        {
+                            tombstonedKeys.Add("id:" + rec.EntityId);
+                            if (ch is not null) tombstonedKeys.Add("ch:" + ch);
+                        }
+                        else if (!string.IsNullOrWhiteSpace(rec.ExpiresAt)
+                            && string.Compare(rec.ExpiresAt, nowIso, StringComparison.Ordinal) <= 0
+                            && !IsSupersededHistory(rec.ValidTo, rec.SupersededBy))
+                        {
+                            expiredCandidates.Add(rec);
+                        }
+                    }
+                    catch (JsonException) { }
+                }
+            }
+
+            foreach (var emitted in toAppend)
+            {
+                if (string.Equals(emitted.Action, "tombstone", StringComparison.OrdinalIgnoreCase))
+                {
+                    tombstonedKeys.Add("id:" + emitted.EntityId);
+                    if (!string.IsNullOrWhiteSpace(emitted.ContentHash)) tombstonedKeys.Add("ch:" + emitted.ContentHash);
+                }
+            }
+
+            foreach (var cand in expiredCandidates)
+            {
+                var ch = !string.IsNullOrWhiteSpace(cand.ContentHash)
+                    ? cand.ContentHash
+                    : (!string.IsNullOrWhiteSpace(cand.Fact) ? ComputeMemoryContentHash(cand.Fact) : null);
+                if (tombstonedKeys.Contains("id:" + cand.EntityId) || (ch is not null && tombstonedKeys.Contains("ch:" + ch)))
+                {
+                    continue;
+                }
+
+                tombstonedKeys.Add("id:" + cand.EntityId);
+                if (ch is not null) tombstonedKeys.Add("ch:" + ch);
+
+                toAppend.Add(new SyncOpRecord(
+                    OpId: UlidGenerator.NewUlid(),
+                    SchemaVersion: KnowledgeDb.CurrentSchemaVersion,
+                    DeviceId: db.DeviceId,
+                    Hlc: db.Clock.Next().Format(),
+                    EntityType: "memory",
+                    EntityId: cand.EntityId,
+                    Action: "tombstone",
+                    SlotVersion: Math.Max(1, cand.SlotVersion) + 1,
+                    ParentHash: cand.ParentHash,
+                    SyncScope: "shared",
+                    Project: cand.Project,
+                    Category: cand.Category,
+                    Fact: cand.Fact,
+                    ExpiresAt: cand.ExpiresAt,
+                    ValidFrom: cand.ValidFrom,
+                    ValidTo: cand.ExpiresAt,
+                    TimestampUtc: cand.ExpiresAt,
+                    SupersededBy: "expired:ttl",
+                    ContentHash: ch));
             }
         }
 
@@ -560,12 +648,27 @@ public static class OpLogSyncService
 
         if (string.Equals(op.Action, "tombstone", StringComparison.OrdinalIgnoreCase))
         {
+            var targetId = op.EntityId;
             if (!exists)
             {
-                return ReplayOutcome.SkippedStale;
+                // v2.9.1: Fallback to content-hash match when entityIds diverged across devices
+                var tombstoneHash = !string.IsNullOrWhiteSpace(op.ContentHash)
+                    ? op.ContentHash
+                    : (!string.IsNullOrWhiteSpace(sanitizedFact) ? ComputeMemoryContentHash(sanitizedFact) : null);
+                if (tombstoneHash is not null)
+                {
+                    var match = await FindExistingByContentHashAsync(conn, tx, tombstoneHash, op.Project, ct);
+                    if (match is not null)
+                    {
+                        exists = true;
+                        targetId = match.Id;
+                        localVersion = match.SlotVersion;
+                        localDeletedAt = null;
+                    }
+                }
             }
 
-            if (localDeletedAt is not null)
+            if (!exists || localDeletedAt is not null)
             {
                 return ReplayOutcome.SkippedStale;
             }
@@ -576,13 +679,19 @@ public static class OpLogSyncService
                 upd.Transaction = tx;
                 upd.CommandText = """
                     UPDATE agent_memories
-                    SET deleted_at = $del, valid_to = $del, updated_at = $del, hlc = $hlc, slot_version = $ver
+                    SET deleted_at = $del,
+                        valid_to = $del,
+                        superseded_by = COALESCE(superseded_by, $sup),
+                        updated_at = $del,
+                        hlc = $hlc,
+                        slot_version = $ver
                     WHERE id = $id;
                     """;
                 upd.Parameters.AddWithValue("$del", nowIso);
+                upd.Parameters.AddWithValue("$sup", op.SupersededBy ?? "tombstone:sync");
                 upd.Parameters.AddWithValue("$hlc", op.Hlc);
                 upd.Parameters.AddWithValue("$ver", Math.Max(localVersion + 1, op.SlotVersion));
-                upd.Parameters.AddWithValue("$id", op.EntityId);
+                upd.Parameters.AddWithValue("$id", targetId);
                 await upd.ExecuteNonQueryAsync(ct);
             }
 

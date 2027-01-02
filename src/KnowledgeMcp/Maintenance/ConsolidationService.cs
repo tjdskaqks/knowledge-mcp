@@ -93,10 +93,16 @@ public static class ConsolidationService
                 upd.Transaction = tx;
                 upd.CommandText = """
                     UPDATE agent_memories
-                    SET valid_to = $now, superseded_by = 'expired:ttl', updated_at = $now
+                    SET deleted_at = $now,
+                        valid_to = $now,
+                        superseded_by = COALESCE(superseded_by, 'expired:ttl'),
+                        updated_at = $now,
+                        slot_version = slot_version + 1,
+                        hlc = $hlc
                     WHERE id = $id;
                     """;
                 upd.Parameters.AddWithValue("$now", nowIso);
+                upd.Parameters.AddWithValue("$hlc", db.Clock.Next().Format());
                 upd.Parameters.AddWithValue("$id", id);
                 await upd.ExecuteNonQueryAsync(ct);
             }
